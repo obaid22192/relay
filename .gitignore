@@ -1,0 +1,12 @@
+/target/
+**/*.rs.bk
+.relay/workspaces/
+.relay/shadow/
+.relay/indexes/
+.relay/relay.db
+.relay/relay.db-wal
+.relay/relay.db-shm
+.relay/daemon.json
+HANDOFF-LEAD.md
+!.relay/teams/
+!.relay/teams/*.toml
