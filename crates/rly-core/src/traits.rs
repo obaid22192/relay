@@ -1,0 +1,140 @@
+use std::path::{Path, PathBuf};
+
+use crate::error::Result;
+use crate::types::{
+    AgentMessage, GateRunOutcome, GateStatus, HandoffBrief, MergeTreeOutcome, PromoteRequest,
+    PromoteResult, RelayConfig, SemanticLease, StateNode, VerificationRunRecord, VerificationState,
+    WorkspaceDriverKind, WorkspaceEnv, WorkspaceRecord,
+};
+
+pub const RELAY_DIR: &str = ".relay";
+pub const RELAY_DB_FILE: &str = "relay.db";
+pub const RELAY_CONFIG_FILE: &str = "relay.toml";
+pub const WORKSPACES_SUBDIR: &str = "workspaces";
+pub const SHADOW_SUBDIR: &str = "shadow";
+pub const INDEXES_SUBDIR: &str = "indexes";
+pub const TEAMS_SUBDIR: &str = "teams";
+pub const SHADOW_MAIN_REF: &str = "refs/relay/shadow/main";
+pub const NODES_REF_PREFIX: &str = "refs/relay/nodes/";
+
+/// Transactional SQLite WAL metadata & DAG store (`.relay/relay.db`).
+pub trait StateStore: Send + Sync {
+    fn insert_workspace(&self, ws: &WorkspaceRecord) -> Result<()>;
+    fn get_workspace(&self, id_or_name: &str) -> Result<Option<WorkspaceRecord>>;
+    fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>>;
+    fn update_workspace_head(&self, workspace_id: &str, head_state_id: Option<&str>) -> Result<()>;
+    fn next_port_offset(&self, base: u16, step: u16) -> Result<u16>;
+
+    fn insert_state_node(&self, node: &StateNode) -> Result<()>;
+    fn get_state_node(&self, id_or_prefix: &str) -> Result<Option<StateNode>>;
+    fn list_state_nodes(&self, workspace_id: Option<&str>) -> Result<Vec<StateNode>>;
+    fn list_ready_queue(&self) -> Result<Vec<StateNode>>;
+    fn update_state_verification(&self, state_id: &str, state: &VerificationState) -> Result<()>;
+
+    fn record_verification_run(&self, run: &VerificationRunRecord) -> Result<()>;
+    fn list_verification_runs(&self, state_id: Option<&str>) -> Result<Vec<VerificationRunRecord>>;
+
+    fn insert_handoff_brief(&self, brief: &HandoffBrief) -> Result<()>;
+    fn insert_message(&self, msg: &AgentMessage) -> Result<()>;
+    fn list_messages(&self, channel: Option<&str>) -> Result<Vec<AgentMessage>>;
+
+    fn upsert_semantic_lease(&self, lease: &SemanticLease) -> Result<()>;
+    fn list_semantic_leases(&self) -> Result<Vec<SemanticLease>>;
+
+    fn get_meta(&self, key: &str) -> Result<Option<String>>;
+    fn set_meta(&self, key: &str, value: &str) -> Result<()>;
+}
+
+/// Hidden Git plumbing operations over `.git/objects` and `refs/relay/*`.
+///
+/// Implementations MUST NEVER pollute canonical `git status`, `git branch`, or `git log`
+/// prior to `rly promote`.
+pub trait GitPlumbing: Send + Sync {
+    fn repo_root(&self) -> &Path;
+    fn head_commit_sha(&self) -> Result<String>;
+    fn head_tree_sha(&self) -> Result<String>;
+    fn current_branch(&self) -> Result<String>;
+    fn is_working_tree_clean(&self) -> Result<bool>;
+
+    fn resolve_ref(&self, ref_name: &str) -> Result<Option<String>>;
+    fn update_ref(&self, ref_name: &str, object_sha: &str) -> Result<()>;
+    fn delete_ref(&self, ref_name: &str) -> Result<()>;
+    fn list_tracked_files(&self, tree_sha: &str) -> Result<Vec<String>>;
+
+    /// Snapshot `work_tree` using a private `GIT_INDEX_FILE` under `.relay/indexes/<workspace_id>`,
+    /// write the tree object, pin `refs/relay/nodes/<state_id>`, and return the tree SHA.
+    fn checkpoint_tree(
+        &self,
+        workspace_id: &str,
+        work_tree: &Path,
+        state_id: &str,
+    ) -> Result<String>;
+
+    /// Restore tracked files in `work_tree` to `tree_sha` using a private index without
+    /// disturbing ignored dependency or build caches.
+    fn rewind_tree(&self, workspace_id: &str, work_tree: &Path, tree_sha: &str) -> Result<()>;
+
+    /// Materialize `tree_sha` into `work_tree` using a private index keyed by `index_id`.
+    fn materialize_tree(&self, index_id: &str, work_tree: &Path, tree_sha: &str) -> Result<()>;
+
+    /// Compute an in-memory 3-way merge of `ours_tree` and `theirs_tree` relative to `base_tree`.
+    /// Note: Git 2.44's `git merge-tree --write-tree --merge-base=<base>` requires commit SHAs,
+    /// so implementations wrap raw tree SHAs in ephemeral commits via `git commit-tree`.
+    fn merge_trees_in_memory(
+        &self,
+        base_tree: &str,
+        ours_tree: &str,
+        theirs_tree: &str,
+    ) -> Result<MergeTreeOutcome>;
+
+    /// Create a canonical Git commit object pointing at `tree_sha` with the given `parents` and `message`.
+    fn commit_tree(&self, tree_sha: &str, parents: &[String], message: &str) -> Result<String>;
+
+    /// Sync the canonical repository index & working tree to `tree_sha` after promoting
+    /// onto the currently checked-out branch.
+    fn sync_head_worktree(&self, tree_sha: &str) -> Result<()>;
+}
+
+/// Cross-platform workspace materializer & isolation guard driver.
+pub trait WorkspaceDriver: Send + Sync {
+    fn kind(&self) -> WorkspaceDriverKind;
+
+    /// Materialize tracked files for `tree_sha` into `workspace_path`, copy configured
+    /// ignored files (`copy_ignored`), and create configured dependency links.
+    fn materialize(
+        &self,
+        repo_root: &Path,
+        workspace_path: &Path,
+        tree_sha: &str,
+        git: &dyn GitPlumbing,
+        config: &RelayConfig,
+    ) -> Result<()>;
+
+    /// Link a dependency directory (e.g., `node_modules`, `.venv`) using non-Admin NTFS
+    /// Directory Junctions on Windows and symlinks on Unix.
+    fn link_dependency(&self, source_dir: &Path, target_dir: &Path) -> Result<()>;
+
+    /// Copy configured gitignored files (e.g., `.env`, `.env.local`) into `workspace_path`.
+    fn copy_ignored_files(
+        &self,
+        repo_root: &Path,
+        workspace_path: &Path,
+        patterns: &[String],
+    ) -> Result<Vec<PathBuf>>;
+
+    /// Build deterministic workspace isolation env vars (`RLY_WORKSPACE_ID`, `RLY_PORT_OFFSET`,
+    /// and shared cache env vars).
+    fn build_env(&self, workspace: &WorkspaceRecord, config: &RelayConfig) -> WorkspaceEnv;
+}
+
+/// Sequential Speculative Shadow Merge Queue ("The Gate").
+pub trait ShadowGate: Send + Sync {
+    fn ensure_shadow_workspace(&self) -> Result<PathBuf>;
+    fn status(&self) -> Result<GateStatus>;
+    fn run_queue(&self) -> Result<GateRunOutcome>;
+}
+
+/// Git Projection Compiler (`rly promote`) with provenance trailers.
+pub trait PromoteCompiler: Send + Sync {
+    fn promote(&self, req: &PromoteRequest) -> Result<PromoteResult>;
+}

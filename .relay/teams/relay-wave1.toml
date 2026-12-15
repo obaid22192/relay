@@ -1,0 +1,101 @@
+[team]
+name = "Relay Wave 1 Squad"
+description = "Lead Architect + 4 Herdr agents delivering Slice 1 (AgentVCS + Shadow Gate + CLI + E2E QA) with Slice 2 placeholders"
+mode = "autonomous"
+
+[[agents]]
+name = "lead-architect"
+role = "lead"
+cli = "agy"
+default_model = "gemini-4-neon-high"
+default_effort = "high"
+can_spawn = true
+can_adjust_compute = true
+persistent = true
+
+  [agents.context_policy]
+  warn_at = 0.70
+  compact_at = 0.82
+  strategy = "auto_handoff_respawn"
+
+[[agents]]
+name = "vcs-core"
+role = "worker"
+cli = "agy"
+default_model = "gemini-4-neon-xhigh"
+default_effort = "xhigh"
+can_spawn = false
+can_adjust_compute = false
+persistent = true
+
+  [agents.context_policy]
+  warn_at = 0.75
+  compact_at = 0.85
+  strategy = "auto_handoff_respawn"
+
+[[agents]]
+name = "gate-semantic"
+role = "worker"
+cli = "agy"
+default_model = "gemini-4-neon-high"
+default_effort = "high"
+can_spawn = false
+can_adjust_compute = false
+persistent = true
+
+  [agents.context_policy]
+  warn_at = 0.75
+  compact_at = 0.85
+  strategy = "auto_handoff_respawn"
+
+[[agents]]
+name = "cli-tui"
+role = "worker"
+cli = "agy"
+default_model = "claude-sonnet-5-5-medium"
+default_effort = "medium"
+can_spawn = false
+can_adjust_compute = false
+persistent = true
+
+  [agents.context_policy]
+  warn_at = 0.75
+  compact_at = 0.85
+  strategy = "auto_handoff_respawn"
+
+[[agents]]
+name = "qa-verifier"
+role = "verifier"
+cli = "agy"
+default_model = "gemini-4-hydrogen-high"
+default_effort = "high"
+can_spawn = false
+can_adjust_compute = false
+persistent = true
+
+  [agents.context_policy]
+  warn_at = 0.75
+  compact_at = 0.85
+  strategy = "auto_handoff_respawn"
+
+# --- Slice 2 Placeholders (inactive in Wave 1) ---
+
+[[agents]]
+name = "runtime-adapters"
+role = "worker"
+cli = "agy"
+default_model = "gemini-4-neon-high"
+default_effort = "high"
+can_spawn = false
+can_adjust_compute = false
+persistent = false
+
+[[agents]]
+name = "daemon-mcp"
+role = "worker"
+cli = "agy"
+default_model = "claude-sonnet-5-5-medium"
+default_effort = "medium"
+can_spawn = false
+can_adjust_compute = false
+persistent = false
