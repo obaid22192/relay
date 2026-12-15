@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row};
 
+use crate::api::CHANNEL_TEAM_DECISIONS;
 use crate::error::{Result, RlyError};
+use crate::runtime::{ComputeEvent, HandoffTrigger};
 use crate::traits::StateStore;
 use crate::types::{
     AgentMessage, AgentRole, ComputeProfile, HandoffBrief, SemanticLease, StateNode, SymbolRef,
@@ -13,7 +15,7 @@ use crate::types::{
     WorkspaceRecord, WorkspaceStatus,
 };
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 
 const MIGRATIONS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -124,6 +126,21 @@ CREATE TABLE IF NOT EXISTS verification_runs (
 
 CREATE INDEX IF NOT EXISTS idx_verification_runs_state
     ON verification_runs (state_node_id, timestamp_ms ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS compute_events (
+    id                TEXT PRIMARY KEY,
+    agent_id          TEXT NOT NULL,
+    workspace_id      TEXT NOT NULL,
+    from_compute_json TEXT NOT NULL,
+    to_compute_json   TEXT NOT NULL,
+    trigger           TEXT NOT NULL,
+    handoff_id        TEXT,
+    state_node_id     TEXT NOT NULL,
+    timestamp_ms      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_compute_events_agent
+    ON compute_events (agent_id, timestamp_ms ASC, id ASC);
 "#;
 
 pub struct SqliteStateStore {
@@ -176,25 +193,6 @@ impl SqliteStateStore {
         self.conn
             .lock()
             .map_err(|_| RlyError::Config("SQLite connection mutex poisoned".to_string()))
-    }
-
-    /// Fetch a stored `HandoffBrief` by ID.
-    pub fn get_handoff_brief(&self, id: &str) -> Result<Option<HandoffBrief>> {
-        let conn = self.lock_conn()?;
-        let row = conn
-            .query_row(
-                "SELECT id, agent_id, anchored_state_id, pinned_objective, \
-                        verified_progress_json, pinned_decisions_json, ruled_out_paths_json, \
-                        next_actions_json, token_count \
-                 FROM handoff_briefs WHERE id = ?1",
-                params![id],
-                row_to_handoff_brief,
-            )
-            .optional()?;
-        match row {
-            Some(parsed) => Ok(Some(parsed?)),
-            None => Ok(None),
-        }
     }
 
     /// Inspect current SQLite journal mode (useful for diagnostics and tests).
@@ -385,6 +383,37 @@ fn row_to_semantic_lease(row: &Row<'_>) -> rusqlite::Result<SemanticLease> {
     })
 }
 
+fn row_to_compute_event(row: &Row<'_>) -> rusqlite::Result<Result<ComputeEvent>> {
+    let id: String = row.get(0)?;
+    let agent_id: String = row.get(1)?;
+    let workspace_id: String = row.get(2)?;
+    let from_json: String = row.get(3)?;
+    let to_json: String = row.get(4)?;
+    let trigger_raw: String = row.get(5)?;
+    let handoff_id: Option<String> = row.get(6)?;
+    let state_node_id: String = row.get(7)?;
+    let timestamp_raw: i64 = row.get(8)?;
+
+    let parsed = (|| -> Result<ComputeEvent> {
+        let from_compute: ComputeProfile = serde_json::from_str(&from_json)?;
+        let to_compute: ComputeProfile = serde_json::from_str(&to_json)?;
+        let trigger: HandoffTrigger = serde_json::from_str(&format!("\"{trigger_raw}\""))?;
+        Ok(ComputeEvent {
+            id,
+            agent_id,
+            workspace_id,
+            from_compute,
+            to_compute,
+            trigger,
+            handoff_id,
+            state_node_id,
+            timestamp_ms: timestamp_raw.max(0) as u64,
+        })
+    })();
+
+    Ok(parsed)
+}
+
 const STATE_NODE_SELECT_COLS: &str = "\
     id, git_tree_sha, parents_json, workspace_id, agent_id, role, compute_json, \
     timestamp_ms, intent, handoff_id, ready_for_gate, touched_symbols_json, verification_json";
@@ -472,6 +501,19 @@ impl StateStore for SqliteStateStore {
         let affected = conn.execute(
             "UPDATE workspaces SET head_state_id = ?1 WHERE id = ?2 OR name = ?2",
             params![head_state_id, workspace_id],
+        )?;
+        if affected == 0 {
+            return Err(RlyError::WorkspaceNotFound(workspace_id.to_string()));
+        }
+        Ok(())
+    }
+
+    fn update_workspace_compute(&self, workspace_id: &str, compute: &ComputeProfile) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let compute_json = serde_json::to_string(compute)?;
+        let affected = conn.execute(
+            "UPDATE workspaces SET compute_json = ?1 WHERE id = ?2 OR name = ?2",
+            params![compute_json, workspace_id],
         )?;
         if affected == 0 {
             return Err(RlyError::WorkspaceNotFound(workspace_id.to_string()));
@@ -716,6 +758,59 @@ impl StateStore for SqliteStateStore {
         Ok(())
     }
 
+    fn get_handoff_brief(&self, id: &str) -> Result<Option<HandoffBrief>> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT id, agent_id, anchored_state_id, pinned_objective, \
+                        verified_progress_json, pinned_decisions_json, ruled_out_paths_json, \
+                        next_actions_json, token_count \
+                 FROM handoff_briefs WHERE id = ?1",
+                params![id],
+                row_to_handoff_brief,
+            )
+            .optional()?;
+        match row {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
+        }
+    }
+
+    fn list_handoff_briefs(&self, agent_id: Option<&str>) -> Result<Vec<HandoffBrief>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        match agent_id {
+            Some(aid) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, agent_id, anchored_state_id, pinned_objective, \
+                            verified_progress_json, pinned_decisions_json, ruled_out_paths_json, \
+                            next_actions_json, token_count \
+                     FROM handoff_briefs \
+                     WHERE agent_id = ?1 \
+                     ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map(params![aid], row_to_handoff_brief)?;
+                for row in rows {
+                    out.push(row??);
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, agent_id, anchored_state_id, pinned_objective, \
+                            verified_progress_json, pinned_decisions_json, ruled_out_paths_json, \
+                            next_actions_json, token_count \
+                     FROM handoff_briefs \
+                     ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map([], row_to_handoff_brief)?;
+                for row in rows {
+                    out.push(row??);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn insert_message(&self, msg: &AgentMessage) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute(
@@ -736,10 +831,30 @@ impl StateStore for SqliteStateStore {
     }
 
     fn list_messages(&self, channel: Option<&str>) -> Result<Vec<AgentMessage>> {
+        self.list_messages_since(channel, None)
+    }
+
+    fn list_messages_since(
+        &self,
+        channel: Option<&str>,
+        since_id: Option<&str>,
+    ) -> Result<Vec<AgentMessage>> {
         let conn = self.lock_conn()?;
         let mut out = Vec::new();
-        match channel {
-            Some(ch) => {
+        match (channel, since_id) {
+            (Some(ch), Some(since)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel, from_agent, state_node_id, pinned, body, timestamp_ms \
+                     FROM bus_messages \
+                     WHERE channel = ?1 AND id > ?2 \
+                     ORDER BY timestamp_ms ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![ch, since], row_to_message)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (Some(ch), None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, channel, from_agent, state_node_id, pinned, body, timestamp_ms \
                      FROM bus_messages \
@@ -751,7 +866,19 @@ impl StateStore for SqliteStateStore {
                     out.push(row?);
                 }
             }
-            None => {
+            (None, Some(since)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel, from_agent, state_node_id, pinned, body, timestamp_ms \
+                     FROM bus_messages \
+                     WHERE id > ?1 \
+                     ORDER BY timestamp_ms ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![since], row_to_message)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            (None, None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, channel, from_agent, state_node_id, pinned, body, timestamp_ms \
                      FROM bus_messages \
@@ -760,6 +887,79 @@ impl StateStore for SqliteStateStore {
                 let rows = stmt.query_map([], row_to_message)?;
                 for row in rows {
                     out.push(row?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn list_pinned_decisions(&self) -> Result<Vec<AgentMessage>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, channel, from_agent, state_node_id, pinned, body, timestamp_ms \
+             FROM bus_messages \
+             WHERE pinned = 1 OR channel = ?1 \
+             ORDER BY timestamp_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![CHANNEL_TEAM_DECISIONS], row_to_message)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn insert_compute_event(&self, event: &ComputeEvent) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let from_json = serde_json::to_string(&event.from_compute)?;
+        let to_json = serde_json::to_string(&event.to_compute)?;
+        conn.execute(
+            "INSERT INTO compute_events ( \
+                id, agent_id, workspace_id, from_compute_json, to_compute_json, \
+                trigger, handoff_id, state_node_id, timestamp_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                event.id,
+                event.agent_id,
+                event.workspace_id,
+                from_json,
+                to_json,
+                event.trigger.to_string(),
+                event.handoff_id,
+                event.state_node_id,
+                event.timestamp_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn list_compute_events(&self, agent_id: Option<&str>) -> Result<Vec<ComputeEvent>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        match agent_id {
+            Some(aid) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, agent_id, workspace_id, from_compute_json, to_compute_json, \
+                            trigger, handoff_id, state_node_id, timestamp_ms \
+                     FROM compute_events \
+                     WHERE agent_id = ?1 \
+                     ORDER BY timestamp_ms ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![aid], row_to_compute_event)?;
+                for row in rows {
+                    out.push(row??);
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, agent_id, workspace_id, from_compute_json, to_compute_json, \
+                            trigger, handoff_id, state_node_id, timestamp_ms \
+                     FROM compute_events \
+                     ORDER BY timestamp_ms ASC, id ASC",
+                )?;
+                let rows = stmt.query_map([], row_to_compute_event)?;
+                for row in rows {
+                    out.push(row??);
                 }
             }
         }
@@ -885,12 +1085,12 @@ mod tests {
 
         assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
         assert!(store.foreign_keys_enabled().unwrap());
-        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("1"));
+        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("2"));
 
         // Re-opening is idempotent.
         drop(store);
         let store2 = SqliteStateStore::open(&db_path).unwrap();
-        assert_eq!(store2.get_meta("schema_version").unwrap().as_deref(), Some("1"));
+        assert_eq!(store2.get_meta("schema_version").unwrap().as_deref(), Some("2"));
     }
 
     #[test]

@@ -11,6 +11,9 @@ path = "src/main.rs"
 [dependencies]
 rly-core.workspace = true
 rly-gate.workspace = true
+rly-runtime.workspace = true
+rly-daemon.workspace = true
+rly-mcp.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -18,10 +21,15 @@ toml.workspace = true
 thiserror.workspace = true
 ulid.workspace = true
 chrono.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 walkdir.workspace = true
+tokio-tungstenite.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 junction.workspace = true
+windows-sys.workspace = true

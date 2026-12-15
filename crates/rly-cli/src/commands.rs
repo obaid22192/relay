@@ -503,7 +503,7 @@ mod tests {
     use std::sync::Mutex;
 
     use rly_core::{
-        AgentMessage, EffortLevel, HandoffBrief, MergeTreeOutcome, SemanticLease,
+        AgentMessage, ComputeEvent, EffortLevel, HandoffBrief, MergeTreeOutcome, SemanticLease,
         VerificationRunRecord, WorkspaceDriverKind,
     };
 
@@ -545,6 +545,20 @@ mod tests {
                 .find(|w| w.id == workspace_id)
                 .ok_or_else(|| RlyError::WorkspaceNotFound(workspace_id.to_string()))?;
             ws.head_state_id = head_state_id.map(ToString::to_string);
+            Ok(())
+        }
+
+        fn update_workspace_compute(
+            &self,
+            workspace_id: &str,
+            compute: &ComputeProfile,
+        ) -> Result<()> {
+            let mut list = self.workspaces.lock().unwrap();
+            let ws = list
+                .iter_mut()
+                .find(|w| w.id == workspace_id || w.name == workspace_id)
+                .ok_or_else(|| RlyError::WorkspaceNotFound(workspace_id.to_string()))?;
+            ws.compute = compute.clone();
             Ok(())
         }
 
@@ -630,11 +644,39 @@ mod tests {
             Ok(())
         }
 
+        fn get_handoff_brief(&self, _id: &str) -> Result<Option<HandoffBrief>> {
+            Ok(None)
+        }
+
+        fn list_handoff_briefs(&self, _agent_id: Option<&str>) -> Result<Vec<HandoffBrief>> {
+            Ok(Vec::new())
+        }
+
         fn insert_message(&self, _msg: &AgentMessage) -> Result<()> {
             Ok(())
         }
 
         fn list_messages(&self, _channel: Option<&str>) -> Result<Vec<AgentMessage>> {
+            Ok(Vec::new())
+        }
+
+        fn list_messages_since(
+            &self,
+            _channel: Option<&str>,
+            _since_id: Option<&str>,
+        ) -> Result<Vec<AgentMessage>> {
+            Ok(Vec::new())
+        }
+
+        fn list_pinned_decisions(&self) -> Result<Vec<AgentMessage>> {
+            Ok(Vec::new())
+        }
+
+        fn insert_compute_event(&self, _event: &ComputeEvent) -> Result<()> {
+            Ok(())
+        }
+
+        fn list_compute_events(&self, _agent_id: Option<&str>) -> Result<Vec<ComputeEvent>> {
             Ok(Vec::new())
         }
 

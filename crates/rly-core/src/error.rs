@@ -60,6 +60,30 @@ pub enum RlyError {
 
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),
+
+    #[error("Runtime error: {0}")]
+    Runtime(String),
+
+    #[error("Daemon error: {0}")]
+    Daemon(String),
+
+    #[error("Authentication error: {0}")]
+    Auth(String),
+
+    #[error("MCP protocol error: {0}")]
+    Mcp(String),
+
+    #[error("Agent not found: {0}")]
+    AgentNotFound(String),
+
+    #[error("Supervised approval required ({approval_id}): {reason}")]
+    ApprovalRequired {
+        approval_id: String,
+        reason: String,
+    },
+
+    #[error("Handoff error: {0}")]
+    Handoff(String),
 }
 
 pub type Result<T> = std::result::Result<T, RlyError>;

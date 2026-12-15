@@ -7,10 +7,11 @@ use std::thread;
 use std::time::Duration;
 
 use rly_core::{
-    AgentMessage, AgentRole, ComputeProfile, ConflictDetail, EffortLevel, GitPlumbing,
-    HandoffBrief, MergeTreeOutcome, PromoteCompiler, PromoteRequest, RelayConfig, Result, RlyError,
-    SemanticLease, ShadowGate, StateNode, StateStore, VerificationReport, VerificationRunRecord,
-    VerificationState, WorkspaceDriverKind, WorkspaceRecord, WorkspaceStatus, SHADOW_MAIN_REF,
+    AgentMessage, AgentRole, ComputeEvent, ComputeProfile, ConflictDetail, EffortLevel,
+    GitPlumbing, HandoffBrief, MergeTreeOutcome, PromoteCompiler, PromoteRequest, RelayConfig,
+    Result, RlyError, SemanticLease, ShadowGate, StateNode, StateStore, VerificationReport,
+    VerificationRunRecord, VerificationState, WorkspaceDriverKind, WorkspaceRecord,
+    WorkspaceStatus, CHANNEL_TEAM_DECISIONS, SHADOW_MAIN_REF,
 };
 use tempfile::TempDir;
 
@@ -29,6 +30,7 @@ struct MockStoreInner {
     verification_runs: Vec<VerificationRunRecord>,
     messages: Vec<AgentMessage>,
     handoffs: Vec<HandoffBrief>,
+    compute_events: Vec<ComputeEvent>,
     leases: Vec<SemanticLease>,
     meta: HashMap<String, String>,
     port_counter: u16,
@@ -72,6 +74,16 @@ impl StateStore for MockStateStore {
         let mut g = self.inner.lock().unwrap();
         if let Some(ws) = g.workspaces.get_mut(workspace_id) {
             ws.head_state_id = head_state_id.map(str::to_string);
+            Ok(())
+        } else {
+            Err(RlyError::WorkspaceNotFound(workspace_id.to_string()))
+        }
+    }
+
+    fn update_workspace_compute(&self, workspace_id: &str, compute: &ComputeProfile) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(ws) = g.workspaces.get_mut(workspace_id) {
+            ws.compute = compute.clone();
             Ok(())
         } else {
             Err(RlyError::WorkspaceNotFound(workspace_id.to_string()))
@@ -159,6 +171,20 @@ impl StateStore for MockStateStore {
         Ok(())
     }
 
+    fn get_handoff_brief(&self, id: &str) -> Result<Option<HandoffBrief>> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.handoffs.iter().find(|h| h.id == id).cloned())
+    }
+
+    fn list_handoff_briefs(&self, agent_id: Option<&str>) -> Result<Vec<HandoffBrief>> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.handoffs
+            .iter()
+            .filter(|h| agent_id.is_none_or(|a| h.agent_id == a))
+            .cloned()
+            .collect())
+    }
+
     fn insert_message(&self, msg: &AgentMessage) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         g.messages.push(msg.clone());
@@ -166,10 +192,43 @@ impl StateStore for MockStateStore {
     }
 
     fn list_messages(&self, channel: Option<&str>) -> Result<Vec<AgentMessage>> {
+        self.list_messages_since(channel, None)
+    }
+
+    fn list_messages_since(
+        &self,
+        channel: Option<&str>,
+        since_id: Option<&str>,
+    ) -> Result<Vec<AgentMessage>> {
         let g = self.inner.lock().unwrap();
         Ok(g.messages
             .iter()
             .filter(|m| channel.is_none_or(|ch| m.channel == ch))
+            .filter(|m| since_id.is_none_or(|since| m.id.as_str() > since))
+            .cloned()
+            .collect())
+    }
+
+    fn list_pinned_decisions(&self) -> Result<Vec<AgentMessage>> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.messages
+            .iter()
+            .filter(|m| m.pinned || m.channel == CHANNEL_TEAM_DECISIONS)
+            .cloned()
+            .collect())
+    }
+
+    fn insert_compute_event(&self, event: &ComputeEvent) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        g.compute_events.push(event.clone());
+        Ok(())
+    }
+
+    fn list_compute_events(&self, agent_id: Option<&str>) -> Result<Vec<ComputeEvent>> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.compute_events
+            .iter()
+            .filter(|e| agent_id.is_none_or(|a| e.agent_id == a))
             .cloned()
             .collect())
     }

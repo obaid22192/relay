@@ -21,6 +21,7 @@ pub(crate) const RELAY_GIT_EXCLUDE_PATTERNS: &[&str] = &[
     "/.relay/relay.db-wal",
     "/.relay/relay.db-shm",
     "/.relay/daemon.json",
+    "/.relay/runtime/",
 ];
 
 /// Git CLI plumbing adapter using `.git/objects`, `refs/relay/*`, and private `GIT_INDEX_FILE`s.

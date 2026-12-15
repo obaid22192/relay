@@ -1,19 +1,22 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
+use crate::runtime::ComputeEvent;
 use crate::types::{
-    AgentMessage, GateRunOutcome, GateStatus, HandoffBrief, MergeTreeOutcome, PromoteRequest,
-    PromoteResult, RelayConfig, SemanticLease, StateNode, VerificationRunRecord, VerificationState,
-    WorkspaceDriverKind, WorkspaceEnv, WorkspaceRecord,
+    AgentMessage, ComputeProfile, GateRunOutcome, GateStatus, HandoffBrief, MergeTreeOutcome,
+    PromoteRequest, PromoteResult, RelayConfig, SemanticLease, StateNode, VerificationRunRecord,
+    VerificationState, WorkspaceDriverKind, WorkspaceEnv, WorkspaceRecord,
 };
 
 pub const RELAY_DIR: &str = ".relay";
 pub const RELAY_DB_FILE: &str = "relay.db";
 pub const RELAY_CONFIG_FILE: &str = "relay.toml";
+pub const DAEMON_LOCK_FILE: &str = "daemon.json";
 pub const WORKSPACES_SUBDIR: &str = "workspaces";
 pub const SHADOW_SUBDIR: &str = "shadow";
 pub const INDEXES_SUBDIR: &str = "indexes";
 pub const TEAMS_SUBDIR: &str = "teams";
+pub const RUNTIME_SUBDIR: &str = "runtime";
 pub const SHADOW_MAIN_REF: &str = "refs/relay/shadow/main";
 pub const NODES_REF_PREFIX: &str = "refs/relay/nodes/";
 
@@ -23,6 +26,7 @@ pub trait StateStore: Send + Sync {
     fn get_workspace(&self, id_or_name: &str) -> Result<Option<WorkspaceRecord>>;
     fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>>;
     fn update_workspace_head(&self, workspace_id: &str, head_state_id: Option<&str>) -> Result<()>;
+    fn update_workspace_compute(&self, workspace_id: &str, compute: &ComputeProfile) -> Result<()>;
     fn next_port_offset(&self, base: u16, step: u16) -> Result<u16>;
 
     fn insert_state_node(&self, node: &StateNode) -> Result<()>;
@@ -35,8 +39,20 @@ pub trait StateStore: Send + Sync {
     fn list_verification_runs(&self, state_id: Option<&str>) -> Result<Vec<VerificationRunRecord>>;
 
     fn insert_handoff_brief(&self, brief: &HandoffBrief) -> Result<()>;
+    fn get_handoff_brief(&self, id: &str) -> Result<Option<HandoffBrief>>;
+    fn list_handoff_briefs(&self, agent_id: Option<&str>) -> Result<Vec<HandoffBrief>>;
+
     fn insert_message(&self, msg: &AgentMessage) -> Result<()>;
     fn list_messages(&self, channel: Option<&str>) -> Result<Vec<AgentMessage>>;
+    fn list_messages_since(
+        &self,
+        channel: Option<&str>,
+        since_id: Option<&str>,
+    ) -> Result<Vec<AgentMessage>>;
+    fn list_pinned_decisions(&self) -> Result<Vec<AgentMessage>>;
+
+    fn insert_compute_event(&self, event: &ComputeEvent) -> Result<()>;
+    fn list_compute_events(&self, agent_id: Option<&str>) -> Result<Vec<ComputeEvent>>;
 
     fn upsert_semantic_lease(&self, lease: &SemanticLease) -> Result<()>;
     fn list_semantic_leases(&self) -> Result<Vec<SemanticLease>>;

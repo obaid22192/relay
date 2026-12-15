@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{Result, RlyError};
 use crate::git::ensure_git_info_excludes;
 use crate::traits::{
-    INDEXES_SUBDIR, RELAY_CONFIG_FILE, RELAY_DB_FILE, RELAY_DIR, SHADOW_SUBDIR, TEAMS_SUBDIR,
-    WORKSPACES_SUBDIR,
+    DAEMON_LOCK_FILE, INDEXES_SUBDIR, RELAY_CONFIG_FILE, RELAY_DB_FILE, RELAY_DIR, RUNTIME_SUBDIR,
+    SHADOW_SUBDIR, TEAMS_SUBDIR, WORKSPACES_SUBDIR,
 };
 use crate::types::{RelayConfig, TeamBlueprint};
 use crate::workspace::to_fs_path;
@@ -26,11 +26,19 @@ pub fn shadow_dir(repo_root: &Path) -> PathBuf {
     relay_dir(repo_root).join(SHADOW_SUBDIR)
 }
 
+pub fn daemon_lock_path(repo_root: &Path) -> PathBuf {
+    relay_dir(repo_root).join(DAEMON_LOCK_FILE)
+}
+
+pub fn runtime_dir(repo_root: &Path) -> PathBuf {
+    relay_dir(repo_root).join(RUNTIME_SUBDIR)
+}
+
 fn indexes_dir(repo_root: &Path) -> PathBuf {
     relay_dir(repo_root).join(INDEXES_SUBDIR)
 }
 
-fn teams_dir(repo_root: &Path) -> PathBuf {
+pub fn teams_dir(repo_root: &Path) -> PathBuf {
     relay_dir(repo_root).join(TEAMS_SUBDIR)
 }
 
@@ -153,6 +161,30 @@ fn parse_team_blueprint(raw: &str) -> Result<TeamBlueprint> {
     }
     let bp: TeamBlueprint = val.try_into()?;
     Ok(bp)
+}
+
+pub fn save_team_blueprint(
+    repo_root: &Path,
+    filename_stem: &str,
+    blueprint: &TeamBlueprint,
+) -> Result<PathBuf> {
+    let stem = filename_stem.trim();
+    if stem.is_empty() || stem.contains('/') || stem.contains('\\') || stem.contains("..") {
+        return Err(RlyError::InvalidArgument(format!(
+            "invalid team blueprint name `{filename_stem}`"
+        )));
+    }
+    let dir = teams_dir(repo_root);
+    fs::create_dir_all(to_fs_path(&dir))?;
+    let file_name = if stem.to_ascii_lowercase().ends_with(".toml") {
+        stem.to_string()
+    } else {
+        format!("{stem}.toml")
+    };
+    let path = dir.join(file_name);
+    let rendered = toml::to_string_pretty(blueprint)?;
+    fs::write(to_fs_path(&path), rendered)?;
+    Ok(path)
 }
 
 pub fn list_team_blueprints(repo_root: &Path) -> Result<Vec<TeamBlueprint>> {

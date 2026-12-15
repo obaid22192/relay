@@ -1,0 +1,44 @@
+[team]
+name = "Feature Squad"
+description = "Cross-vendor team blueprint: Lead Architect + Worker (Claude) + Cross-Vendor Verifier (Antigravity)"
+mode = "autonomous"
+
+[[agents]]
+name = "lead-architect"
+role = "lead"
+cli = "agy"
+default_model = "gemini-4-neon-high"
+default_effort = "high"
+can_spawn = true
+can_adjust_compute = true
+persistent = true
+
+  [agents.context_policy]
+  warn_at = 0.70
+  compact_at = 0.82
+  strategy = "auto_handoff_respawn"
+
+[[agents]]
+name = "worker-backend"
+role = "worker"
+cli = "claude"
+default_model = "sonnet"
+default_effort = "medium"
+can_spawn = false
+can_adjust_compute = true
+persistent = false
+
+  [agents.context_policy]
+  warn_at = 0.75
+  compact_at = 0.85
+  strategy = "auto_handoff_respawn"
+
+[[agents]]
+name = "verifier-qa"
+role = "verifier"
+cli = "agy"
+default_model = "gemini-4-hydrogen-high"
+default_effort = "high"
+can_spawn = false
+can_adjust_compute = false
+persistent = true
