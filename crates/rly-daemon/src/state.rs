@@ -1,0 +1,1052 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rly_core::{
+    default_workspace_driver, list_team_blueprints, load_team_blueprint, new_ulid, now_ms,
+    workspaces_dir, AdapterMode, AgentRole, AgentStatus, AgentTelemetry, ApiComputeRequest,
+    ApiHandoffRequest, ApprovalKind, CheckpointApiRequest, ComputeProfile, ContextPolicy,
+    DaemonEvent, DaemonLockInfo, DaemonStatusResponse, EffortLevel, ForkApiRequest, GateRunOutcome,
+    GateStatus, GitPlumbing, GovernanceMode, HandoffOutcome, HandoffRequest, HandoffTrigger,
+    PendingApproval, RelayConfig, ResolveApprovalResponse, Result, RewindApiRequest,
+    RewindApiResponse, RlyError, RuntimeAgentInfo, ShadowGate, SpawnAgentRequest, SpawnConfig,
+    StateNode, StateStore, StreamEvent, TeamBlueprint, TeamControlRequest, TeamControlResponse,
+    TeamUpRequest, TeamUpResponse, TokenUsage, VerificationState, WorkspaceRecord,
+    WorkspaceStatus,
+};
+use rly_gate::ShadowGateEngine;
+use rly_runtime::RuntimeManager;
+use tokio::sync::{broadcast, watch, RwLock};
+
+/// Deferred action attached to a `PendingApproval` so resolving with `approve = true`
+/// executes the exact pending handoff, compute escalation, or worker spawn.
+#[derive(Debug, Clone)]
+pub enum DeferredApprovalAction {
+    Handoff {
+        request: HandoffRequest,
+        cli_binary_override: Option<PathBuf>,
+        dry_run: bool,
+    },
+    Spawn {
+        request: SpawnAgentRequest,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentPolicyRecord {
+    pub context_policy: Option<ContextPolicy>,
+    pub pinned_objective: String,
+    pub cli_binary_override: Option<PathBuf>,
+    pub dry_run: bool,
+}
+
+impl Default for AgentPolicyRecord {
+    fn default() -> Self {
+        Self {
+            context_policy: None,
+            pinned_objective: "Continue current workspace task".to_string(),
+            cli_binary_override: None,
+            dry_run: false,
+        }
+    }
+}
+
+/// Runtime backend abstraction allowing production to use `rly_runtime::RuntimeManager` directly
+/// while unit tests can inject a deterministic in-process mock runtime.
+pub enum RuntimeBackend {
+    Real(Arc<RuntimeManager>),
+    #[cfg(test)]
+    Mock(Arc<crate::tests::MockRuntime>),
+}
+
+impl RuntimeBackend {
+    pub fn subscribe(&self) -> broadcast::Receiver<(String, StreamEvent)> {
+        match self {
+            RuntimeBackend::Real(mgr) => mgr.subscribe(),
+            #[cfg(test)]
+            RuntimeBackend::Mock(mock) => mock.subscribe(),
+        }
+    }
+
+    pub async fn spawn_agent(
+        &self,
+        config: SpawnConfig,
+        dry_run: bool,
+    ) -> Result<RuntimeAgentInfo> {
+        match self {
+            RuntimeBackend::Real(mgr) => mgr.spawn_agent(config, dry_run).await,
+            #[cfg(test)]
+            RuntimeBackend::Mock(mock) => mock.spawn_agent(config, dry_run).await,
+        }
+    }
+
+    pub async fn send_prompt(&self, agent_id: &str, prompt: &str) -> Result<()> {
+        match self {
+            RuntimeBackend::Real(mgr) => mgr.send_prompt(agent_id, prompt).await,
+            #[cfg(test)]
+            RuntimeBackend::Mock(mock) => mock.send_prompt(agent_id, prompt).await,
+        }
+    }
+
+    pub async fn stop_agent(&self, agent_id: &str) -> Result<()> {
+        match self {
+            RuntimeBackend::Real(mgr) => mgr.stop_agent(agent_id).await,
+            #[cfg(test)]
+            RuntimeBackend::Mock(mock) => mock.stop_agent(agent_id).await,
+        }
+    }
+
+    pub async fn stop_all(&self) -> Result<()> {
+        match self {
+            RuntimeBackend::Real(mgr) => mgr.stop_all().await,
+            #[cfg(test)]
+            RuntimeBackend::Mock(mock) => mock.stop_all().await,
+        }
+    }
+
+    pub async fn get_agent(&self, agent_id: &str) -> Option<RuntimeAgentInfo> {
+        match self {
+            RuntimeBackend::Real(mgr) => mgr.get_agent(agent_id).await,
+            #[cfg(test)]
+            RuntimeBackend::Mock(mock) => mock.get_agent(agent_id).await,
+        }
+    }
+
+    pub async fn list_agents(&self) -> Vec<RuntimeAgentInfo> {
+        match self {
+            RuntimeBackend::Real(mgr) => mgr.list_agents().await,
+            #[cfg(test)]
+            RuntimeBackend::Mock(mock) => mock.list_agents().await,
+        }
+    }
+
+    pub async fn execute_handoff(
+        &self,
+        req: HandoffRequest,
+        cli_binary_override: Option<PathBuf>,
+        dry_run: bool,
+    ) -> Result<HandoffOutcome> {
+        match self {
+            RuntimeBackend::Real(mgr) => {
+                mgr.execute_handoff(req, cli_binary_override, dry_run).await
+            }
+            #[cfg(test)]
+            RuntimeBackend::Mock(mock) => {
+                mock.execute_handoff(req, cli_binary_override, dry_run)
+                    .await
+            }
+        }
+    }
+}
+
+/// Shared daemon state owned by `rlyd` across HTTP, JSON-RPC, WebSocket, and background tasks.
+pub struct DaemonState {
+    pub repo_root: PathBuf,
+    pub lock_info: DaemonLockInfo,
+    pub store: Arc<dyn StateStore>,
+    pub git: Arc<dyn GitPlumbing>,
+    pub config: RelayConfig,
+    pub gate: Arc<ShadowGateEngine>,
+    pub runtime: RuntimeBackend,
+    pub events_tx: broadcast::Sender<DaemonEvent>,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub active_team: RwLock<Option<String>>,
+    pub governance_mode: RwLock<GovernanceMode>,
+    pub telemetry: RwLock<BTreeMap<String, AgentTelemetry>>,
+    pub agent_policies: RwLock<BTreeMap<String, AgentPolicyRecord>>,
+    pub approvals: RwLock<BTreeMap<String, (PendingApproval, Option<DeferredApprovalAction>)>>,
+    pub handoff_in_flight: RwLock<HashSet<String>>,
+}
+
+impl DaemonState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        repo_root: PathBuf,
+        lock_info: DaemonLockInfo,
+        store: Arc<dyn StateStore>,
+        git: Arc<dyn GitPlumbing>,
+        config: RelayConfig,
+        gate: Arc<ShadowGateEngine>,
+        runtime: RuntimeBackend,
+        shutdown_tx: watch::Sender<bool>,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(1024);
+        Self {
+            repo_root,
+            lock_info,
+            store,
+            git,
+            config,
+            gate,
+            runtime,
+            events_tx,
+            shutdown_tx,
+            active_team: RwLock::new(None),
+            governance_mode: RwLock::new(GovernanceMode::Autonomous),
+            telemetry: RwLock::new(BTreeMap::new()),
+            agent_policies: RwLock::new(BTreeMap::new()),
+            approvals: RwLock::new(BTreeMap::new()),
+            handoff_in_flight: RwLock::new(HashSet::new()),
+        }
+    }
+
+    pub fn broadcast(&self, event: DaemonEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    pub fn request_shutdown(&self) {
+        self.broadcast(DaemonEvent::DaemonShuttingDown {
+            pid: self.lock_info.pid,
+        });
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub async fn status(&self) -> Result<DaemonStatusResponse> {
+        let agents = self.runtime.list_agents().await;
+        let telemetry: Vec<AgentTelemetry> = self.telemetry.read().await.values().cloned().collect();
+        let pending_approvals: Vec<PendingApproval> = self
+            .approvals
+            .read()
+            .await
+            .values()
+            .filter(|(a, _)| !a.resolved)
+            .map(|(a, _)| a.clone())
+            .collect();
+        let active_team = self.active_team.read().await.clone();
+        let governance_mode = *self.governance_mode.read().await;
+        let gate = self.gate_status().await?;
+
+        Ok(DaemonStatusResponse {
+            pid: self.lock_info.pid,
+            host: self.lock_info.host.clone(),
+            port: self.lock_info.port,
+            repo_root: self.repo_root.clone(),
+            active_team,
+            governance_mode,
+            agents,
+            telemetry,
+            pending_approvals,
+            gate,
+        })
+    }
+
+    pub fn list_teams(&self) -> Result<Vec<TeamBlueprint>> {
+        list_team_blueprints(&self.repo_root)
+    }
+
+    pub async fn team_up(&self, req: TeamUpRequest) -> Result<TeamUpResponse> {
+        let blueprint = load_team_blueprint(&self.repo_root, &req.team_name)?;
+        *self.active_team.write().await = Some(blueprint.team.name.clone());
+        *self.governance_mode.write().await = blueprint.team.mode;
+
+        let pinned_decisions_prompt = self.render_pinned_decisions_prompt()?;
+        let objective = req
+            .initial_objective
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if blueprint.team.description.trim().is_empty() {
+                    format!("Team {}", blueprint.team.name)
+                } else {
+                    blueprint.team.description.clone()
+                }
+            });
+
+        let mut workspaces = Vec::with_capacity(blueprint.agents.len());
+        let mut agents = Vec::with_capacity(blueprint.agents.len());
+
+        for spec in &blueprint.agents {
+            let compute = ComputeProfile {
+                cli: spec.cli.clone(),
+                model: spec.default_model.clone(),
+                effort: spec.default_effort,
+            };
+            let ws = self.ensure_workspace(&spec.name, &spec.name, spec.role, &compute)?;
+            let cli_override = req.cli_binary_overrides.get(&spec.cli).cloned();
+
+            self.agent_policies.write().await.insert(
+                spec.name.clone(),
+                AgentPolicyRecord {
+                    context_policy: spec.context_policy.clone(),
+                    pinned_objective: objective.clone(),
+                    cli_binary_override: cli_override.clone(),
+                    dry_run: req.dry_run,
+                },
+            );
+
+            let spawn_cfg = SpawnConfig {
+                agent_id: spec.name.clone(),
+                workspace_id: ws.id.clone(),
+                workspace_path: ws.path.clone(),
+                role: spec.role,
+                compute: compute.clone(),
+                mode: AdapterMode::StructuredStream,
+                initial_prompt: req.initial_objective.clone(),
+                append_system_prompt: pinned_decisions_prompt.clone(),
+                mcp_config_path: None,
+                settings_path: None,
+                json_schema: None,
+                resume_session_id: None,
+                agy_mode: None,
+                env: BTreeMap::new(),
+                cli_binary_override: cli_override,
+                extra_args: Vec::new(),
+            };
+
+            let info = self.runtime.spawn_agent(spawn_cfg, req.dry_run).await?;
+            self.register_telemetry_from_info(&info).await;
+            workspaces.push(ws);
+            agents.push(info);
+        }
+
+        Ok(TeamUpResponse {
+            blueprint,
+            workspaces,
+            agents,
+        })
+    }
+
+    pub async fn spawn_agent(&self, req: SpawnAgentRequest) -> Result<RuntimeAgentInfo> {
+        let agent_name = req.name.trim();
+        if agent_name.is_empty() {
+            return Err(RlyError::InvalidArgument(
+                "agent name cannot be empty".to_string(),
+            ));
+        }
+        let ws_name = req
+            .workspace_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(agent_name);
+
+        let role = req.role.unwrap_or(AgentRole::Worker);
+        let compute = ComputeProfile {
+            cli: req.cli.clone(),
+            model: req
+                .model
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "default".to_string()),
+            effort: req.effort.unwrap_or(EffortLevel::Medium),
+        };
+
+        let ws = self.ensure_workspace(ws_name, agent_name, role, &compute)?;
+        let pinned_decisions_prompt = self.render_pinned_decisions_prompt()?;
+        let objective = req
+            .prompt
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Task for agent {agent_name}"));
+
+        self.agent_policies.write().await.insert(
+            agent_name.to_string(),
+            AgentPolicyRecord {
+                context_policy: None,
+                pinned_objective: objective,
+                cli_binary_override: req.cli_binary_override.clone(),
+                dry_run: req.dry_run,
+            },
+        );
+
+        let spawn_cfg = SpawnConfig {
+            agent_id: agent_name.to_string(),
+            workspace_id: ws.id.clone(),
+            workspace_path: ws.path.clone(),
+            role,
+            compute,
+            mode: req.mode,
+            initial_prompt: req.prompt.clone(),
+            append_system_prompt: pinned_decisions_prompt,
+            mcp_config_path: None,
+            settings_path: None,
+            json_schema: None,
+            resume_session_id: None,
+            agy_mode: None,
+            env: req.env.clone(),
+            cli_binary_override: req.cli_binary_override.clone(),
+            extra_args: req.extra_args.clone(),
+        };
+
+        let info = self.runtime.spawn_agent(spawn_cfg, req.dry_run).await?;
+        self.register_telemetry_from_info(&info).await;
+        Ok(info)
+    }
+
+    pub async fn get_agent(&self, agent_id: &str) -> Result<RuntimeAgentInfo> {
+        self.runtime
+            .get_agent(agent_id)
+            .await
+            .ok_or_else(|| RlyError::AgentNotFound(agent_id.to_string()))
+    }
+
+    pub async fn list_agents(&self) -> Vec<RuntimeAgentInfo> {
+        self.runtime.list_agents().await
+    }
+
+    pub async fn stop_agent(&self, agent_id: &str) -> Result<()> {
+        self.runtime.stop_agent(agent_id).await?;
+        if let Some(tel) = self.telemetry.write().await.get_mut(agent_id) {
+            tel.status = AgentStatus::Stopped;
+            tel.pid = None;
+            tel.updated_at_ms = now_ms();
+            self.broadcast(DaemonEvent::TelemetryUpdate {
+                telemetry: tel.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn send_prompt(&self, agent_id: &str, prompt: &str) -> Result<()> {
+        self.runtime.send_prompt(agent_id, prompt).await
+    }
+
+    pub async fn handoff_agent(
+        &self,
+        agent_id: &str,
+        req: ApiHandoffRequest,
+    ) -> Result<HandoffOutcome> {
+        let workspace_id = self.resolve_agent_workspace(agent_id).await?;
+        let policy = self
+            .agent_policies
+            .read()
+            .await
+            .get(agent_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let trigger = req.trigger.unwrap_or(HandoffTrigger::UserRequested);
+        let pinned_objective = req
+            .pinned_objective
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| policy.pinned_objective.clone());
+
+        let handoff_req = HandoffRequest {
+            agent_id: agent_id.to_string(),
+            workspace_id,
+            trigger,
+            pinned_objective,
+            summary: req.summary,
+            ruled_out_paths: req.ruled_out_paths,
+            next_actions: req.next_actions,
+            target_compute: None,
+        };
+
+        let mode = *self.governance_mode.read().await;
+        if mode == GovernanceMode::Supervised && !req.force {
+            let approval = self
+                .create_pending_approval(
+                    ApprovalKind::ContextHandoff,
+                    agent_id,
+                    format!("Supervised approval required for handoff ({trigger})"),
+                    None,
+                    Some(trigger),
+                    Some(DeferredApprovalAction::Handoff {
+                        request: handoff_req,
+                        cli_binary_override: policy.cli_binary_override,
+                        dry_run: policy.dry_run,
+                    }),
+                )
+                .await;
+            return Err(RlyError::ApprovalRequired {
+                approval_id: approval.id,
+                reason: approval.reason,
+            });
+        }
+
+        self.execute_handoff_now(handoff_req, policy.cli_binary_override, policy.dry_run)
+            .await
+    }
+
+    pub async fn compute_switch_agent(
+        &self,
+        agent_id: &str,
+        req: ApiComputeRequest,
+    ) -> Result<HandoffOutcome> {
+        let workspace_id = self.resolve_agent_workspace(agent_id).await?;
+        let policy = self
+            .agent_policies
+            .read()
+            .await
+            .get(agent_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let target_compute = ComputeProfile {
+            cli: req.cli.clone(),
+            model: req.model.clone(),
+            effort: req.effort.unwrap_or(EffortLevel::High),
+        };
+        let cli_override = req.cli_binary_override.or(policy.cli_binary_override);
+
+        let handoff_req = HandoffRequest {
+            agent_id: agent_id.to_string(),
+            workspace_id,
+            trigger: HandoffTrigger::ComputeEscalation,
+            pinned_objective: policy.pinned_objective.clone(),
+            summary: req.summary,
+            ruled_out_paths: req.ruled_out_paths,
+            next_actions: req.next_actions,
+            target_compute: Some(target_compute.clone()),
+        };
+
+        let mode = *self.governance_mode.read().await;
+        if mode == GovernanceMode::Supervised && !req.force {
+            let approval = self
+                .create_pending_approval(
+                    ApprovalKind::ComputeEscalation,
+                    agent_id,
+                    format!(
+                        "Supervised approval required for compute switch to {}/{}/{}",
+                        target_compute.cli, target_compute.model, target_compute.effort
+                    ),
+                    Some(target_compute),
+                    Some(HandoffTrigger::ComputeEscalation),
+                    Some(DeferredApprovalAction::Handoff {
+                        request: handoff_req,
+                        cli_binary_override: cli_override,
+                        dry_run: policy.dry_run,
+                    }),
+                )
+                .await;
+            return Err(RlyError::ApprovalRequired {
+                approval_id: approval.id,
+                reason: approval.reason,
+            });
+        }
+
+        self.execute_handoff_now(handoff_req, cli_override, policy.dry_run)
+            .await
+    }
+
+    /// Execute a `Checkpoint -> HandoffBrief -> Respawn` transition through `RuntimeBackend`,
+    /// update live telemetry, and broadcast `HandoffCompleted` + `TelemetryUpdate`.
+    pub async fn execute_handoff_now(
+        &self,
+        req: HandoffRequest,
+        cli_binary_override: Option<PathBuf>,
+        dry_run: bool,
+    ) -> Result<HandoffOutcome> {
+        let agent_id = req.agent_id.clone();
+        let workspace_id = req.workspace_id.clone();
+
+        if let Some(tel) = self.telemetry.write().await.get_mut(&agent_id) {
+            tel.status = AgentStatus::HandingOff;
+            tel.updated_at_ms = now_ms();
+        }
+
+        let outcome = self
+            .runtime
+            .execute_handoff(req, cli_binary_override, dry_run)
+            .await?;
+
+        let updated_tel = {
+            let mut map = self.telemetry.write().await;
+            let entry = map
+                .entry(agent_id.clone())
+                .or_insert_with(|| AgentTelemetry {
+                    agent_id: agent_id.clone(),
+                    workspace_id: workspace_id.clone(),
+                    compute: outcome.new_compute.clone(),
+                    status: AgentStatus::Running,
+                    session_id: outcome.respawned_session_id.clone(),
+                    pid: outcome.respawned_pid,
+                    usage: TokenUsage::default(),
+                    utilization: 0.0,
+                    consecutive_gate_failures: 0,
+                    handoff_count: 0,
+                    warn_triggered: false,
+                    compact_triggered: false,
+                    updated_at_ms: now_ms(),
+                });
+            entry.compute = outcome.new_compute.clone();
+            entry.status = AgentStatus::Running;
+            entry.pid = outcome.respawned_pid;
+            entry.session_id = outcome.respawned_session_id.clone();
+            entry.usage = TokenUsage::default();
+            entry.utilization = 0.0;
+            entry.consecutive_gate_failures = 0;
+            entry.handoff_count = entry.handoff_count.saturating_add(1);
+            entry.warn_triggered = false;
+            entry.compact_triggered = false;
+            entry.updated_at_ms = now_ms();
+            entry.clone()
+        };
+
+        self.broadcast(DaemonEvent::HandoffCompleted {
+            outcome: Box::new(outcome.clone()),
+        });
+        self.broadcast(DaemonEvent::TelemetryUpdate {
+            telemetry: updated_tel,
+        });
+
+        Ok(outcome)
+    }
+
+    pub async fn create_pending_approval(
+        &self,
+        kind: ApprovalKind,
+        agent_id: &str,
+        reason: String,
+        requested_compute: Option<ComputeProfile>,
+        trigger: Option<HandoffTrigger>,
+        deferred: Option<DeferredApprovalAction>,
+    ) -> PendingApproval {
+        let approval = PendingApproval {
+            id: new_ulid(),
+            kind,
+            agent_id: agent_id.to_string(),
+            reason,
+            requested_compute,
+            trigger,
+            created_at_ms: now_ms(),
+            resolved: false,
+            approved: None,
+        };
+        self.approvals
+            .write()
+            .await
+            .insert(approval.id.clone(), (approval.clone(), deferred));
+        self.broadcast(DaemonEvent::ApprovalRequired {
+            approval: approval.clone(),
+        });
+        approval
+    }
+
+    pub async fn list_approvals(&self) -> Vec<PendingApproval> {
+        self.approvals
+            .read()
+            .await
+            .values()
+            .map(|(a, _)| a.clone())
+            .collect()
+    }
+
+    pub async fn resolve_approval(
+        &self,
+        approval_id: &str,
+        approve: bool,
+    ) -> Result<ResolveApprovalResponse> {
+        let (approval, deferred) = {
+            let mut guard = self.approvals.write().await;
+            let entry = guard.get_mut(approval_id).ok_or_else(|| {
+                RlyError::InvalidArgument(format!("approval `{approval_id}` not found"))
+            })?;
+            if entry.0.resolved {
+                return Err(RlyError::InvalidArgument(format!(
+                    "approval `{approval_id}` is already resolved"
+                )));
+            }
+            entry.0.resolved = true;
+            entry.0.approved = Some(approve);
+            let deferred = entry.1.take();
+            (entry.0.clone(), deferred)
+        };
+
+        self.broadcast(DaemonEvent::ApprovalResolved {
+            approval: approval.clone(),
+        });
+
+        let mut handoff = None;
+        if approve {
+            if let Some(action) = deferred {
+                match action {
+                    DeferredApprovalAction::Handoff {
+                        request,
+                        cli_binary_override,
+                        dry_run,
+                    } => {
+                        let outcome = self
+                            .execute_handoff_now(request, cli_binary_override, dry_run)
+                            .await?;
+                        handoff = Some(outcome);
+                    }
+                    DeferredApprovalAction::Spawn { request } => {
+                        let _ = self.spawn_agent(request).await?;
+                    }
+                }
+            }
+        }
+
+        Ok(ResolveApprovalResponse { approval, handoff })
+    }
+
+    pub fn checkpoint(&self, req: CheckpointApiRequest) -> Result<StateNode> {
+        let ws = self
+            .store
+            .get_workspace(&req.workspace)?
+            .ok_or_else(|| RlyError::WorkspaceNotFound(req.workspace.clone()))?;
+
+        let state_id = new_ulid();
+        let git_tree_sha = self.git.checkpoint_tree(&ws.id, &ws.path, &state_id)?;
+        let parents: Vec<String> = ws.head_state_id.into_iter().collect();
+        let verification = if req.ready_for_gate {
+            VerificationState::Queued
+        } else {
+            VerificationState::Unverified
+        };
+
+        let node = StateNode {
+            id: state_id,
+            git_tree_sha,
+            parents,
+            workspace_id: ws.id.clone(),
+            agent_id: req.agent_id.unwrap_or(ws.agent_id),
+            role: ws.role,
+            compute: req.compute.unwrap_or(ws.compute),
+            timestamp_ms: now_ms(),
+            intent: req.summary,
+            handoff_id: None,
+            ready_for_gate: req.ready_for_gate,
+            touched_symbols: Vec::new(),
+            verification,
+        };
+
+        self.store.insert_state_node(&node)?;
+        self.store.update_workspace_head(&ws.id, Some(&node.id))?;
+        Ok(node)
+    }
+
+    pub fn rewind(&self, req: RewindApiRequest) -> Result<RewindApiResponse> {
+        let ws = self
+            .store
+            .get_workspace(&req.workspace)?
+            .ok_or_else(|| RlyError::WorkspaceNotFound(req.workspace.clone()))?;
+        let node = self
+            .store
+            .get_state_node(&req.state_id)?
+            .ok_or_else(|| RlyError::StateNodeNotFound(req.state_id.clone()))?;
+
+        self.git.rewind_tree(&ws.id, &ws.path, &node.git_tree_sha)?;
+        self.store.update_workspace_head(&ws.id, Some(&node.id))?;
+
+        Ok(RewindApiResponse {
+            workspace_id: ws.id,
+            workspace_name: ws.name,
+            target_state_id: node.id,
+            target_tree_sha: node.git_tree_sha,
+        })
+    }
+
+    pub fn fork(&self, req: ForkApiRequest) -> Result<WorkspaceRecord> {
+        validate_workspace_name(&req.new_name)?;
+        if self.store.get_workspace(&req.new_name)?.is_some() {
+            return Err(RlyError::WorkspaceAlreadyExists(req.new_name));
+        }
+
+        let source = self
+            .store
+            .get_workspace(&req.workspace)?
+            .ok_or_else(|| RlyError::WorkspaceNotFound(req.workspace.clone()))?;
+
+        let tree_sha = match source.head_state_id.as_deref() {
+            Some(head_id) => {
+                let head_node = self
+                    .store
+                    .get_state_node(head_id)?
+                    .ok_or_else(|| RlyError::StateNodeNotFound(head_id.to_string()))?;
+                head_node.git_tree_sha
+            }
+            None => source.base_tree_sha.clone(),
+        };
+
+        let driver = default_workspace_driver(&self.repo_root);
+        let port_offset = self.store.next_port_offset(
+            self.config.workspace.port_offset_base,
+            self.config.workspace.port_offset_step,
+        )?;
+        let new_path = workspaces_dir(&self.repo_root).join(&req.new_name);
+        driver.materialize(
+            &self.repo_root,
+            &new_path,
+            &tree_sha,
+            self.git.as_ref(),
+            &self.config,
+        )?;
+
+        let forked = WorkspaceRecord {
+            id: req.new_name.clone(),
+            name: req.new_name.clone(),
+            path: new_path,
+            agent_id: req.agent_id.unwrap_or_else(|| req.new_name.clone()),
+            role: req.role.unwrap_or(source.role),
+            compute: req.compute.unwrap_or(source.compute),
+            base_tree_sha: tree_sha,
+            head_state_id: source.head_state_id,
+            port_offset,
+            driver_kind: driver.kind(),
+            status: WorkspaceStatus::Forked,
+            created_at_ms: now_ms(),
+        };
+
+        self.store.insert_workspace(&forked)?;
+        Ok(forked)
+    }
+
+    pub async fn gate_run(&self) -> Result<GateRunOutcome> {
+        let gate = Arc::clone(&self.gate);
+        let outcome = tokio::task::spawn_blocking(move || gate.run_queue())
+            .await
+            .map_err(|err| RlyError::Daemon(format!("gate task join error: {err}")))??;
+
+        self.broadcast(DaemonEvent::GateUpdate {
+            outcome: outcome.clone(),
+        });
+
+        // Update consecutive gate failure counters for processed agents.
+        {
+            let mut tel_map = self.telemetry.write().await;
+            for cand in &outcome.processed {
+                if let Some(tel) = tel_map.get_mut(&cand.agent_id) {
+                    match cand.state {
+                        VerificationState::Integrated(_) => {
+                            tel.consecutive_gate_failures = 0;
+                        }
+                        VerificationState::Failed(_) | VerificationState::Conflict(_) => {
+                            tel.consecutive_gate_failures =
+                                tel.consecutive_gate_failures.saturating_add(1);
+                        }
+                        VerificationState::Unverified | VerificationState::Queued => {}
+                    }
+                    tel.updated_at_ms = now_ms();
+                }
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    pub async fn gate_status(&self) -> Result<GateStatus> {
+        let gate = Arc::clone(&self.gate);
+        tokio::task::spawn_blocking(move || gate.status())
+            .await
+            .map_err(|err| RlyError::Daemon(format!("gate status join error: {err}")))?
+    }
+
+    pub async fn team_control(&self, req: TeamControlRequest) -> Result<TeamControlResponse> {
+        if req.caller_role != AgentRole::Lead {
+            return Err(RlyError::Auth(format!(
+                "team_control action `{}` is restricted to Lead agents (caller `{}` has role `{}`)",
+                req.action, req.caller_agent_id, req.caller_role
+            )));
+        }
+
+        match req.action.trim().to_ascii_lowercase().as_str() {
+            "spawn" => {
+                let spawn_req = req.spawn.ok_or_else(|| {
+                    RlyError::InvalidArgument(
+                        "team_control action `spawn` requires `spawn` payload".to_string(),
+                    )
+                })?;
+                let mode = *self.governance_mode.read().await;
+                if mode == GovernanceMode::Supervised {
+                    let worker_name = spawn_req.name.clone();
+                    let reason = req.reason.unwrap_or_else(|| {
+                        format!(
+                            "Lead `{}` requested spawning worker `{}`",
+                            req.caller_agent_id, worker_name
+                        )
+                    });
+                    let approval = self
+                        .create_pending_approval(
+                            ApprovalKind::WorkerSpawn,
+                            &worker_name,
+                            reason,
+                            None,
+                            None,
+                            Some(DeferredApprovalAction::Spawn { request: spawn_req }),
+                        )
+                        .await;
+                    return Ok(TeamControlResponse {
+                        action: "spawn".to_string(),
+                        status: "approval_required".to_string(),
+                        agent: None,
+                        handoff: None,
+                        pending_approval: Some(approval),
+                    });
+                }
+
+                let agent = self.spawn_agent(spawn_req).await?;
+                Ok(TeamControlResponse {
+                    action: "spawn".to_string(),
+                    status: "spawned".to_string(),
+                    agent: Some(agent),
+                    handoff: None,
+                    pending_approval: None,
+                })
+            }
+            "escalate" => {
+                let target_id = req.target_agent_id.ok_or_else(|| {
+                    RlyError::InvalidArgument(
+                        "team_control action `escalate` requires `target_agent_id`".to_string(),
+                    )
+                })?;
+                let compute_req = req.compute.ok_or_else(|| {
+                    RlyError::InvalidArgument(
+                        "team_control action `escalate` requires `compute` payload".to_string(),
+                    )
+                })?;
+
+                match self.compute_switch_agent(&target_id, compute_req).await {
+                    Ok(outcome) => Ok(TeamControlResponse {
+                        action: "escalate".to_string(),
+                        status: "escalated".to_string(),
+                        agent: self.runtime.get_agent(&target_id).await,
+                        handoff: Some(outcome),
+                        pending_approval: None,
+                    }),
+                    Err(RlyError::ApprovalRequired { approval_id, .. }) => {
+                        let approval = self
+                            .approvals
+                            .read()
+                            .await
+                            .get(&approval_id)
+                            .map(|(a, _)| a.clone());
+                        Ok(TeamControlResponse {
+                            action: "escalate".to_string(),
+                            status: "approval_required".to_string(),
+                            agent: None,
+                            handoff: None,
+                            pending_approval: approval,
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            "pause" => {
+                let target_id = req.target_agent_id.ok_or_else(|| {
+                    RlyError::InvalidArgument(
+                        "team_control action `pause` requires `target_agent_id`".to_string(),
+                    )
+                })?;
+                self.stop_agent(&target_id).await?;
+                Ok(TeamControlResponse {
+                    action: "pause".to_string(),
+                    status: "paused".to_string(),
+                    agent: self.runtime.get_agent(&target_id).await,
+                    handoff: None,
+                    pending_approval: None,
+                })
+            }
+            other => Err(RlyError::InvalidArgument(format!(
+                "unknown team_control action `{other}` (expected spawn|escalate|pause)"
+            ))),
+        }
+    }
+
+    pub async fn register_telemetry_from_info(&self, info: &RuntimeAgentInfo) {
+        let tel = AgentTelemetry {
+            agent_id: info.agent_id.clone(),
+            workspace_id: info.workspace_id.clone(),
+            compute: info.compute.clone(),
+            status: info.status,
+            session_id: info.session_id.clone(),
+            pid: info.pid,
+            usage: TokenUsage::default(),
+            utilization: 0.0,
+            consecutive_gate_failures: 0,
+            handoff_count: info.handoff_count,
+            warn_triggered: false,
+            compact_triggered: false,
+            updated_at_ms: now_ms(),
+        };
+        self.telemetry
+            .write()
+            .await
+            .insert(info.agent_id.clone(), tel.clone());
+        self.broadcast(DaemonEvent::TelemetryUpdate { telemetry: tel });
+    }
+
+    async fn resolve_agent_workspace(&self, agent_id: &str) -> Result<String> {
+        if let Some(info) = self.runtime.get_agent(agent_id).await {
+            return Ok(info.workspace_id);
+        }
+        if let Some(tel) = self.telemetry.read().await.get(agent_id) {
+            return Ok(tel.workspace_id.clone());
+        }
+        if let Some(ws) = self.store.get_workspace(agent_id)? {
+            return Ok(ws.id);
+        }
+        Err(RlyError::AgentNotFound(agent_id.to_string()))
+    }
+
+    fn ensure_workspace(
+        &self,
+        ws_name: &str,
+        agent_id: &str,
+        role: AgentRole,
+        compute: &ComputeProfile,
+    ) -> Result<WorkspaceRecord> {
+        validate_workspace_name(ws_name)?;
+        if let Some(existing) = self.store.get_workspace(ws_name)? {
+            return Ok(existing);
+        }
+
+        let driver = default_workspace_driver(&self.repo_root);
+        let port_offset = self.store.next_port_offset(
+            self.config.workspace.port_offset_base,
+            self.config.workspace.port_offset_step,
+        )?;
+        let base_tree_sha = self.git.head_tree_sha()?;
+        let ws_path = workspaces_dir(&self.repo_root).join(ws_name);
+        driver.materialize(
+            &self.repo_root,
+            &ws_path,
+            &base_tree_sha,
+            self.git.as_ref(),
+            &self.config,
+        )?;
+
+        let ws = WorkspaceRecord {
+            id: ws_name.to_string(),
+            name: ws_name.to_string(),
+            path: ws_path,
+            agent_id: agent_id.to_string(),
+            role,
+            compute: compute.clone(),
+            base_tree_sha,
+            head_state_id: None,
+            port_offset,
+            driver_kind: driver.kind(),
+            status: WorkspaceStatus::Active,
+            created_at_ms: now_ms(),
+        };
+
+        self.store.insert_workspace(&ws)?;
+        Ok(ws)
+    }
+
+    fn render_pinned_decisions_prompt(&self) -> Result<Option<String>> {
+        let decisions = self.store.list_pinned_decisions()?;
+        if decisions.is_empty() {
+            return Ok(None);
+        }
+        let mut out = String::from("Pinned #team-decisions (MUST OBEY):\n");
+        for dec in decisions {
+            out.push_str(&format!("- [{}] {}\n", dec.from_agent, dec.body));
+        }
+        Ok(Some(out))
+    }
+}
+
+fn validate_workspace_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.trim() != name {
+        return Err(RlyError::InvalidArgument(
+            "workspace name must be non-empty without leading or trailing whitespace".to_string(),
+        ));
+    }
+    if name == "." || name == ".." {
+        return Err(RlyError::InvalidArgument(format!(
+            "invalid workspace name `{name}`"
+        )));
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control())
+    {
+        return Err(RlyError::InvalidArgument(format!(
+            "workspace name `{name}` contains invalid path characters"
+        )));
+    }
+    Ok(())
+}

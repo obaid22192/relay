@@ -1,29 +1,57 @@
+use std::collections::BTreeMap;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rly_core::{
-    default_workspace_driver, ensure_relay_dirs, find_repo_root, load_config, new_ulid, now_ms,
-    relay_db_path, relay_dir, workspaces_dir, write_default_config, AgentRole, ComputeProfile,
-    GateRunOutcome, GateStatus, GitCliPlumbing, GitPlumbing, PromoteCompiler, PromoteRequest,
-    PromoteResult, RelayConfig, Result, RlyError, ShadowGate, SqliteStateStore, StateNode,
-    StateStore, VerificationState, WorkspaceDriver, WorkspaceEnv, WorkspaceRecord, WorkspaceStatus,
-    RELAY_CONFIG_FILE, SHADOW_MAIN_REF,
+    daemon_lock_path, default_workspace_driver, ensure_relay_dirs, find_repo_root,
+    list_team_blueprints, load_config, load_team_blueprint, new_ulid, now_ms, relay_db_path,
+    relay_dir, save_team_blueprint, workspaces_dir, write_default_config, AdapterMode,
+    AgentMessage, AgentRole, ApiComputeRequest, ApiHandoffRequest, BusMessagesQuery,
+    BusSendRequest, ComputeProfile, ContextPolicy, EffortLevel, GateRunOutcome, GateStatus,
+    GitCliPlumbing, GitPlumbing, GovernanceMode, HandoffTrigger, PromoteCompiler, PromoteRequest,
+    PromoteResult, RelayConfig, Result, RlyError, ShadowGate, SpawnAgentRequest, SqliteStateStore,
+    StateNode, StateStore, TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest,
+    VerificationState, WorkspaceDriver, WorkspaceEnv, WorkspaceRecord, WorkspaceStatus,
+    CHANNEL_TEAM_DECISIONS, DEFAULT_DAEMON_HOST, RELAY_CONFIG_FILE, SHADOW_MAIN_REF,
 };
+use rly_daemon::DaemonConfig;
 use rly_gate::ShadowGateEngine;
+use rly_mcp::{
+    parse_hook_stdin_json, run_hook_pre_edit, run_mcp_stdio, safe_allow_response, DaemonHttpClient,
+    McpServerConfig,
+};
 
 use crate::cli::{
-    CheckpointArgs, Cli, Commands, ForkArgs, GateCommand, InitArgs, LogArgs, PromoteArgs,
-    RewindArgs, WsCommand, WsCreateArgs, WsEnvArgs,
+    AttachArgs, BusCommand, BusReadArgs, BusSendArgs, CheckpointArgs, Cli, Commands, ComputeArgs,
+    DaemonCommand, ForkArgs, GateCommand, HandoffArgs, HookCommand, HookPreEditArgs, InitArgs,
+    LogArgs, McpCommand, McpServeArgs, PromoteArgs, RewindArgs, RunArgs, TeamCommand,
+    TeamCreateArgs, TeamExportArgs, UpArgs, WsCommand, WsCreateArgs, WsEnvArgs,
 };
 use crate::format::{
-    format_checkpoint, format_gate_run, format_gate_status, format_init, format_log,
-    format_promote, format_rewind, format_workspace_created, format_workspace_env,
-    format_workspace_list, to_pretty_json, InitOutput, RewindOutput,
+    format_agent_spawned, format_bus_message, format_bus_messages, format_checkpoint,
+    format_daemon_status, format_daemon_stop, format_daemon_stopped, format_gate_run,
+    format_gate_status, format_handoff_outcome, format_hook_pre_edit, format_init, format_log,
+    format_promote, format_rewind, format_team_created, format_team_export, format_team_list,
+    format_team_up, format_workspace_created, format_workspace_env, format_workspace_list,
+    to_pretty_json, AttachOutput, DaemonStopOutput, DaemonStoppedOutput, InitOutput, RewindOutput,
+    TeamCreateOutput, TeamExportOutput,
 };
 
-pub fn dispatch(cli: Cli) -> Result<String> {
-    let repo_root = resolve_repo_root(cli.repo.as_deref())?;
+pub async fn dispatch(cli: Cli) -> Result<String> {
     let json = cli.json;
+
+    // `rly hook pre-edit` must never fail a user session even outside a Git repository.
+    if let Commands::Hook(hook_args) = cli.command {
+        return match hook_args.command {
+            HookCommand::PreEdit(args) => cmd_hook_pre_edit(cli.repo.as_deref(), &args, json).await,
+        };
+    }
+
+    let repo_root = resolve_repo_root(cli.repo.as_deref())?;
 
     match cli.command {
         Commands::Init(args) => cmd_init(&repo_root, &args, json),
@@ -150,6 +178,25 @@ pub fn dispatch(cli: Cli) -> Result<String> {
                 Ok(format_promote(&result))
             }
         }
+        Commands::Up(args) => cmd_up(&repo_root, &args, json).await,
+        Commands::Daemon(daemon_args) => cmd_daemon(&repo_root, daemon_args.command, json).await,
+        Commands::Team(team_args) => match team_args.command {
+            TeamCommand::List => cmd_team_list(&repo_root, json).await,
+            TeamCommand::Create(args) => cmd_team_create(&repo_root, &args, json),
+            TeamCommand::Export(args) => cmd_team_export(&repo_root, &args, json).await,
+        },
+        Commands::Run(args) => cmd_run(&repo_root, &args, json).await,
+        Commands::Attach(args) => cmd_attach(&repo_root, &args, json).await,
+        Commands::Handoff(args) => cmd_handoff(&repo_root, &args, json).await,
+        Commands::Compute(args) => cmd_compute(&repo_root, &args, json).await,
+        Commands::Bus(bus_args) => match bus_args.command {
+            BusCommand::Send(args) => cmd_bus_send(&repo_root, &args, json).await,
+            BusCommand::Read(args) => cmd_bus_read(&repo_root, &args, json).await,
+        },
+        Commands::Mcp(mcp_args) => match mcp_args.command {
+            McpCommand::Serve(args) => cmd_mcp_serve(&repo_root, &args).await,
+        },
+        Commands::Hook(_) => unreachable!("handled above"),
     }
 }
 
@@ -494,6 +541,607 @@ pub fn promote_with(
         workspace_id,
     };
     compiler.promote(&req)
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2 command implementations
+// ---------------------------------------------------------------------------
+
+async fn try_live_client(repo_root: &Path) -> Option<DaemonHttpClient> {
+    let client = DaemonHttpClient::from_repo_root(repo_root).ok()?;
+    if client.health().await.is_ok() {
+        Some(client)
+    } else {
+        None
+    }
+}
+
+async fn cmd_up(repo_root: &Path, args: &UpArgs, json: bool) -> Result<String> {
+    require_initialized(repo_root)?;
+    // Validate blueprint exists before starting/calling daemon.
+    let _blueprint = load_team_blueprint(repo_root, &args.team)?;
+
+    if args.foreground {
+        let cfg = DaemonConfig {
+            repo_root: repo_root.to_path_buf(),
+            host: DEFAULT_DAEMON_HOST.to_string(),
+            port: args.port,
+            team: Some(args.team.clone()),
+        };
+        rly_daemon::run_daemon_forever(cfg).await?;
+        return Ok(String::new());
+    }
+
+    let client = match try_live_client(repo_root).await {
+        Some(c) => c,
+        None => spawn_background_daemon_and_wait(repo_root, args.port).await?,
+    };
+
+    let resp = client
+        .team_up(&TeamUpRequest {
+            team_name: args.team.clone(),
+            initial_objective: None,
+            cli_binary_overrides: BTreeMap::new(),
+            dry_run: args.dry_run,
+        })
+        .await?;
+
+    if json {
+        to_pretty_json(&resp)
+    } else {
+        Ok(format_team_up(&resp))
+    }
+}
+
+async fn spawn_background_daemon_and_wait(
+    repo_root: &Path,
+    port: u16,
+) -> Result<DaemonHttpClient> {
+    let current_exe = std::env::current_exe()?;
+    let sibling_rlyd = current_exe.with_file_name(if cfg!(windows) {
+        "rlyd.exe"
+    } else {
+        "rlyd"
+    });
+
+    let mut cmd = if sibling_rlyd.is_file() {
+        let mut c = Command::new(&sibling_rlyd);
+        c.arg("--repo")
+            .arg(repo_root)
+            .arg("--port")
+            .arg(port.to_string());
+        c
+    } else {
+        let mut c = Command::new(&current_exe);
+        c.arg("--repo")
+            .arg(repo_root)
+            .arg("daemon")
+            .arg("serve")
+            .arg("--port")
+            .arg(port.to_string());
+        c
+    };
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    cmd.spawn()
+        .map_err(|e| RlyError::Daemon(format!("failed to launch background `rlyd`: {e}")))?;
+
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(client) = try_live_client(repo_root).await {
+            return Ok(client);
+        }
+    }
+
+    Err(RlyError::Daemon(format!(
+        "timed out waiting for `rlyd` to become healthy on port {port}"
+    )))
+}
+
+async fn cmd_daemon(repo_root: &Path, command: DaemonCommand, json: bool) -> Result<String> {
+    match command {
+        DaemonCommand::Status => {
+            if let Some(client) = try_live_client(repo_root).await {
+                let status = client.status().await?;
+                if json {
+                    to_pretty_json(&status)
+                } else {
+                    Ok(format_daemon_status(&status))
+                }
+            } else {
+                let out = DaemonStoppedOutput {
+                    running: false,
+                    repo_root: repo_root.to_path_buf(),
+                    lock_path: daemon_lock_path(repo_root),
+                };
+                if json {
+                    to_pretty_json(&out)
+                } else {
+                    Ok(format_daemon_stopped(&out))
+                }
+            }
+        }
+        DaemonCommand::Stop => {
+            let client = DaemonHttpClient::from_repo_root(repo_root)?;
+            let lock = client.lock_info().clone();
+            let _ = client.shutdown().await?;
+            let out = DaemonStopOutput {
+                stopped: true,
+                pid: lock.pid,
+                host: lock.host,
+                port: lock.port,
+            };
+            if json {
+                to_pretty_json(&out)
+            } else {
+                Ok(format_daemon_stop(&out))
+            }
+        }
+        DaemonCommand::Serve(args) => {
+            require_initialized(repo_root)?;
+            let cfg = DaemonConfig {
+                repo_root: repo_root.to_path_buf(),
+                host: args.host,
+                port: args.port,
+                team: args.team,
+            };
+            rly_daemon::run_daemon_forever(cfg).await?;
+            Ok(String::new())
+        }
+    }
+}
+
+async fn cmd_team_list(repo_root: &Path, json: bool) -> Result<String> {
+    let blueprints = if let Some(client) = try_live_client(repo_root).await {
+        client.teams_list().await?
+    } else {
+        list_team_blueprints(repo_root)?
+    };
+    if json {
+        to_pretty_json(&blueprints)
+    } else {
+        Ok(format_team_list(&blueprints))
+    }
+}
+
+fn cmd_team_create(repo_root: &Path, args: &TeamCreateArgs, json: bool) -> Result<String> {
+    let out = team_create_local(repo_root, args)?;
+    if json {
+        to_pretty_json(&out)
+    } else {
+        Ok(format_team_created(&out))
+    }
+}
+
+pub fn team_create_local(repo_root: &Path, args: &TeamCreateArgs) -> Result<TeamCreateOutput> {
+    let trimmed = args.name.trim();
+    if trimmed.is_empty() {
+        return Err(RlyError::InvalidArgument(
+            "team blueprint name cannot be empty".to_string(),
+        ));
+    }
+    let slug = slugify_team_name(trimmed);
+    let mode: GovernanceMode = args.mode.into();
+    let description = args
+        .description
+        .clone()
+        .unwrap_or_else(|| format!("Relay team blueprint `{trimmed}`"));
+
+    let blueprint = TeamBlueprint {
+        team: TeamMeta {
+            name: trimmed.to_string(),
+            description,
+            mode,
+        },
+        agents: vec![
+            TeamAgentSpec {
+                name: "lead".to_string(),
+                role: AgentRole::Lead,
+                cli: "claude".to_string(),
+                default_model: "opus".to_string(),
+                default_effort: EffortLevel::High,
+                can_spawn: true,
+                can_adjust_compute: true,
+                persistent: true,
+                context_policy: Some(ContextPolicy {
+                    warn_at: 0.70,
+                    compact_at: 0.85,
+                    strategy: "auto_handoff_respawn".to_string(),
+                }),
+            },
+            TeamAgentSpec {
+                name: "worker-1".to_string(),
+                role: AgentRole::Worker,
+                cli: "claude".to_string(),
+                default_model: "sonnet".to_string(),
+                default_effort: EffortLevel::Medium,
+                can_spawn: false,
+                can_adjust_compute: false,
+                persistent: true,
+                context_policy: Some(ContextPolicy {
+                    warn_at: 0.70,
+                    compact_at: 0.85,
+                    strategy: "auto_handoff_respawn".to_string(),
+                }),
+            },
+            TeamAgentSpec {
+                name: "verifier-1".to_string(),
+                role: AgentRole::Verifier,
+                cli: "agy".to_string(),
+                default_model: "gemini-4-neon-high".to_string(),
+                default_effort: EffortLevel::High,
+                can_spawn: false,
+                can_adjust_compute: false,
+                persistent: true,
+                context_policy: None,
+            },
+        ],
+    };
+
+    let path = save_team_blueprint(repo_root, &slug, &blueprint)?;
+    Ok(TeamCreateOutput { path, blueprint })
+}
+
+fn slugify_team_name(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "team".to_string()
+    } else {
+        trimmed
+    }
+}
+
+async fn cmd_team_export(repo_root: &Path, args: &TeamExportArgs, json: bool) -> Result<String> {
+    let blueprint = if let Some(client) = try_live_client(repo_root).await {
+        let teams = client.teams_list().await?;
+        teams
+            .into_iter()
+            .find(|bp| bp.team.name.eq_ignore_ascii_case(&args.name))
+            .map(Ok)
+            .unwrap_or_else(|| load_team_blueprint(repo_root, &args.name))?
+    } else {
+        load_team_blueprint(repo_root, &args.name)?
+    };
+
+    let rendered = toml::to_string_pretty(&blueprint)?;
+    if let Some(ref output_path) = args.output {
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(output_path, &rendered)?;
+    }
+
+    let out = TeamExportOutput {
+        name: blueprint.team.name,
+        output_path: args.output.clone(),
+        toml: rendered,
+    };
+
+    if json {
+        to_pretty_json(&out)
+    } else {
+        Ok(format_team_export(&out))
+    }
+}
+
+async fn cmd_run(repo_root: &Path, args: &RunArgs, json: bool) -> Result<String> {
+    require_initialized(repo_root)?;
+    let client = DaemonHttpClient::from_repo_root(repo_root)?;
+
+    let name = args.name.clone().unwrap_or_else(|| {
+        let short = &new_ulid()[..8].to_ascii_lowercase();
+        format!("{}-{short}", args.cli)
+    });
+
+    let agent = client
+        .spawn_agent(&SpawnAgentRequest {
+            name,
+            role: args.role,
+            cli: args.cli.clone(),
+            model: args.model.clone(),
+            effort: args.effort,
+            mode: AdapterMode::StructuredStream,
+            prompt: Some(args.prompt.clone()),
+            workspace_name: None,
+            cli_binary_override: None,
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            dry_run: args.dry_run,
+        })
+        .await?;
+
+    if json {
+        to_pretty_json(&agent)
+    } else {
+        Ok(format_agent_spawned(&agent))
+    }
+}
+
+pub fn build_attach_command(
+    agent: &rly_core::RuntimeAgentInfo,
+    force_resume: bool,
+) -> (String, Vec<String>) {
+    let program = agent.compute.cli.clone();
+    let mut cmd_args = Vec::new();
+    if let Some(ref session_id) = agent.session_id {
+        if force_resume || !session_id.is_empty() {
+            cmd_args.push("--resume".to_string());
+            cmd_args.push(session_id.clone());
+        }
+    }
+    (program, cmd_args)
+}
+
+async fn cmd_attach(repo_root: &Path, args: &AttachArgs, json: bool) -> Result<String> {
+    let client = DaemonHttpClient::from_repo_root(repo_root)?;
+    let agent = client.get_agent(&args.agent_id).await?;
+    let (program, cmd_args) = build_attach_command(&agent, args.resume);
+
+    let out = AttachOutput {
+        agent_id: agent.agent_id.clone(),
+        workspace_id: agent.workspace_id.clone(),
+        workspace_path: agent.workspace_path.clone(),
+        cli: agent.compute.cli.clone(),
+        model: agent.compute.model.clone(),
+        session_id: agent.session_id.clone(),
+        resume: args.resume || agent.session_id.is_some(),
+        program: program.clone(),
+        args: cmd_args.clone(),
+    };
+
+    if json {
+        return to_pretty_json(&out);
+    }
+
+    let status = Command::new(&program)
+        .args(&cmd_args)
+        .current_dir(&agent.workspace_path)
+        .env("RLY_AGENT_ID", &agent.agent_id)
+        .env("RLY_WORKSPACE_ID", &agent.workspace_id)
+        .status()
+        .map_err(|e| {
+            RlyError::Runtime(format!(
+                "failed to attach to `{}` using `{program}`: {e}",
+                agent.agent_id
+            ))
+        })?;
+
+    if !status.success() {
+        return Err(RlyError::Runtime(format!(
+            "attached session `{program}` exited with status {status}"
+        )));
+    }
+    Ok(String::new())
+}
+
+async fn cmd_handoff(repo_root: &Path, args: &HandoffArgs, json: bool) -> Result<String> {
+    let client = DaemonHttpClient::from_repo_root(repo_root)?;
+    let outcome = client
+        .handoff_agent(
+            &args.agent_id,
+            &ApiHandoffRequest {
+                pinned_objective: args.objective.clone(),
+                summary: args.summary.clone(),
+                ruled_out_paths: args.ruled_out.clone(),
+                next_actions: args.next.clone(),
+                trigger: Some(HandoffTrigger::UserRequested),
+                force: args.force,
+            },
+        )
+        .await?;
+
+    if json {
+        to_pretty_json(&outcome)
+    } else {
+        Ok(format_handoff_outcome(&outcome))
+    }
+}
+
+async fn cmd_compute(repo_root: &Path, args: &ComputeArgs, json: bool) -> Result<String> {
+    let client = DaemonHttpClient::from_repo_root(repo_root)?;
+    let outcome = client
+        .compute_agent(
+            &args.agent_id,
+            &ApiComputeRequest {
+                cli: args.cli.clone(),
+                model: args.model.clone(),
+                effort: args.effort,
+                summary: args.summary.clone(),
+                ruled_out_paths: Vec::new(),
+                next_actions: Vec::new(),
+                cli_binary_override: None,
+                force: args.force,
+            },
+        )
+        .await?;
+
+    if json {
+        to_pretty_json(&outcome)
+    } else {
+        Ok(format_handoff_outcome(&outcome))
+    }
+}
+
+async fn cmd_bus_send(repo_root: &Path, args: &BusSendArgs, json: bool) -> Result<String> {
+    let pinned = args.pin || args.channel == CHANNEL_TEAM_DECISIONS;
+    let msg = if let Some(client) = try_live_client(repo_root).await {
+        client
+            .bus_send(&BusSendRequest {
+                channel: args.channel.clone(),
+                body: args.message.clone(),
+                from_agent: args.from.clone(),
+                state_node_id: None,
+                pinned,
+            })
+            .await?
+    } else {
+        require_initialized(repo_root)?;
+        let store = SqliteStateStore::open(&relay_db_path(repo_root))?;
+        bus_send_local(args, &store)?
+    };
+
+    if json {
+        to_pretty_json(&msg)
+    } else {
+        Ok(format_bus_message(&msg))
+    }
+}
+
+pub fn bus_send_local(args: &BusSendArgs, store: &dyn StateStore) -> Result<AgentMessage> {
+    let pinned = args.pin || args.channel == CHANNEL_TEAM_DECISIONS;
+    let msg = AgentMessage {
+        id: new_ulid(),
+        channel: args.channel.clone(),
+        from_agent: args
+            .from
+            .clone()
+            .unwrap_or_else(|| "operator".to_string()),
+        state_node_id: String::new(),
+        pinned,
+        body: args.message.clone(),
+        timestamp_ms: now_ms(),
+    };
+    store.insert_message(&msg)?;
+    Ok(msg)
+}
+
+async fn cmd_bus_read(repo_root: &Path, args: &BusReadArgs, json: bool) -> Result<String> {
+    let messages = if let Some(client) = try_live_client(repo_root).await {
+        client
+            .bus_messages(&BusMessagesQuery {
+                channel: args.channel.clone(),
+                since_id: args.since.clone(),
+            })
+            .await?
+    } else {
+        require_initialized(repo_root)?;
+        let store = SqliteStateStore::open(&relay_db_path(repo_root))?;
+        bus_read_local(args, &store)?
+    };
+
+    if json {
+        to_pretty_json(&messages)
+    } else {
+        Ok(format_bus_messages(&messages))
+    }
+}
+
+pub fn bus_read_local(args: &BusReadArgs, store: &dyn StateStore) -> Result<Vec<AgentMessage>> {
+    store.list_messages_since(args.channel.as_deref(), args.since.as_deref())
+}
+
+async fn cmd_mcp_serve(repo_root: &Path, args: &McpServeArgs) -> Result<String> {
+    let agent_id = args
+        .agent
+        .clone()
+        .or_else(|| std::env::var("RLY_AGENT_ID").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "mcp-agent".to_string());
+    let workspace_id = args
+        .workspace
+        .clone()
+        .or_else(|| std::env::var("RLY_WORKSPACE_ID").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| agent_id.clone());
+    let role = match args.role {
+        Some(r) => r,
+        None => std::env::var("RLY_AGENT_ROLE")
+            .ok()
+            .and_then(|s| AgentRole::from_str(&s).ok())
+            .unwrap_or(AgentRole::Worker),
+    };
+
+    run_mcp_stdio(McpServerConfig {
+        repo_root: repo_root.to_path_buf(),
+        agent_id,
+        workspace_id,
+        role,
+    })
+    .await?;
+    Ok(String::new())
+}
+
+const HOOK_STDIN_READ_TIMEOUT: Duration = Duration::from_millis(150);
+
+async fn read_optional_reader_with_timeout<R: Read + Send + 'static>(
+    mut reader: R,
+    timeout: Duration,
+) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Use a detached std::thread (not tokio::task::spawn_blocking) so Tokio runtime
+    // shutdown never blocks waiting on an inherited non-EOF stdin pipe.
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        if reader.read_to_string(&mut buf).is_ok() {
+            let _ = tx.send(buf);
+        }
+    });
+    tokio::time::timeout(timeout, rx)
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+}
+
+async fn cmd_hook_pre_edit(
+    repo_arg: Option<&Path>,
+    args: &HookPreEditArgs,
+    json: bool,
+) -> Result<String> {
+    let should_read_stdin =
+        !std::io::stdin().is_terminal() && (args.agent.is_none() || args.file.is_none());
+    let stdin_payload = if should_read_stdin {
+        match read_optional_reader_with_timeout(std::io::stdin(), HOOK_STDIN_READ_TIMEOUT).await {
+            Some(buf) => parse_hook_stdin_json(&buf),
+            None => Default::default(),
+        }
+    } else {
+        Default::default()
+    };
+
+    let agent_id = args
+        .agent
+        .clone()
+        .or(stdin_payload.agent_id)
+        .or_else(|| std::env::var("RLY_AGENT_ID").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let file_path = args.file.clone().or(stdin_payload.file_path);
+    let tool_name = args.tool.clone().or(stdin_payload.tool_name);
+
+    let resp = match resolve_repo_root(repo_arg) {
+        Ok(repo_root) => {
+            run_hook_pre_edit(
+                &repo_root,
+                &agent_id,
+                file_path.as_deref(),
+                tool_name.as_deref(),
+            )
+            .await?
+        }
+        Err(_) => safe_allow_response(),
+    };
+
+    if json {
+        to_pretty_json(&resp)
+    } else {
+        Ok(format_hook_pre_edit(&resp))
+    }
 }
 
 #[cfg(test)]
@@ -1196,5 +1844,155 @@ mod tests {
             ),
             Err(RlyError::StateNodeNotFound(_))
         ));
+    }
+
+    #[test]
+    fn team_create_list_and_export_work_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        ensure_relay_dirs(repo).unwrap();
+
+        let created = team_create_local(
+            repo,
+            &TeamCreateArgs {
+                name: "Alpha Squad".to_string(),
+                mode: crate::cli::GovernanceModeArg::Supervised,
+                description: Some("Supervised feature team".to_string()),
+            },
+        )
+        .unwrap();
+
+        assert!(created.path.is_file());
+        assert_eq!(created.blueprint.team.name, "Alpha Squad");
+        assert_eq!(created.blueprint.team.mode, GovernanceMode::Supervised);
+        assert_eq!(created.blueprint.agents.len(), 3);
+
+        let listed = list_team_blueprints(repo).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].team.name, "Alpha Squad");
+
+        let loaded = load_team_blueprint(repo, "alpha-squad").unwrap();
+        assert_eq!(loaded.team.description, "Supervised feature team");
+    }
+
+    #[test]
+    fn bus_send_and_read_local_fallback_pins_team_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("relay.db");
+        let store = SqliteStateStore::open(&db_path).unwrap();
+
+        let dec = bus_send_local(
+            &BusSendArgs {
+                channel: CHANNEL_TEAM_DECISIONS.to_string(),
+                message: "Use Zod v4 everywhere".to_string(),
+                from: Some("lead".to_string()),
+                pin: false,
+            },
+            &store,
+        )
+        .unwrap();
+        assert!(dec.pinned);
+        assert_eq!(dec.from_agent, "lead");
+
+        let dm = bus_send_local(
+            &BusSendArgs {
+                channel: "dm:worker-1".to_string(),
+                message: "Check auth tests".to_string(),
+                from: None,
+                pin: false,
+            },
+            &store,
+        )
+        .unwrap();
+        assert!(!dm.pinned);
+        assert_eq!(dm.from_agent, "operator");
+
+        let only_decisions = bus_read_local(
+            &BusReadArgs {
+                channel: Some(CHANNEL_TEAM_DECISIONS.to_string()),
+                since: None,
+            },
+            &store,
+        )
+        .unwrap();
+        assert_eq!(only_decisions.len(), 1);
+        assert_eq!(only_decisions[0].body, "Use Zod v4 everywhere");
+
+        let all = bus_read_local(
+            &BusReadArgs {
+                channel: None,
+                since: None,
+            },
+            &store,
+        )
+        .unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn build_attach_command_uses_resume_when_session_present() {
+        let agent = rly_core::RuntimeAgentInfo {
+            agent_id: "worker-1".to_string(),
+            workspace_id: "ws-worker-1".to_string(),
+            workspace_path: PathBuf::from("/repo/.relay/workspaces/ws-worker-1"),
+            role: AgentRole::Worker,
+            compute: ComputeProfile {
+                cli: "claude".to_string(),
+                model: "sonnet".to_string(),
+                effort: EffortLevel::Medium,
+            },
+            mode: AdapterMode::StructuredStream,
+            status: rly_core::AgentStatus::Running,
+            pid: Some(1234),
+            session_id: Some("sess-abc".to_string()),
+            started_at_ms: 1_700_000_000_000,
+            handoff_count: 0,
+            last_handoff_id: None,
+            last_state_node_id: None,
+        };
+
+        let (prog, args) = build_attach_command(&agent, true);
+        assert_eq!(prog, "claude");
+        assert_eq!(args, vec!["--resume", "sess-abc"]);
+    }
+
+    #[tokio::test]
+    async fn daemon_status_returns_not_running_when_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = cmd_daemon(dir.path(), DaemonCommand::Status, false)
+            .await
+            .unwrap();
+        assert!(text.contains("not running"));
+
+        let json_out = cmd_daemon(dir.path(), DaemonCommand::Status, true)
+            .await
+            .unwrap();
+        let parsed: DaemonStoppedOutput = serde_json::from_str(&json_out).unwrap();
+        assert!(!parsed.running);
+    }
+
+    #[tokio::test]
+    async fn hook_stdin_reader_parses_fast_pipe_and_times_out_on_blocking_pipe() {
+        let fast = std::io::Cursor::new(
+            br#"{"tool_name":"Edit","tool_input":{"file_path":"src/main.rs"}}"#.to_vec(),
+        );
+        let raw = read_optional_reader_with_timeout(fast, HOOK_STDIN_READ_TIMEOUT)
+            .await
+            .expect("fast piped JSON should be read");
+        let parsed = parse_hook_stdin_json(&raw);
+        assert_eq!(parsed.tool_name.as_deref(), Some("Edit"));
+        assert_eq!(parsed.file_path.as_deref(), Some("src/main.rs"));
+
+        struct BlockingReader;
+        impl Read for BlockingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_secs(5));
+                Ok(0)
+            }
+        }
+
+        let timed_out =
+            read_optional_reader_with_timeout(BlockingReader, Duration::from_millis(50)).await;
+        assert!(timed_out.is_none());
     }
 }

@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
-use rly_core::{AgentRole, EffortLevel};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use rly_core::{AgentRole, EffortLevel, GovernanceMode, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT};
 
-/// Relay (`rly`) — Verification-gated multi-agent VCS & Shadow Gate CLI.
+/// Relay (`rly`) — Verification-gated multi-agent VCS, runtime & Shadow Gate CLI.
 #[derive(Debug, Parser)]
 #[command(
     name = "rly",
     version,
-    about = "Relay (rly): AgentVCS, isolated workspaces, and Sequential Speculative Shadow Gate",
+    about = "Relay (rly): AgentVCS, isolated workspaces, cross-vendor runtime, and Shadow Gate",
     propagate_version = true
 )]
 pub struct Cli {
@@ -49,6 +49,36 @@ pub enum Commands {
 
     /// Compile VERIFIED_INTEGRATED states into a clean canonical Git commit with provenance trailers.
     Promote(PromoteArgs),
+
+    /// Boot a Team Blueprint on `rlyd` (starting the daemon if needed).
+    Up(UpArgs),
+
+    /// Manage the `rlyd` background daemon (status, stop, serve).
+    Daemon(DaemonArgs),
+
+    /// List, create, or export reusable Team Blueprints (`.relay/teams/*.toml`).
+    Team(TeamArgs),
+
+    /// Spawn an ad-hoc agent in an isolated workspace via `rlyd`.
+    Run(RunArgs),
+
+    /// Attach to or resume a managed agent session interactively.
+    Attach(AttachArgs),
+
+    /// Trigger deterministic `Checkpoint -> HandoffBrief -> Respawn` for an agent.
+    Handoff(HandoffArgs),
+
+    /// Switch or escalate an agent's CLI, model, or reasoning effort via respawn.
+    Compute(ComputeArgs),
+
+    /// Publish or read messages on `rly-bus` (`#team-decisions`, `dm:<agent>`, etc.).
+    Bus(BusArgs),
+
+    /// Serve the minimal MCP JSON-RPC 2.0 stdio bridge to `rlyd`.
+    Mcp(McpArgs),
+
+    /// Ephemeral CLI hook shim invoked by coding CLIs before tool execution.
+    Hook(HookArgs),
 }
 
 #[derive(Debug, Args)]
@@ -219,6 +249,308 @@ pub struct PromoteArgs {
     /// Promote verified states belonging only to the specified workspace name or ID.
     #[arg(long = "ws", value_name = "NAME")]
     pub ws: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2 CLI argument definitions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Args)]
+pub struct UpArgs {
+    /// Team blueprint name (e.g., `feature-squad`).
+    #[arg(long, value_name = "NAME")]
+    pub team: String,
+
+    /// Port to bind `rlyd` if starting a new daemon.
+    #[arg(long, value_name = "PORT", default_value_t = DEFAULT_DAEMON_PORT)]
+    pub port: u16,
+
+    /// Run `rlyd` in the foreground instead of returning after team boot.
+    #[arg(long)]
+    pub foreground: bool,
+
+    /// Materialize workspaces and register agents without spawning external CLI binaries.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub command: DaemonCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Show live `rlyd` status, active agents, telemetry, and pending approvals.
+    Status,
+
+    /// Request graceful shutdown of the running `rlyd` daemon.
+    Stop,
+
+    /// Run `rlyd` in the foreground serving the HTTP/JSON-RPC + WebSocket API.
+    Serve(DaemonServeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonServeArgs {
+    /// Localhost bind address (defaults to 127.0.0.1).
+    #[arg(long, value_name = "HOST", default_value = DEFAULT_DAEMON_HOST)]
+    pub host: String,
+
+    /// TCP port to bind (defaults to 7501; use 0 for an ephemeral port).
+    #[arg(long, value_name = "PORT", default_value_t = DEFAULT_DAEMON_PORT)]
+    pub port: u16,
+
+    /// Optional Team Blueprint to load automatically on startup.
+    #[arg(long, value_name = "NAME")]
+    pub team: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GovernanceModeArg {
+    Autonomous,
+    Supervised,
+}
+
+impl From<GovernanceModeArg> for GovernanceMode {
+    fn from(value: GovernanceModeArg) -> Self {
+        match value {
+            GovernanceModeArg::Autonomous => GovernanceMode::Autonomous,
+            GovernanceModeArg::Supervised => GovernanceMode::Supervised,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct TeamArgs {
+    #[command(subcommand)]
+    pub command: TeamCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TeamCommand {
+    /// List available Team Blueprints.
+    List,
+
+    /// Create a starter Team Blueprint under `.relay/teams/<name>.toml`.
+    Create(TeamCreateArgs),
+
+    /// Export a Team Blueprint as TOML to stdout or a file.
+    Export(TeamExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TeamCreateArgs {
+    /// Blueprint name (also used for filename stem).
+    pub name: String,
+
+    /// Team governance mode (autonomous|supervised).
+    #[arg(long, value_enum, default_value_t = GovernanceModeArg::Autonomous)]
+    pub mode: GovernanceModeArg,
+
+    /// Optional human-readable description.
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct TeamExportArgs {
+    /// Blueprint name to export.
+    pub name: String,
+
+    /// Optional destination file path (prints to stdout when omitted).
+    #[arg(short = 'o', long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Coding CLI to spawn (e.g., claude, agy).
+    #[arg(long, value_name = "CLI")]
+    pub cli: String,
+
+    /// Model name (e.g., sonnet, opus, gemini-4-neon-high).
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// Reasoning effort level (none|low|medium|high|xhigh|max).
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<EffortLevel>,
+
+    /// Agent role (lead|worker|verifier).
+    #[arg(long, value_name = "ROLE")]
+    pub role: Option<AgentRole>,
+
+    /// Optional agent/workspace name (auto-generated when omitted).
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Register workspace and agent without spawning the external CLI process.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Initial prompt for the spawned agent.
+    pub prompt: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// Managed agent ID to attach to.
+    pub agent_id: String,
+
+    /// Force native `--resume <session_id>` when a session ID is recorded.
+    #[arg(long)]
+    pub resume: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffArgs {
+    /// Agent ID to hand off.
+    pub agent_id: String,
+
+    /// Optional handoff summary.
+    #[arg(long, value_name = "SUMMARY")]
+    pub summary: Option<String>,
+
+    /// Optional pinned objective override.
+    #[arg(long, value_name = "OBJECTIVE")]
+    pub objective: Option<String>,
+
+    /// Ruled-out dead-end paths (repeatable).
+    #[arg(long = "ruled-out", value_name = "ITEM")]
+    pub ruled_out: Vec<String>,
+
+    /// Immediate next actions for the respawned agent (repeatable).
+    #[arg(long = "next", value_name = "ITEM")]
+    pub next: Vec<String>,
+
+    /// Bypass supervised approval gating.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ComputeArgs {
+    /// Agent ID whose compute profile should be switched/escalated.
+    pub agent_id: String,
+
+    /// Target CLI (e.g., claude, agy).
+    #[arg(long, value_name = "CLI")]
+    pub cli: String,
+
+    /// Target model name.
+    #[arg(long, value_name = "MODEL")]
+    pub model: String,
+
+    /// Target reasoning effort level (none|low|medium|high|xhigh|max).
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<EffortLevel>,
+
+    /// Optional summary explaining the compute switch.
+    #[arg(long, value_name = "SUMMARY")]
+    pub summary: Option<String>,
+
+    /// Bypass supervised approval gating.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BusArgs {
+    #[command(subcommand)]
+    pub command: BusCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BusCommand {
+    /// Publish a message to a `rly-bus` channel (e.g., `#team-decisions` or `dm:worker-1`).
+    Send(BusSendArgs),
+
+    /// Read messages from `rly-bus`.
+    Read(BusReadArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BusSendArgs {
+    /// Target channel (e.g., `#team-decisions`, `#handoffs`, `dm:worker-1`).
+    pub channel: String,
+
+    /// Message body.
+    pub message: String,
+
+    /// Sender agent identifier (defaults to `operator`).
+    #[arg(long, value_name = "AGENT")]
+    pub from: Option<String>,
+
+    /// Pin this message (always true for `#team-decisions`).
+    #[arg(long)]
+    pub pin: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BusReadArgs {
+    /// Optional channel filter.
+    #[arg(long, value_name = "CHANNEL")]
+    pub channel: Option<String>,
+
+    /// Optional message ULID cursor to read messages strictly after.
+    #[arg(long, value_name = "ID")]
+    pub since: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    #[command(subcommand)]
+    pub command: McpCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCommand {
+    /// Run the newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
+    Serve(McpServeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpServeArgs {
+    /// Agent identifier for this MCP bridge session.
+    #[arg(long, value_name = "ID")]
+    pub agent: Option<String>,
+
+    /// Workspace identifier for this MCP bridge session.
+    #[arg(long, value_name = "ID")]
+    pub workspace: Option<String>,
+
+    /// Agent role (lead|worker|verifier).
+    #[arg(long, value_name = "ROLE")]
+    pub role: Option<AgentRole>,
+}
+
+#[derive(Debug, Args)]
+pub struct HookArgs {
+    #[command(subcommand)]
+    pub command: HookCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookCommand {
+    /// Query `rlyd` for active `#ast-alerts` and `#team-decisions` before a file edit.
+    PreEdit(HookPreEditArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HookPreEditArgs {
+    /// Target file path about to be edited.
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<String>,
+
+    /// Agent identifier invoking the edit.
+    #[arg(long, value_name = "ID")]
+    pub agent: Option<String>,
+
+    /// Tool name invoking the edit (e.g., Edit, Write).
+    #[arg(long, value_name = "NAME")]
+    pub tool: Option<String>,
 }
 
 #[cfg(test)]
@@ -454,5 +786,283 @@ mod tests {
         let bad_role =
             Cli::try_parse_from(["rly", "ws", "create", "w1", "--role", "boss"]).unwrap_err();
         assert_eq!(bad_role.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn parse_slice2_up_daemon_and_team_commands() {
+        let up = Cli::try_parse_from([
+            "rly",
+            "up",
+            "--team",
+            "feature-squad",
+            "--port",
+            "7600",
+            "--foreground",
+            "--dry-run",
+        ])
+        .expect("up");
+        match up.command {
+            Commands::Up(args) => {
+                assert_eq!(args.team, "feature-squad");
+                assert_eq!(args.port, 7600);
+                assert!(args.foreground);
+                assert!(args.dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let daemon_serve = Cli::try_parse_from([
+            "rly",
+            "daemon",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "7555",
+            "--team",
+            "feature-squad",
+        ])
+        .expect("daemon serve");
+        match daemon_serve.command {
+            Commands::Daemon(DaemonArgs {
+                command: DaemonCommand::Serve(args),
+            }) => {
+                assert_eq!(args.host, "127.0.0.1");
+                assert_eq!(args.port, 7555);
+                assert_eq!(args.team.as_deref(), Some("feature-squad"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let team_create = Cli::try_parse_from([
+            "rly",
+            "team",
+            "create",
+            "alpha-squad",
+            "--mode",
+            "supervised",
+            "--description",
+            "Supervised squad",
+            "--json",
+        ])
+        .expect("team create");
+        assert!(team_create.json);
+        match team_create.command {
+            Commands::Team(TeamArgs {
+                command: TeamCommand::Create(args),
+            }) => {
+                assert_eq!(args.name, "alpha-squad");
+                assert_eq!(args.mode, GovernanceModeArg::Supervised);
+                assert_eq!(args.description.as_deref(), Some("Supervised squad"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let team_export = Cli::try_parse_from([
+            "rly",
+            "team",
+            "export",
+            "alpha-squad",
+            "--output",
+            "out.toml",
+        ])
+        .expect("team export");
+        match team_export.command {
+            Commands::Team(TeamArgs {
+                command: TeamCommand::Export(args),
+            }) => {
+                assert_eq!(args.name, "alpha-squad");
+                assert_eq!(args.output, Some(PathBuf::from("out.toml")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_slice2_run_attach_handoff_compute_bus_mcp_hook() {
+        let run = Cli::try_parse_from([
+            "rly",
+            "run",
+            "--cli",
+            "claude",
+            "--model",
+            "sonnet",
+            "--effort",
+            "high",
+            "--role",
+            "worker",
+            "--name",
+            "worker-api",
+            "--dry-run",
+            "Implement OAuth2",
+        ])
+        .expect("run");
+        match run.command {
+            Commands::Run(args) => {
+                assert_eq!(args.cli, "claude");
+                assert_eq!(args.model.as_deref(), Some("sonnet"));
+                assert_eq!(args.effort, Some(EffortLevel::High));
+                assert_eq!(args.role, Some(AgentRole::Worker));
+                assert_eq!(args.name.as_deref(), Some("worker-api"));
+                assert!(args.dry_run);
+                assert_eq!(args.prompt, "Implement OAuth2");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let attach =
+            Cli::try_parse_from(["rly", "attach", "worker-api", "--resume"]).expect("attach");
+        match attach.command {
+            Commands::Attach(args) => {
+                assert_eq!(args.agent_id, "worker-api");
+                assert!(args.resume);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let handoff = Cli::try_parse_from([
+            "rly",
+            "handoff",
+            "worker-api",
+            "--summary",
+            "Context at 85%",
+            "--objective",
+            "Ship OAuth2",
+            "--ruled-out",
+            "Redis sessions",
+            "--ruled-out",
+            "Cookie fallback",
+            "--next",
+            "Fix PKCE test",
+            "--force",
+        ])
+        .expect("handoff");
+        match handoff.command {
+            Commands::Handoff(args) => {
+                assert_eq!(args.agent_id, "worker-api");
+                assert_eq!(args.summary.as_deref(), Some("Context at 85%"));
+                assert_eq!(args.objective.as_deref(), Some("Ship OAuth2"));
+                assert_eq!(args.ruled_out, vec!["Redis sessions", "Cookie fallback"]);
+                assert_eq!(args.next, vec!["Fix PKCE test"]);
+                assert!(args.force);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let compute = Cli::try_parse_from([
+            "rly",
+            "compute",
+            "worker-api",
+            "--cli",
+            "agy",
+            "--model",
+            "gemini-4-neon-high",
+            "--effort",
+            "max",
+            "--summary",
+            "Escalate race condition",
+            "--force",
+        ])
+        .expect("compute");
+        match compute.command {
+            Commands::Compute(args) => {
+                assert_eq!(args.agent_id, "worker-api");
+                assert_eq!(args.cli, "agy");
+                assert_eq!(args.model, "gemini-4-neon-high");
+                assert_eq!(args.effort, Some(EffortLevel::Max));
+                assert_eq!(args.summary.as_deref(), Some("Escalate race condition"));
+                assert!(args.force);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let bus_send = Cli::try_parse_from([
+            "rly",
+            "bus",
+            "send",
+            "#team-decisions",
+            "Use Zod v4",
+            "--from",
+            "lead",
+            "--pin",
+        ])
+        .expect("bus send");
+        match bus_send.command {
+            Commands::Bus(BusArgs {
+                command: BusCommand::Send(args),
+            }) => {
+                assert_eq!(args.channel, "#team-decisions");
+                assert_eq!(args.message, "Use Zod v4");
+                assert_eq!(args.from.as_deref(), Some("lead"));
+                assert!(args.pin);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let bus_read = Cli::try_parse_from([
+            "rly",
+            "bus",
+            "read",
+            "--channel",
+            "#team-decisions",
+            "--since",
+            "01J000",
+        ])
+        .expect("bus read");
+        match bus_read.command {
+            Commands::Bus(BusArgs {
+                command: BusCommand::Read(args),
+            }) => {
+                assert_eq!(args.channel.as_deref(), Some("#team-decisions"));
+                assert_eq!(args.since.as_deref(), Some("01J000"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mcp = Cli::try_parse_from([
+            "rly",
+            "mcp",
+            "serve",
+            "--agent",
+            "lead-1",
+            "--workspace",
+            "ws-lead",
+            "--role",
+            "lead",
+        ])
+        .expect("mcp serve");
+        match mcp.command {
+            Commands::Mcp(McpArgs {
+                command: McpCommand::Serve(args),
+            }) => {
+                assert_eq!(args.agent.as_deref(), Some("lead-1"));
+                assert_eq!(args.workspace.as_deref(), Some("ws-lead"));
+                assert_eq!(args.role, Some(AgentRole::Lead));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let hook = Cli::try_parse_from([
+            "rly",
+            "hook",
+            "pre-edit",
+            "--file",
+            "src/lib.rs",
+            "--agent",
+            "worker-1",
+            "--tool",
+            "Edit",
+        ])
+        .expect("hook pre-edit");
+        match hook.command {
+            Commands::Hook(HookArgs {
+                command: HookCommand::PreEdit(args),
+            }) => {
+                assert_eq!(args.file.as_deref(), Some("src/lib.rs"));
+                assert_eq!(args.agent.as_deref(), Some("worker-1"));
+                assert_eq!(args.tool.as_deref(), Some("Edit"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

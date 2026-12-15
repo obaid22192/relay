@@ -3,8 +3,10 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rly_core::{
-    GateCandidateResult, GateRunOutcome, GateStatus, PromoteResult, Result, StateNode,
-    VerificationReport, VerificationState, WorkspaceEnv, WorkspaceRecord,
+    AgentMessage, DaemonStatusResponse, GateCandidateResult, GateRunOutcome, GateStatus,
+    GovernanceMode, HandoffOutcome, HookPreEditResponse, PromoteResult, Result, RuntimeAgentInfo,
+    StateNode, TeamBlueprint, TeamUpResponse, VerificationReport, VerificationState, WorkspaceEnv,
+    WorkspaceRecord,
 };
 use serde::{Deserialize, Serialize};
 
@@ -484,6 +486,289 @@ pub fn format_promote(result: &PromoteResult) -> String {
     s.trim_end().to_string()
 }
 
+// ---------------------------------------------------------------------------
+// Slice 2 structured output types & formatters
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStoppedOutput {
+    pub running: bool,
+    pub repo_root: PathBuf,
+    pub lock_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStopOutput {
+    pub stopped: bool,
+    pub pid: u32,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamCreateOutput {
+    pub path: PathBuf,
+    pub blueprint: TeamBlueprint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamExportOutput {
+    pub name: String,
+    pub output_path: Option<PathBuf>,
+    pub toml: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachOutput {
+    pub agent_id: String,
+    pub workspace_id: String,
+    pub workspace_path: PathBuf,
+    pub cli: String,
+    pub model: String,
+    pub session_id: Option<String>,
+    pub resume: bool,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+fn governance_label(mode: GovernanceMode) -> &'static str {
+    match mode {
+        GovernanceMode::Autonomous => "autonomous",
+        GovernanceMode::Supervised => "supervised",
+    }
+}
+
+pub fn format_daemon_status(status: &DaemonStatusResponse) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Relay daemon (rlyd) running on http://{}:{} (pid {})",
+        status.host, status.port, status.pid
+    );
+    let _ = writeln!(s, "  Repo:        {}", status.repo_root.display());
+    if let Some(ref team) = status.active_team {
+        let _ = writeln!(s, "  Team:        {}", team);
+    }
+    let _ = writeln!(
+        s,
+        "  Governance:  {}",
+        governance_label(status.governance_mode)
+    );
+    let _ = writeln!(s, "  Agents:      {}", status.agents.len());
+    for agent in &status.agents {
+        let pid_str = agent
+            .pid
+            .map(|p| format!("pid={p}"))
+            .unwrap_or_else(|| "pid=-".to_string());
+        let _ = writeln!(
+            s,
+            "    - {} ({}) [{}/{} {}] status={} {}",
+            agent.agent_id,
+            agent.role,
+            agent.compute.cli,
+            agent.compute.model,
+            agent.compute.effort,
+            agent.status,
+            pid_str
+        );
+    }
+    if !status.pending_approvals.is_empty() {
+        let _ = writeln!(s, "  Pending approvals: {}", status.pending_approvals.len());
+        for approval in &status.pending_approvals {
+            let _ = writeln!(
+                s,
+                "    - {} agent={} reason={}",
+                approval.id, approval.agent_id, approval.reason
+            );
+        }
+    }
+    s.trim_end().to_string()
+}
+
+pub fn format_daemon_stopped(out: &DaemonStoppedOutput) -> String {
+    format!(
+        "Relay daemon is not running for {} (no live lock at {}).",
+        out.repo_root.display(),
+        out.lock_path.display()
+    )
+}
+
+pub fn format_daemon_stop(out: &DaemonStopOutput) -> String {
+    format!(
+        "Stopped Relay daemon on http://{}:{} (pid {}).",
+        out.host, out.port, out.pid
+    )
+}
+
+pub fn format_team_list(blueprints: &[TeamBlueprint]) -> String {
+    if blueprints.is_empty() {
+        return "No team blueprints found.".to_string();
+    }
+    let mut s = String::new();
+    for bp in blueprints {
+        let _ = writeln!(
+            s,
+            "- {} [{}] ({} agent(s))",
+            bp.team.name,
+            governance_label(bp.team.mode),
+            bp.agents.len()
+        );
+        if !bp.team.description.is_empty() {
+            let _ = writeln!(s, "  {}", bp.team.description);
+        }
+        for agent in &bp.agents {
+            let _ = writeln!(
+                s,
+                "    * {} ({}) {}/{} [{}]",
+                agent.name,
+                agent.role,
+                agent.cli,
+                agent.default_model,
+                agent.default_effort
+            );
+        }
+    }
+    s.trim_end().to_string()
+}
+
+pub fn format_team_created(out: &TeamCreateOutput) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Created team blueprint `{}` [{}]",
+        out.blueprint.team.name,
+        governance_label(out.blueprint.team.mode)
+    );
+    let _ = writeln!(s, "  Path:   {}", out.path.display());
+    let _ = writeln!(s, "  Agents: {}", out.blueprint.agents.len());
+    s.trim_end().to_string()
+}
+
+pub fn format_team_export(out: &TeamExportOutput) -> String {
+    match &out.output_path {
+        Some(path) => format!("Exported team blueprint `{}` to {}", out.name, path.display()),
+        None => out.toml.trim_end().to_string(),
+    }
+}
+
+pub fn format_team_up(resp: &TeamUpResponse) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Team `{}` is up [{}] ({} workspace(s), {} agent(s))",
+        resp.blueprint.team.name,
+        governance_label(resp.blueprint.team.mode),
+        resp.workspaces.len(),
+        resp.agents.len()
+    );
+    for agent in &resp.agents {
+        let _ = writeln!(
+            s,
+            "  - {} ({}) {}/{} [{}] ws={} status={}",
+            agent.agent_id,
+            agent.role,
+            agent.compute.cli,
+            agent.compute.model,
+            agent.compute.effort,
+            agent.workspace_id,
+            agent.status
+        );
+    }
+    s.trim_end().to_string()
+}
+
+pub fn format_agent_spawned(agent: &RuntimeAgentInfo) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "Spawned agent `{}` ({})", agent.agent_id, agent.role);
+    let _ = writeln!(s, "  Workspace: {} ({})", agent.workspace_id, agent.workspace_path.display());
+    let _ = writeln!(
+        s,
+        "  Compute:   {}/{} [{}]",
+        agent.compute.cli, agent.compute.model, agent.compute.effort
+    );
+    let _ = writeln!(s, "  Mode:      {}", agent.mode);
+    let _ = writeln!(s, "  Status:    {}", agent.status);
+    if let Some(pid) = agent.pid {
+        let _ = writeln!(s, "  PID:       {}", pid);
+    }
+    s.trim_end().to_string()
+}
+
+pub fn format_handoff_outcome(outcome: &HandoffOutcome) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Handoff {} completed for agent `{}`",
+        outcome.brief.id, outcome.brief.agent_id
+    );
+    let _ = writeln!(s, "  Anchored state: {}", outcome.anchored_state_node.id);
+    let _ = writeln!(
+        s,
+        "  Compute:        {}/{} [{}] -> {}/{} [{}]",
+        outcome.previous_compute.cli,
+        outcome.previous_compute.model,
+        outcome.previous_compute.effort,
+        outcome.new_compute.cli,
+        outcome.new_compute.model,
+        outcome.new_compute.effort
+    );
+    let _ = writeln!(s, "  Brief tokens:   {}", outcome.brief.token_count);
+    if let Some(pid) = outcome.respawned_pid {
+        let _ = writeln!(s, "  Respawned PID:  {}", pid);
+    }
+    s.trim_end().to_string()
+}
+
+pub fn format_bus_message(msg: &AgentMessage) -> String {
+    let pin = if msg.pinned { " [PINNED]" } else { "" };
+    format!(
+        "[{}]{pin} {} ({}): {}",
+        msg.channel,
+        msg.from_agent,
+        short_id(&msg.id),
+        msg.body
+    )
+}
+
+pub fn format_bus_messages(messages: &[AgentMessage]) -> String {
+    if messages.is_empty() {
+        return "No bus messages found.".to_string();
+    }
+    let mut s = String::new();
+    for msg in messages {
+        let pin = if msg.pinned { " [PINNED]" } else { "" };
+        let _ = writeln!(
+            s,
+            "{}  [{}]{pin}  {}: {}",
+            format_timestamp_ms(msg.timestamp_ms),
+            msg.channel,
+            msg.from_agent,
+            msg.body
+        );
+    }
+    s.trim_end().to_string()
+}
+
+pub fn format_hook_pre_edit(resp: &HookPreEditResponse) -> String {
+    if !resp.injected_context.trim().is_empty() {
+        return resp.injected_context.trim().to_string();
+    }
+    let mut s = String::new();
+    if !resp.alerts.is_empty() {
+        let _ = writeln!(s, "#ast-alerts:");
+        for alert in &resp.alerts {
+            let _ = writeln!(s, "- [{}] {}", alert.from_agent, alert.body);
+        }
+    }
+    if !resp.team_decisions.is_empty() {
+        let _ = writeln!(s, "#team-decisions:");
+        for dec in &resp.team_decisions {
+            let _ = writeln!(s, "- [{}] {}", dec.from_agent, dec.body);
+        }
+    }
+    s.trim_end().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,5 +1002,42 @@ mod tests {
         assert!(text.contains("Integrated (0):"));
         assert!(text.contains("Failed (0):"));
         assert!(text.contains("Conflict (0):"));
+    }
+
+    #[test]
+    fn format_slice2_bus_hook_and_daemon_outputs() {
+        let msg = AgentMessage {
+            id: "01JMSG00000000000000000001".to_string(),
+            channel: "#team-decisions".to_string(),
+            from_agent: "lead".to_string(),
+            state_node_id: String::new(),
+            pinned: true,
+            body: "Keep API typed".to_string(),
+            timestamp_ms: 1_700_000_000_000,
+        };
+        let single = format_bus_message(&msg);
+        assert!(single.contains("[#team-decisions] [PINNED]"));
+        assert!(single.contains("Keep API typed"));
+
+        let list = format_bus_messages(std::slice::from_ref(&msg));
+        assert!(list.contains("[#team-decisions] [PINNED]"));
+        assert_eq!(format_bus_messages(&[]), "No bus messages found.");
+
+        let hook = HookPreEditResponse {
+            allow: true,
+            alerts: Vec::new(),
+            team_decisions: vec![msg],
+            injected_context: String::new(),
+        };
+        let hook_text = format_hook_pre_edit(&hook);
+        assert!(hook_text.contains("#team-decisions:"));
+        assert!(hook_text.contains("Keep API typed"));
+
+        let stopped = DaemonStoppedOutput {
+            running: false,
+            repo_root: PathBuf::from("/repo"),
+            lock_path: PathBuf::from("/repo/.relay/daemon.json"),
+        };
+        assert!(format_daemon_stopped(&stopped).contains("not running"));
     }
 }

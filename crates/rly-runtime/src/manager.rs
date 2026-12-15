@@ -1,19 +1,53 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rly_core::{
-    GitPlumbing, HandoffOutcome, HandoffRequest, Result, RlyError, RuntimeAgentInfo, SpawnConfig,
-    StateStore, StreamEvent,
+    format_handoff_system_prompt, new_ulid, now_ms, AdapterMode, AgentAdapter, AgentMessage,
+    AgentStatus, ComputeEvent, GitPlumbing, HandoffOutcome, HandoffRequest, Result, RlyError,
+    RuntimeAgentInfo, SpawnConfig, StateNode, StateStore, StreamEvent, VerificationState,
+    CHANNEL_HANDOFFS,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::task::JoinHandle;
+use tracing::debug;
+
+use crate::adapters::{
+    adapter_for_cli, materialize_ephemeral_configs, GenericPtyAdapter, PtySession,
+};
+use crate::handoff::{compile_handoff_brief, validate_handoff_brief};
+use crate::process::{ChildStdinWriter, ManagedChild};
+
+struct ManagedAgent {
+    info: RuntimeAgentInfo,
+    spawn_config: SpawnConfig,
+    child: Option<Arc<Mutex<ManagedChild>>>,
+    stdin: Option<Arc<Mutex<ChildStdinWriter>>>,
+    pty: Option<Arc<Mutex<PtySession>>>,
+    reader_task: Option<JoinHandle<()>>,
+    stderr_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for ManagedAgent {
+    fn drop(&mut self) {
+        if let Some(task) = self.reader_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
 
 /// Manages spawned agent processes, stream-json event forwarding, and deterministic
 /// `Checkpoint -> HandoffBrief -> Respawn` transitions.
 pub struct RuntimeManager {
-    _repo_root: PathBuf,
-    _store: Arc<dyn StateStore>,
-    _git: Arc<dyn GitPlumbing>,
+    repo_root: PathBuf,
+    store: Arc<dyn StateStore>,
+    git: Arc<dyn GitPlumbing>,
     events_tx: broadcast::Sender<(String, StreamEvent)>,
+    agents: Arc<RwLock<BTreeMap<String, ManagedAgent>>>,
 }
 
 impl RuntimeManager {
@@ -24,10 +58,11 @@ impl RuntimeManager {
     ) -> Self {
         let (events_tx, _) = broadcast::channel(512);
         Self {
-            _repo_root: repo_root.into(),
-            _store: store,
-            _git: git,
+            repo_root: repo_root.into(),
+            store,
+            git,
             events_tx,
+            agents: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -37,46 +72,1033 @@ impl RuntimeManager {
 
     pub async fn spawn_agent(
         &self,
-        _config: SpawnConfig,
-        _dry_run: bool,
+        config: SpawnConfig,
+        dry_run: bool,
     ) -> Result<RuntimeAgentInfo> {
-        Err(RlyError::Runtime(
-            "RuntimeManager::spawn_agent not yet implemented".to_string(),
-        ))
+        self.spawn_agent_inner(config, dry_run, 0, None, None).await
     }
 
-    pub async fn send_prompt(&self, _agent_id: &str, _prompt: &str) -> Result<()> {
-        Err(RlyError::Runtime(
-            "RuntimeManager::send_prompt not yet implemented".to_string(),
-        ))
+    async fn spawn_agent_inner(
+        &self,
+        mut config: SpawnConfig,
+        dry_run: bool,
+        handoff_count: u32,
+        last_handoff_id: Option<String>,
+        last_state_node_id: Option<String>,
+    ) -> Result<RuntimeAgentInfo> {
+        let agent_id = config.agent_id.trim().to_string();
+        if agent_id.is_empty() {
+            return Err(RlyError::InvalidArgument(
+                "spawn_agent: agent_id must not be empty".to_string(),
+            ));
+        }
+        config.agent_id = agent_id.clone();
+
+        // If an agent with the same ID already exists, stop it cleanly first.
+        if self.agents.read().await.contains_key(&agent_id) {
+            let _ = self.stop_agent(&agent_id).await;
+        }
+
+        // Materialize ephemeral per-agent mcp-config and settings JSON under `.relay/runtime/<agent_id>/`.
+        let ephemeral = materialize_ephemeral_configs(&self.repo_root, &config)?;
+        if config.mcp_config_path.is_none() {
+            config.mcp_config_path = Some(ephemeral.mcp_config_path);
+        }
+        if config.settings_path.is_none() {
+            config.settings_path = Some(ephemeral.settings_path);
+        }
+
+        let adapter = select_adapter(&config);
+        let cmd_spec = adapter.build_command(&config)?;
+
+        if dry_run {
+            let info = RuntimeAgentInfo {
+                agent_id: agent_id.clone(),
+                workspace_id: config.workspace_id.clone(),
+                workspace_path: config.workspace_path.clone(),
+                role: config.role,
+                compute: config.compute.clone(),
+                mode: adapter.mode(),
+                status: AgentStatus::Idle,
+                pid: None,
+                session_id: config.resume_session_id.clone(),
+                started_at_ms: now_ms(),
+                handoff_count,
+                last_handoff_id,
+                last_state_node_id,
+            };
+
+            let managed = ManagedAgent {
+                info: info.clone(),
+                spawn_config: config,
+                child: None,
+                stdin: None,
+                pty: None,
+                reader_task: None,
+                stderr_task: None,
+            };
+            self.agents.write().await.insert(agent_id, managed);
+            return Ok(info);
+        }
+
+        if adapter.mode() == AdapterMode::InteractivePty {
+            let mut pty = PtySession::spawn(&cmd_spec, 120, 40)?;
+            let pid = pty.pid();
+            if let Some(prompt) = config.initial_prompt.as_deref() {
+                if !prompt.trim().is_empty() {
+                    let encoded = adapter.format_user_turn(prompt)?;
+                    if let Err(err) = pty.write_input(encoded.as_bytes()) {
+                        debug!("failed writing initial prompt to PTY `{agent_id}`: {err}");
+                    }
+                }
+            }
+
+            let info = RuntimeAgentInfo {
+                agent_id: agent_id.clone(),
+                workspace_id: config.workspace_id.clone(),
+                workspace_path: config.workspace_path.clone(),
+                role: config.role,
+                compute: config.compute.clone(),
+                mode: AdapterMode::InteractivePty,
+                status: AgentStatus::Running,
+                pid,
+                session_id: config.resume_session_id.clone(),
+                started_at_ms: now_ms(),
+                handoff_count,
+                last_handoff_id,
+                last_state_node_id,
+            };
+
+            let managed = ManagedAgent {
+                info: info.clone(),
+                spawn_config: config,
+                child: None,
+                stdin: None,
+                pty: Some(Arc::new(Mutex::new(pty))),
+                reader_task: None,
+                stderr_task: None,
+            };
+            self.agents.write().await.insert(agent_id, managed);
+            return Ok(info);
+        }
+
+        // StructuredStream execution wrapped in ManagedChild (Windows Job Object / Unix process group).
+        let mut child = ManagedChild::spawn(&cmd_spec)?;
+        let pid = child.pid();
+        let stdin = child.take_stdin().map(|w| Arc::new(Mutex::new(w)));
+        let stdout_reader = child.take_stdout_reader();
+        let stderr_reader = child.take_stderr_reader();
+        let child_arc = Arc::new(Mutex::new(child));
+
+        let info = RuntimeAgentInfo {
+            agent_id: agent_id.clone(),
+            workspace_id: config.workspace_id.clone(),
+            workspace_path: config.workspace_path.clone(),
+            role: config.role,
+            compute: config.compute.clone(),
+            mode: adapter.mode(),
+            status: AgentStatus::Running,
+            pid: Some(pid),
+            session_id: config.resume_session_id.clone(),
+            started_at_ms: now_ms(),
+            handoff_count,
+            last_handoff_id,
+            last_state_node_id,
+        };
+
+        let initial_prompt = config.initial_prompt.clone();
+        let managed = ManagedAgent {
+            info: info.clone(),
+            spawn_config: config,
+            child: Some(Arc::clone(&child_arc)),
+            stdin: stdin.clone(),
+            pty: None,
+            reader_task: None,
+            stderr_task: None,
+        };
+        self.agents.write().await.insert(agent_id.clone(), managed);
+
+        // Background stdout NDJSON -> StreamEvent broadcast task.
+        let reader_task = stdout_reader.map(|mut lines| {
+            let agents_ref = Arc::clone(&self.agents);
+            let events_tx = self.events_tx.clone();
+            let agent_id_clone = agent_id.clone();
+            let child_ref = Arc::clone(&child_arc);
+            let cli_name = info.compute.cli.clone();
+            let mode = info.mode;
+
+            tokio::spawn(async move {
+                let parser: Box<dyn AgentAdapter> = if mode == AdapterMode::InteractivePty {
+                    Box::new(GenericPtyAdapter)
+                } else {
+                    adapter_for_cli(&cli_name)
+                };
+
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(event) = parser.parse_stream_line(&line) {
+                        {
+                            let mut guard = agents_ref.write().await;
+                            if let Some(entry) = guard.get_mut(&agent_id_clone) {
+                                if entry.info.pid == Some(pid) {
+                                    match &event {
+                                        StreamEvent::SessionInit { session_id, .. } => {
+                                            entry.info.session_id = Some(session_id.clone());
+                                            entry.info.status = AgentStatus::Running;
+                                        }
+                                        StreamEvent::TurnComplete {
+                                            session_id,
+                                            is_error,
+                                            ..
+                                        } => {
+                                            if let Some(sid) = session_id {
+                                                entry.info.session_id = Some(sid.clone());
+                                            }
+                                            entry.info.status = if *is_error {
+                                                AgentStatus::Failed
+                                            } else {
+                                                AgentStatus::Idle
+                                            };
+                                        }
+                                        StreamEvent::Error {
+                                            recoverable: false, ..
+                                        } => {
+                                            entry.info.status = AgentStatus::Failed;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        let _ = events_tx.send((agent_id_clone.clone(), event));
+                    }
+                }
+
+                // Poll briefly for exit status after stdout EOF without blocking a worker thread.
+                let mut exit_code = None;
+                for _ in 0..10 {
+                    let status_opt = {
+                        let mut c = child_ref.lock().await;
+                        c.try_wait().ok().flatten()
+                    };
+                    if let Some(status) = status_opt {
+                        exit_code = status.code();
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+
+                {
+                    let mut guard = agents_ref.write().await;
+                    if let Some(entry) = guard.get_mut(&agent_id_clone) {
+                        if entry.info.pid == Some(pid)
+                            && !matches!(
+                                entry.info.status,
+                                AgentStatus::Stopped | AgentStatus::HandingOff
+                            )
+                        {
+                            entry.info.status = match exit_code {
+                                Some(0) | None => AgentStatus::Stopped,
+                                Some(_) => AgentStatus::Failed,
+                            };
+                            entry.info.pid = None;
+                        }
+                    }
+                }
+
+                let _ = events_tx.send((agent_id_clone, StreamEvent::Exited { exit_code }));
+            })
+        });
+
+        // Drain stderr in background so the child process can never deadlock on a full pipe buffer.
+        let stderr_task = stderr_reader.map(|mut lines| {
+            let agent_id_clone = agent_id.clone();
+            tokio::spawn(async move {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    debug!(agent = %agent_id_clone, stderr = %line, "agent stderr");
+                }
+            })
+        });
+
+        {
+            let mut guard = self.agents.write().await;
+            if let Some(entry) = guard.get_mut(&agent_id) {
+                entry.reader_task = reader_task;
+                entry.stderr_task = stderr_task;
+            }
+        }
+
+        // Send initial prompt turn to stdin if configured.
+        if let Some(prompt) = initial_prompt.as_deref() {
+            if !prompt.trim().is_empty() {
+                if let Some(stdin_arc) = stdin {
+                    let encoded = adapter.format_user_turn(prompt)?;
+                    let mut writer = stdin_arc.lock().await;
+                    if let Err(err) = writer.write_line(&encoded).await {
+                        debug!("initial prompt stdin write for `{agent_id}` ended early: {err}");
+                    }
+                }
+            }
+        }
+
+        Ok(info)
     }
 
-    pub async fn stop_agent(&self, _agent_id: &str) -> Result<()> {
-        Err(RlyError::Runtime(
-            "RuntimeManager::stop_agent not yet implemented".to_string(),
-        ))
-    }
+    pub async fn send_prompt(&self, agent_id: &str, prompt: &str) -> Result<()> {
+        let (stdin, pty, cli, mode, status) = {
+            let guard = self.agents.read().await;
+            let entry = guard
+                .get(agent_id)
+                .ok_or_else(|| RlyError::AgentNotFound(agent_id.to_string()))?;
+            (
+                entry.stdin.clone(),
+                entry.pty.clone(),
+                entry.info.compute.cli.clone(),
+                entry.info.mode,
+                entry.info.status,
+            )
+        };
 
-    pub async fn stop_all(&self) -> Result<()> {
+        if status == AgentStatus::Stopped {
+            return Err(RlyError::Runtime(format!(
+                "cannot send prompt to stopped agent `{agent_id}`"
+            )));
+        }
+
+        let adapter: Box<dyn AgentAdapter> = if mode == AdapterMode::InteractivePty {
+            Box::new(GenericPtyAdapter)
+        } else {
+            adapter_for_cli(&cli)
+        };
+        let encoded = adapter.format_user_turn(prompt)?;
+
+        if let Some(stdin_arc) = stdin {
+            let mut writer = stdin_arc.lock().await;
+            writer.write_line(&encoded).await?;
+            let mut guard = self.agents.write().await;
+            if let Some(entry) = guard.get_mut(agent_id) {
+                entry.info.status = AgentStatus::Running;
+            }
+            return Ok(());
+        }
+
+        if let Some(pty_arc) = pty {
+            let mut session = pty_arc.lock().await;
+            session.write_input(encoded.as_bytes())?;
+            let mut guard = self.agents.write().await;
+            if let Some(entry) = guard.get_mut(agent_id) {
+                entry.info.status = AgentStatus::Running;
+            }
+            return Ok(());
+        }
+
+        // Dry-run registered agent: accept prompt cleanly without launching an OS process.
         Ok(())
     }
 
-    pub async fn get_agent(&self, _agent_id: &str) -> Option<RuntimeAgentInfo> {
-        None
+    pub async fn stop_agent(&self, agent_id: &str) -> Result<()> {
+        let (child, stdin, pty, reader_task, stderr_task) = {
+            let mut guard = self.agents.write().await;
+            let entry = guard
+                .get_mut(agent_id)
+                .ok_or_else(|| RlyError::AgentNotFound(agent_id.to_string()))?;
+            entry.info.status = AgentStatus::Stopped;
+            entry.info.pid = None;
+            (
+                entry.child.take(),
+                entry.stdin.take(),
+                entry.pty.take(),
+                entry.reader_task.take(),
+                entry.stderr_task.take(),
+            )
+        };
+
+        // Close stdin first to signal EOF cleanly.
+        drop(stdin);
+
+        let mut first_err = None;
+        if let Some(child_arc) = child {
+            let mut c = child_arc.lock().await;
+            if let Err(err) = c.terminate() {
+                first_err = Some(err);
+            }
+        }
+        if let Some(pty_arc) = pty {
+            let mut session = pty_arc.lock().await;
+            if let Err(err) = session.terminate() {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(task) = reader_task {
+            task.abort();
+        }
+        if let Some(task) = stderr_task {
+            task.abort();
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub async fn stop_all(&self) -> Result<()> {
+        let ids: Vec<String> = self.agents.read().await.keys().cloned().collect();
+        let mut first_err = None;
+        for id in ids {
+            if let Err(err) = self.stop_agent(&id).await {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub async fn get_agent(&self, agent_id: &str) -> Option<RuntimeAgentInfo> {
+        self.agents
+            .read()
+            .await
+            .get(agent_id)
+            .map(|entry| entry.info.clone())
     }
 
     pub async fn list_agents(&self) -> Vec<RuntimeAgentInfo> {
-        Vec::new()
+        self.agents
+            .read()
+            .await
+            .values()
+            .map(|entry| entry.info.clone())
+            .collect()
     }
 
+    /// Execute the atomic `Checkpoint -> HandoffBrief -> Respawn` transition:
+    /// 1. Anchor workspace to an immutable `StateNode` (`git.checkpoint_tree` + `store.insert_state_node` + `update_workspace_head`).
+    /// 2. Load pinned `#team-decisions` and verified progress from `StateStore`.
+    /// 3. Compile and validate a bounded `HandoffBrief` (`<= 4,000` tokens).
+    /// 4. Persist `HandoffBrief`, post to `#handoffs` bus channel, record `ComputeEvent`, and update workspace compute.
+    /// 5. Terminate old agent process cleanly (reaping OS job / process group).
+    /// 6. Respawn target CLI/model/effort in the same workspace seeding `append_system_prompt` via `format_handoff_system_prompt`.
     pub async fn execute_handoff(
         &self,
-        _req: HandoffRequest,
-        _cli_binary_override: Option<PathBuf>,
-        _dry_run: bool,
+        req: HandoffRequest,
+        cli_binary_override: Option<PathBuf>,
+        dry_run: bool,
     ) -> Result<HandoffOutcome> {
-        Err(RlyError::Handoff(
-            "RuntimeManager::execute_handoff not yet implemented".to_string(),
-        ))
+        // Resolve existing agent snapshot and mark as HandingOff if tracked.
+        let existing_snapshot = {
+            let mut guard = self.agents.write().await;
+            if let Some(entry) = guard.get_mut(&req.agent_id) {
+                entry.info.status = AgentStatus::HandingOff;
+                Some((
+                    entry.info.clone(),
+                    entry.spawn_config.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+
+        // Resolve workspace record from SQLite store.
+        let workspace = match self.store.get_workspace(&req.workspace_id)? {
+            Some(ws) => ws,
+            None => {
+                if let Some((ref info, _)) = existing_snapshot {
+                    self.store
+                        .get_workspace(&info.workspace_id)?
+                        .ok_or_else(|| RlyError::WorkspaceNotFound(req.workspace_id.clone()))?
+                } else {
+                    return Err(RlyError::WorkspaceNotFound(req.workspace_id.clone()));
+                }
+            }
+        };
+
+        let (previous_compute, prev_handoff_count, role, prev_spawn_config) =
+            if let Some((info, cfg)) = existing_snapshot {
+                (info.compute, info.handoff_count, info.role, Some(cfg))
+            } else {
+                (workspace.compute.clone(), 0, workspace.role, None)
+            };
+
+        let new_compute = req
+            .target_compute
+            .clone()
+            .unwrap_or_else(|| previous_compute.clone());
+
+        // 1. Anchor workspace to immutable StateNode S_k.
+        let state_id = format!("S_{}", new_ulid());
+        let git_tree_sha =
+            self.git
+                .checkpoint_tree(&workspace.id, &workspace.path, &state_id)?;
+        let parents: Vec<String> = workspace.head_state_id.iter().cloned().collect();
+        let intent = req
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Handoff checkpoint ({})", req.trigger));
+
+        let anchored_state_node = StateNode {
+            id: state_id.clone(),
+            git_tree_sha,
+            parents,
+            workspace_id: workspace.id.clone(),
+            agent_id: req.agent_id.clone(),
+            role,
+            compute: previous_compute.clone(),
+            timestamp_ms: now_ms(),
+            intent,
+            handoff_id: None,
+            ready_for_gate: false,
+            touched_symbols: Vec::new(),
+            verification: VerificationState::Unverified,
+        };
+        self.store.insert_state_node(&anchored_state_node)?;
+        self.store
+            .update_workspace_head(&workspace.id, Some(&anchored_state_node.id))?;
+
+        // 2. Load pinned #team-decisions and verified StateNode progress.
+        let pinned_decision_msgs = self.store.list_pinned_decisions()?;
+        let pinned_decisions: Vec<String> = pinned_decision_msgs
+            .iter()
+            .map(|msg| format!("[{}] {}", msg.from_agent, msg.body))
+            .collect();
+
+        let ws_nodes = self.store.list_state_nodes(Some(&workspace.id))?;
+        let verified_progress: Vec<String> = ws_nodes
+            .iter()
+            .filter(|n| n.verification.is_integrated())
+            .map(|n| format!("{}: {} ({})", n.id, n.intent, n.verification.status_label()))
+            .collect();
+
+        // 3. Compile and validate bounded HandoffBrief (<= 4,000 tokens).
+        let brief = compile_handoff_brief(
+            &req,
+            &anchored_state_node.id,
+            verified_progress,
+            pinned_decisions,
+        )?;
+        validate_handoff_brief(&brief)?;
+
+        // 4. Persist HandoffBrief, post to #handoffs, record ComputeEvent, update workspace compute.
+        self.store.insert_handoff_brief(&brief)?;
+
+        let handoff_msg = AgentMessage {
+            id: new_ulid(),
+            channel: CHANNEL_HANDOFFS.to_string(),
+            from_agent: req.agent_id.clone(),
+            state_node_id: anchored_state_node.id.clone(),
+            pinned: false,
+            body: serde_json::to_string(&brief)?,
+            timestamp_ms: now_ms(),
+        };
+        self.store.insert_message(&handoff_msg)?;
+
+        let compute_event = ComputeEvent {
+            id: format!("ce_{}", new_ulid()),
+            agent_id: req.agent_id.clone(),
+            workspace_id: workspace.id.clone(),
+            from_compute: previous_compute.clone(),
+            to_compute: new_compute.clone(),
+            trigger: req.trigger,
+            handoff_id: Some(brief.id.clone()),
+            state_node_id: anchored_state_node.id.clone(),
+            timestamp_ms: now_ms(),
+        };
+        self.store.insert_compute_event(&compute_event)?;
+        self.store
+            .update_workspace_compute(&workspace.id, &new_compute)?;
+
+        // 5. Terminate old agent process cleanly (reaping Windows Job Object / Unix process group).
+        if self.agents.read().await.contains_key(&req.agent_id) {
+            self.stop_agent(&req.agent_id).await?;
+        }
+
+        // 6. Respawn target CLI/model/effort in the same workspace at S_k with HandoffBrief seeded.
+        let system_prompt = format_handoff_system_prompt(&brief, &pinned_decision_msgs);
+        let carried_override = if cli_binary_override.is_some() {
+            cli_binary_override
+        } else if new_compute.cli.eq_ignore_ascii_case(&previous_compute.cli) {
+            prev_spawn_config
+                .as_ref()
+                .and_then(|cfg| cfg.cli_binary_override.clone())
+        } else {
+            None
+        };
+
+        let respawn_config = SpawnConfig {
+            agent_id: req.agent_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_path: workspace.path.clone(),
+            role,
+            compute: new_compute.clone(),
+            mode: prev_spawn_config
+                .as_ref()
+                .map(|c| c.mode)
+                .unwrap_or(AdapterMode::StructuredStream),
+            initial_prompt: Some(format!(
+                "Resume work from handoff {} anchored at state {}. Follow the handoff brief and pinned #team-decisions.",
+                brief.id, anchored_state_node.id
+            )),
+            append_system_prompt: Some(system_prompt),
+            mcp_config_path: None,
+            settings_path: None,
+            json_schema: None,
+            resume_session_id: None,
+            agy_mode: prev_spawn_config.as_ref().and_then(|c| c.agy_mode.clone()),
+            env: prev_spawn_config
+                .as_ref()
+                .map(|c| c.env.clone())
+                .unwrap_or_default(),
+            cli_binary_override: carried_override,
+            extra_args: prev_spawn_config
+                .as_ref()
+                .map(|c| c.extra_args.clone())
+                .unwrap_or_default(),
+        };
+
+        let respawned_info = self
+            .spawn_agent_inner(
+                respawn_config,
+                dry_run,
+                prev_handoff_count.saturating_add(1),
+                Some(brief.id.clone()),
+                Some(anchored_state_node.id.clone()),
+            )
+            .await?;
+
+        Ok(HandoffOutcome {
+            brief,
+            anchored_state_node,
+            previous_compute,
+            new_compute,
+            compute_event,
+            respawned_pid: respawned_info.pid,
+            respawned_session_id: respawned_info.session_id,
+        })
+    }
+}
+
+fn select_adapter(config: &SpawnConfig) -> Box<dyn AgentAdapter> {
+    if config.mode == AdapterMode::InteractivePty {
+        Box::new(GenericPtyAdapter)
+    } else {
+        adapter_for_cli(&config.compute.cli)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use rly_core::{
+        ensure_relay_dirs, AgentRole, ComputeProfile, EffortLevel, GitCliPlumbing, HandoffTrigger,
+        SqliteStateStore, VerificationReport, WorkspaceDriverKind, WorkspaceRecord,
+        WorkspaceStatus, CHANNEL_TEAM_DECISIONS, MAX_HANDOFF_BRIEF_TOKENS,
+    };
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::process::is_pid_alive;
+
+    fn init_test_repo(root: &Path) -> (Arc<SqliteStateStore>, Arc<GitCliPlumbing>, WorkspaceRecord) {
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Relay Test"]);
+        run_git(&["config", "user.email", "test@relay.local"]);
+        fs::write(root.join("README.md"), "# Relay Runtime Test\n").expect("write readme");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        ensure_relay_dirs(root).expect("ensure relay dirs");
+        let store = Arc::new(SqliteStateStore::open(&rly_core::relay_db_path(root)).expect("open db"));
+        let git = Arc::new(GitCliPlumbing::new(root).expect("git plumbing"));
+        let base_tree = git.head_tree_sha().expect("head tree");
+
+        let ws_path = rly_core::workspaces_dir(root).join("worker-backend");
+        fs::create_dir_all(&ws_path).expect("create ws dir");
+        git.materialize_tree("ws_worker_backend", &ws_path, &base_tree)
+            .expect("materialize ws");
+
+        let ws = WorkspaceRecord {
+            id: "ws_worker_backend".to_string(),
+            name: "worker-backend".to_string(),
+            path: ws_path,
+            agent_id: "worker-backend".to_string(),
+            role: AgentRole::Worker,
+            compute: ComputeProfile {
+                cli: "claude".to_string(),
+                model: "sonnet".to_string(),
+                effort: EffortLevel::Medium,
+            },
+            base_tree_sha: base_tree,
+            head_state_id: None,
+            port_offset: 100,
+            driver_kind: WorkspaceDriverKind::WindowsNtfsFallback,
+            status: WorkspaceStatus::Active,
+            created_at_ms: now_ms(),
+        };
+        store.insert_workspace(&ws).expect("insert workspace");
+
+        (store, git, ws)
+    }
+
+    fn write_mock_stream_script(dir: &Path, name: &str, session_id: &str, dump_prompt_file: Option<&Path>) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{name}.cmd"));
+            let dump_line = match dump_prompt_file {
+                Some(p) => format!(
+                    "powershell -NoProfile -Command \"[Environment]::GetEnvironmentVariable('RLY_HANDOFF_SYSTEM_PROMPT') | Set-Content -LiteralPath '{}'\"\r\n",
+                    p.display()
+                ),
+                None => String::new(),
+            };
+            let script = format!(
+                "@echo off\r\n\
+                 {dump_line}\
+                 echo {{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{session_id}\",\"model\":\"mock-model\"}}\r\n\
+                 set /p TURN=\r\n\
+                 echo {{\"type\":\"assistant\",\"text\":\"ack-turn\"}}\r\n\
+                 echo {{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"{session_id}\",\"result\":\"done\",\"total_cost_usd\":0.01,\"usage\":{{\"input_tokens\":120,\"output_tokens\":40}}}}\r\n\
+                 ping -n 30 127.0.0.1 >nul\r\n"
+            );
+            fs::write(&path, script).expect("write mock cmd");
+            path
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(format!("{name}.sh"));
+            let dump_line = match dump_prompt_file {
+                Some(p) => format!(
+                    "printf '%s' \"$RLY_HANDOFF_SYSTEM_PROMPT\" > '{}'\n",
+                    p.display()
+                ),
+                None => String::new(),
+            };
+            let script = format!(
+                "#!/bin/sh\n\
+                 {dump_line}\
+                 printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{session_id}\",\"model\":\"mock-model\"}}'\n\
+                 read -r TURN\n\
+                 printf '%s\\n' '{{\"type\":\"assistant\",\"text\":\"ack-turn\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"{session_id}\",\"result\":\"done\",\"total_cost_usd\":0.01,\"usage\":{{\"input_tokens\":120,\"output_tokens\":40}}}}'\n\
+                 sleep 30\n"
+            );
+            fs::write(&path, script).expect("write mock sh");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            path
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_manager_dry_run_lifecycle() {
+        let dir = tempdir().expect("tempdir");
+        let (store, git, ws) = init_test_repo(dir.path());
+        let mgr = RuntimeManager::new(dir.path(), store, git);
+
+        let cfg = SpawnConfig {
+            agent_id: "worker-backend".to_string(),
+            workspace_id: ws.id.clone(),
+            workspace_path: ws.path.clone(),
+            role: AgentRole::Worker,
+            compute: ws.compute.clone(),
+            mode: AdapterMode::StructuredStream,
+            initial_prompt: Some("Bootstrap".to_string()),
+            append_system_prompt: None,
+            mcp_config_path: None,
+            settings_path: None,
+            json_schema: None,
+            resume_session_id: None,
+            agy_mode: None,
+            env: BTreeMap::new(),
+            cli_binary_override: None,
+            extra_args: Vec::new(),
+        };
+
+        let info = mgr.spawn_agent(cfg, true).await.expect("dry-run spawn");
+        assert_eq!(info.status, AgentStatus::Idle);
+        assert!(info.pid.is_none());
+        assert_eq!(mgr.list_agents().await.len(), 1);
+        assert!(dir
+            .path()
+            .join(".relay/runtime/worker-backend/mcp-config.json")
+            .is_file());
+
+        mgr.send_prompt("worker-backend", "hello").await.expect("dry-run prompt");
+        mgr.stop_agent("worker-backend").await.expect("stop dry-run");
+        assert_eq!(
+            mgr.get_agent("worker-backend").await.unwrap().status,
+            AgentStatus::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_handoff_checkpoints_compiles_brief_reaps_old_and_respawns_target() {
+        let dir = tempdir().expect("tempdir");
+        let scripts_dir = tempdir().expect("scripts dir");
+        let (store, git, ws) = init_test_repo(dir.path());
+
+        // Pin an architectural invariant to #team-decisions.
+        store
+            .insert_message(&AgentMessage {
+                id: new_ulid(),
+                channel: CHANNEL_TEAM_DECISIONS.to_string(),
+                from_agent: "lead-architect".to_string(),
+                state_node_id: "root".to_string(),
+                pinned: true,
+                body: "Use strict Zod v4 schemas on every API boundary".to_string(),
+                timestamp_ms: now_ms(),
+            })
+            .expect("pin decision");
+
+        // Record a prior VERIFIED_INTEGRATED node in this workspace.
+        let prev_verified_id = format!("S_{}", new_ulid());
+        store
+            .insert_state_node(&StateNode {
+                id: prev_verified_id.clone(),
+                git_tree_sha: ws.base_tree_sha.clone(),
+                parents: Vec::new(),
+                workspace_id: ws.id.clone(),
+                agent_id: "worker-backend".to_string(),
+                role: AgentRole::Worker,
+                compute: ws.compute.clone(),
+                timestamp_ms: now_ms(),
+                intent: "Implemented AuthSession struct".to_string(),
+                handoff_id: None,
+                ready_for_gate: true,
+                touched_symbols: Vec::new(),
+                verification: VerificationState::Integrated(VerificationReport {
+                    command: "cargo test".to_string(),
+                    exit_code: 0,
+                    stdout: "ok".to_string(),
+                    stderr: String::new(),
+                    duration_ms: 42,
+                    blamed_workspace_id: None,
+                    blamed_state_id: None,
+                    conflicts: Vec::new(),
+                    summary: "passed".to_string(),
+                }),
+            })
+            .expect("insert verified node");
+        store
+            .update_workspace_head(&ws.id, Some(&prev_verified_id))
+            .expect("set head");
+
+        let claude_mock = write_mock_stream_script(scripts_dir.path(), "mock-claude", "sess_claude_1", None);
+        let prompt_dump = scripts_dir.path().join("respawned_prompt.txt");
+        let agy_mock = write_mock_stream_script(
+            scripts_dir.path(),
+            "mock-agy",
+            "sess_agy_2",
+            Some(&prompt_dump),
+        );
+
+        let mgr = RuntimeManager::new(
+            dir.path(),
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            Arc::clone(&git) as Arc<dyn GitPlumbing>,
+        );
+        let mut rx = mgr.subscribe();
+
+        let spawned = mgr
+            .spawn_agent(
+                SpawnConfig {
+                    agent_id: "worker-backend".to_string(),
+                    workspace_id: ws.id.clone(),
+                    workspace_path: ws.path.clone(),
+                    role: AgentRole::Worker,
+                    compute: ws.compute.clone(),
+                    mode: AdapterMode::StructuredStream,
+                    initial_prompt: Some("Start task".to_string()),
+                    append_system_prompt: None,
+                    mcp_config_path: None,
+                    settings_path: None,
+                    json_schema: None,
+                    resume_session_id: None,
+                    agy_mode: None,
+                    env: BTreeMap::new(),
+                    cli_binary_override: Some(claude_mock),
+                    extra_args: Vec::new(),
+                },
+                false,
+            )
+            .await
+            .expect("spawn live mock claude");
+
+        let old_pid = spawned.pid.expect("live pid");
+        assert!(is_pid_alive(old_pid));
+
+        // Wait until SessionInit + TurnComplete arrive over the broadcast channel.
+        let mut saw_init = false;
+        let mut saw_turn_complete = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !(saw_init && saw_turn_complete) && tokio::time::Instant::now() < deadline {
+            if let Ok(Ok((aid, ev))) =
+                tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+            {
+                if aid == "worker-backend" {
+                    match ev {
+                        StreamEvent::SessionInit { session_id, .. } => {
+                            assert_eq!(session_id, "sess_claude_1");
+                            saw_init = true;
+                        }
+                        StreamEvent::TurnComplete { .. } => {
+                            saw_turn_complete = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(saw_init, "should have observed SessionInit from mock claude");
+        assert!(
+            saw_turn_complete,
+            "should have observed TurnComplete from mock claude"
+        );
+        assert_eq!(
+            mgr.get_agent("worker-backend").await.unwrap().session_id.as_deref(),
+            Some("sess_claude_1")
+        );
+
+        // Simulate real workspace file edit before handoff.
+        fs::write(ws.path.join("auth.rs"), "pub fn verify_pkce() -> bool { true }\n")
+            .expect("write workspace edit");
+
+        // Trigger cross-vendor handoff + compute escalation: claude/sonnet -> agy/gemini-4-neon/high.
+        let target_compute = ComputeProfile {
+            cli: "agy".to_string(),
+            model: "gemini-4-neon".to_string(),
+            effort: EffortLevel::High,
+        };
+        let outcome = mgr
+            .execute_handoff(
+                HandoffRequest {
+                    agent_id: "worker-backend".to_string(),
+                    workspace_id: ws.id.clone(),
+                    trigger: HandoffTrigger::ComputeEscalation,
+                    pinned_objective: "Finish OAuth2 + PKCE and pass Shadow Gate".to_string(),
+                    summary: Some("Added auth.rs PKCE helper".to_string()),
+                    ruled_out_paths: vec!["Cookie-only session rejected".to_string()],
+                    next_actions: vec!["Wire auth.rs into login router".to_string()],
+                    target_compute: Some(target_compute.clone()),
+                },
+                Some(agy_mock),
+                false,
+            )
+            .await
+            .expect("execute atomic handoff");
+
+        // 1. Old process must be terminated & reaped.
+        for _ in 0..40 {
+            if !is_pid_alive(old_pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!is_pid_alive(old_pid), "old agent process must be reaped");
+
+        // 2. Anchored StateNode preserves the workspace file edit and advances workspace head.
+        assert_eq!(outcome.anchored_state_node.parents, vec![prev_verified_id]);
+        let tracked = git
+            .list_tracked_files(&outcome.anchored_state_node.git_tree_sha)
+            .expect("list tracked files");
+        assert!(
+            tracked.iter().any(|f| f == "auth.rs"),
+            "anchored checkpoint tree must include auth.rs, got {tracked:?}"
+        );
+        let updated_ws = store.get_workspace(&ws.id).expect("get ws").expect("ws exists");
+        assert_eq!(
+            updated_ws.head_state_id.as_deref(),
+            Some(outcome.anchored_state_node.id.as_str())
+        );
+        assert_eq!(updated_ws.compute, target_compute);
+
+        // 3. HandoffBrief persisted, bounded, and posted to #handoffs + ComputeEvent logged.
+        assert!(outcome.brief.token_count <= MAX_HANDOFF_BRIEF_TOKENS);
+        assert!(outcome
+            .brief
+            .pinned_decisions
+            .iter()
+            .any(|d| d.contains("Zod v4")));
+        assert!(outcome
+            .brief
+            .verified_progress
+            .iter()
+            .any(|p| p.contains("AuthSession")));
+        assert_eq!(
+            store
+                .get_handoff_brief(&outcome.brief.id)
+                .expect("get brief")
+                .expect("brief persisted")
+                .id,
+            outcome.brief.id
+        );
+        let handoff_msgs = store
+            .list_messages(Some(CHANNEL_HANDOFFS))
+            .expect("list #handoffs");
+        assert_eq!(handoff_msgs.len(), 1);
+        assert!(handoff_msgs[0].body.contains(&outcome.brief.id));
+
+        let compute_events = store
+            .list_compute_events(Some("worker-backend"))
+            .expect("list compute events");
+        assert_eq!(compute_events.len(), 1);
+        assert_eq!(compute_events[0].from_compute.cli, "claude");
+        assert_eq!(compute_events[0].to_compute.cli, "agy");
+
+        // 4. Respawned agy process received the compiled HandoffBrief + #team-decisions.
+        let new_pid = outcome.respawned_pid.expect("respawned pid");
+        assert_ne!(new_pid, old_pid);
+
+        let wait_dump = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !prompt_dump.exists() && tokio::time::Instant::now() < wait_dump {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let seeded_prompt = fs::read_to_string(&prompt_dump).expect("read seeded prompt dump");
+        assert!(seeded_prompt.contains(&outcome.brief.id));
+        assert!(seeded_prompt.contains("Use strict Zod v4 schemas"));
+        assert!(seeded_prompt.contains("Cookie-only session rejected"));
+        assert!(seeded_prompt.contains("Wire auth.rs into login router"));
+
+        let agent_info = mgr.get_agent("worker-backend").await.expect("agent info");
+        assert_eq!(agent_info.handoff_count, 1);
+        assert_eq!(agent_info.last_handoff_id.as_deref(), Some(outcome.brief.id.as_str()));
+        assert_eq!(
+            agent_info.last_state_node_id.as_deref(),
+            Some(outcome.anchored_state_node.id.as_str())
+        );
+
+        // 5. stop_all cleanly reaps the respawned process.
+        mgr.stop_all().await.expect("stop all");
+        for _ in 0..40 {
+            if !is_pid_alive(new_pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!is_pid_alive(new_pid), "respawned process must be reaped on stop_all");
     }
 }

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use rly_core::{find_repo_root, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT};
 use rly_daemon::{run_daemon_forever, DaemonConfig};
+use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(name = "rlyd", version, about = "Relay (rly) background daemon")]
@@ -18,11 +19,23 @@ struct DaemonCli {
 
     #[arg(long, value_name = "NAME")]
     team: Option<String>,
+
+    /// Run daemon in the foreground (default behavior).
+    #[arg(long, default_value_t = true)]
+    foreground: bool,
 }
 
 #[tokio::main]
 async fn main() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .try_init();
+
     let args = DaemonCli::parse();
+    let _ = args.foreground;
     let start = args
         .repo
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));

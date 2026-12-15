@@ -8,9 +8,10 @@ use clap::Parser;
 
 use crate::cli::Cli;
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match commands::dispatch(cli) {
+    match commands::dispatch(cli).await {
         Ok(output) => {
             if !output.is_empty() {
                 println!("{output}");
