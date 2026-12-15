@@ -56,6 +56,7 @@ pub enum EffortLevel {
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh", alias = "x_high")]
     XHigh,
     Max,
 }
@@ -243,8 +244,10 @@ pub struct VerificationRunRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceDriverKind {
+    #[serde(rename = "windows_refs", alias = "windows_re_fs")]
     WindowsReFs,
     WindowsNtfsFallback,
+    #[serde(rename = "macos_apfs", alias = "mac_os_apfs")]
     MacOsApfs,
     LinuxReflink,
     PortableFallback,

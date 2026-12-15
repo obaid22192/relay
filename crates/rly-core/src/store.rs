@@ -1,117 +1,1111 @@
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row};
 
-use crate::error::Result;
+use crate::error::{Result, RlyError};
 use crate::traits::StateStore;
 use crate::types::{
-    AgentMessage, HandoffBrief, SemanticLease, StateNode, VerificationRunRecord, VerificationState,
-    WorkspaceRecord,
+    AgentMessage, AgentRole, ComputeProfile, HandoffBrief, SemanticLease, StateNode, SymbolRef,
+    VerificationReport, VerificationRunRecord, VerificationState, WorkspaceDriverKind,
+    WorkspaceRecord, WorkspaceStatus,
 };
 
+const SCHEMA_VERSION: &str = "1";
+
+const MIGRATIONS_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL UNIQUE,
+    path          TEXT NOT NULL,
+    agent_id      TEXT NOT NULL,
+    role          TEXT NOT NULL,
+    compute_json  TEXT NOT NULL,
+    base_tree_sha TEXT NOT NULL,
+    head_state_id TEXT,
+    port_offset   INTEGER NOT NULL,
+    driver_kind   TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspaces_created
+    ON workspaces (created_at_ms ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS state_nodes (
+    id                   TEXT PRIMARY KEY,
+    git_tree_sha         TEXT NOT NULL,
+    parents_json         TEXT NOT NULL,
+    workspace_id         TEXT NOT NULL,
+    agent_id             TEXT NOT NULL,
+    role                 TEXT NOT NULL,
+    compute_json         TEXT NOT NULL,
+    timestamp_ms         INTEGER NOT NULL,
+    intent               TEXT NOT NULL,
+    handoff_id           TEXT,
+    ready_for_gate       INTEGER NOT NULL DEFAULT 0,
+    touched_symbols_json TEXT NOT NULL,
+    verification_status  TEXT NOT NULL,
+    verification_json    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_state_nodes_order
+    ON state_nodes (timestamp_ms ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_state_nodes_workspace
+    ON state_nodes (workspace_id, timestamp_ms ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_state_nodes_ready
+    ON state_nodes (ready_for_gate, verification_status, timestamp_ms ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS handoff_briefs (
+    id                     TEXT PRIMARY KEY,
+    agent_id               TEXT NOT NULL,
+    anchored_state_id      TEXT NOT NULL,
+    pinned_objective       TEXT NOT NULL,
+    verified_progress_json TEXT NOT NULL,
+    pinned_decisions_json  TEXT NOT NULL,
+    ruled_out_paths_json   TEXT NOT NULL,
+    next_actions_json      TEXT NOT NULL,
+    token_count            INTEGER NOT NULL,
+    FOREIGN KEY (anchored_state_id) REFERENCES state_nodes(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_handoff_briefs_agent
+    ON handoff_briefs (agent_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS bus_messages (
+    id            TEXT PRIMARY KEY,
+    channel       TEXT NOT NULL,
+    from_agent    TEXT NOT NULL,
+    state_node_id TEXT NOT NULL,
+    pinned        INTEGER NOT NULL DEFAULT 0,
+    body          TEXT NOT NULL,
+    timestamp_ms  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bus_messages_channel
+    ON bus_messages (channel, timestamp_ms ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_bus_messages_order
+    ON bus_messages (timestamp_ms ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS semantic_leases (
+    id             TEXT PRIMARY KEY,
+    workspace_id   TEXT NOT NULL,
+    agent_id       TEXT NOT NULL,
+    file_path      TEXT NOT NULL,
+    symbol_name    TEXT NOT NULL,
+    acquired_at_ms INTEGER NOT NULL,
+    UNIQUE (workspace_id, file_path, symbol_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_semantic_leases_symbol
+    ON semantic_leases (file_path, symbol_name);
+
+CREATE TABLE IF NOT EXISTS verification_runs (
+    id              TEXT PRIMARY KEY,
+    state_node_id   TEXT NOT NULL,
+    workspace_id    TEXT NOT NULL,
+    base_tree_sha   TEXT NOT NULL,
+    merged_tree_sha TEXT,
+    status          TEXT NOT NULL,
+    report_json     TEXT NOT NULL,
+    timestamp_ms    INTEGER NOT NULL,
+    FOREIGN KEY (state_node_id) REFERENCES state_nodes(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_verification_runs_state
+    ON verification_runs (state_node_id, timestamp_ms ASC, id ASC);
+"#;
+
 pub struct SqliteStateStore {
-    _conn: Mutex<Connection>,
+    conn: Mutex<Connection>,
 }
 
 impl SqliteStateStore {
     pub fn open(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
         let conn = Connection::open(db_path)?;
-        Ok(Self {
-            _conn: Mutex::new(conn),
-        })
+        Self::initialize(conn)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        Self::initialize(conn)
+    }
+
+    fn initialize(mut conn: Connection) -> Result<Self> {
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        // Enable WAL mode (on :memory: SQLite returns "memory", which is expected).
+        let _journal_mode: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| {
+            row.get(0)
+        })?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;\n\
+             PRAGMA busy_timeout = 5000;\n\
+             PRAGMA synchronous = NORMAL;",
+        )?;
+
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATIONS_SQL)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEMA_VERSION],
+        )?;
+        tx.commit()?;
+
         Ok(Self {
-            _conn: Mutex::new(conn),
+            conn: Mutex::new(conn),
         })
+    }
+
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| RlyError::Config("SQLite connection mutex poisoned".to_string()))
+    }
+
+    /// Fetch a stored `HandoffBrief` by ID.
+    pub fn get_handoff_brief(&self, id: &str) -> Result<Option<HandoffBrief>> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT id, agent_id, anchored_state_id, pinned_objective, \
+                        verified_progress_json, pinned_decisions_json, ruled_out_paths_json, \
+                        next_actions_json, token_count \
+                 FROM handoff_briefs WHERE id = ?1",
+                params![id],
+                row_to_handoff_brief,
+            )
+            .optional()?;
+        match row {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Inspect current SQLite journal mode (useful for diagnostics and tests).
+    pub fn journal_mode(&self) -> Result<String> {
+        let conn = self.lock_conn()?;
+        let mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        Ok(mode)
+    }
+
+    /// Inspect whether SQLite foreign key enforcement is active.
+    pub fn foreign_keys_enabled(&self) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let enabled: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+        Ok(enabled != 0)
     }
 }
 
+fn verification_status_key(state: &VerificationState) -> &'static str {
+    match state {
+        VerificationState::Unverified => "unverified",
+        VerificationState::Queued => "queued",
+        VerificationState::Integrated(_) => "integrated",
+        VerificationState::Conflict(_) => "conflict",
+        VerificationState::Failed(_) => "failed",
+    }
+}
+
+fn row_to_workspace(row: &Row<'_>) -> rusqlite::Result<Result<WorkspaceRecord>> {
+    let id: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let path_str: String = row.get(2)?;
+    let agent_id: String = row.get(3)?;
+    let role_str: String = row.get(4)?;
+    let compute_json: String = row.get(5)?;
+    let base_tree_sha: String = row.get(6)?;
+    let head_state_id: Option<String> = row.get(7)?;
+    let port_offset_raw: i64 = row.get(8)?;
+    let driver_kind_str: String = row.get(9)?;
+    let status_str: String = row.get(10)?;
+    let created_at_raw: i64 = row.get(11)?;
+
+    let parsed = (|| -> Result<WorkspaceRecord> {
+        let role = AgentRole::from_str(&role_str)?;
+        let compute: ComputeProfile = serde_json::from_str(&compute_json)?;
+        let port_offset = u16::try_from(port_offset_raw).map_err(|_| {
+            RlyError::Config(format!("invalid workspace port_offset: {port_offset_raw}"))
+        })?;
+        let driver_kind = WorkspaceDriverKind::from_str(&driver_kind_str)?;
+        let status = WorkspaceStatus::from_str(&status_str)?;
+        Ok(WorkspaceRecord {
+            id,
+            name,
+            path: PathBuf::from(path_str),
+            agent_id,
+            role,
+            compute,
+            base_tree_sha,
+            head_state_id,
+            port_offset,
+            driver_kind,
+            status,
+            created_at_ms: created_at_raw.max(0) as u64,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+fn row_to_state_node(row: &Row<'_>) -> rusqlite::Result<Result<StateNode>> {
+    let id: String = row.get(0)?;
+    let git_tree_sha: String = row.get(1)?;
+    let parents_json: String = row.get(2)?;
+    let workspace_id: String = row.get(3)?;
+    let agent_id: String = row.get(4)?;
+    let role_str: String = row.get(5)?;
+    let compute_json: String = row.get(6)?;
+    let timestamp_raw: i64 = row.get(7)?;
+    let intent: String = row.get(8)?;
+    let handoff_id: Option<String> = row.get(9)?;
+    let ready_for_gate_raw: i64 = row.get(10)?;
+    let touched_symbols_json: String = row.get(11)?;
+    let verification_json: String = row.get(12)?;
+
+    let parsed = (|| -> Result<StateNode> {
+        let parents: Vec<String> = serde_json::from_str(&parents_json)?;
+        let role = AgentRole::from_str(&role_str)?;
+        let compute: ComputeProfile = serde_json::from_str(&compute_json)?;
+        let touched_symbols: Vec<SymbolRef> = serde_json::from_str(&touched_symbols_json)?;
+        let verification: VerificationState = serde_json::from_str(&verification_json)?;
+        Ok(StateNode {
+            id,
+            git_tree_sha,
+            parents,
+            workspace_id,
+            agent_id,
+            role,
+            compute,
+            timestamp_ms: timestamp_raw.max(0) as u64,
+            intent,
+            handoff_id,
+            ready_for_gate: ready_for_gate_raw != 0,
+            touched_symbols,
+            verification,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+fn row_to_verification_run(row: &Row<'_>) -> rusqlite::Result<Result<VerificationRunRecord>> {
+    let id: String = row.get(0)?;
+    let state_node_id: String = row.get(1)?;
+    let workspace_id: String = row.get(2)?;
+    let base_tree_sha: String = row.get(3)?;
+    let merged_tree_sha: Option<String> = row.get(4)?;
+    let status: String = row.get(5)?;
+    let report_json: String = row.get(6)?;
+    let timestamp_raw: i64 = row.get(7)?;
+
+    let parsed = (|| -> Result<VerificationRunRecord> {
+        let report: VerificationReport = serde_json::from_str(&report_json)?;
+        Ok(VerificationRunRecord {
+            id,
+            state_node_id,
+            workspace_id,
+            base_tree_sha,
+            merged_tree_sha,
+            status,
+            report,
+            timestamp_ms: timestamp_raw.max(0) as u64,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+fn row_to_handoff_brief(row: &Row<'_>) -> rusqlite::Result<Result<HandoffBrief>> {
+    let id: String = row.get(0)?;
+    let agent_id: String = row.get(1)?;
+    let anchored_state_id: String = row.get(2)?;
+    let pinned_objective: String = row.get(3)?;
+    let verified_progress_json: String = row.get(4)?;
+    let pinned_decisions_json: String = row.get(5)?;
+    let ruled_out_paths_json: String = row.get(6)?;
+    let next_actions_json: String = row.get(7)?;
+    let token_count_raw: i64 = row.get(8)?;
+
+    let parsed = (|| -> Result<HandoffBrief> {
+        Ok(HandoffBrief {
+            id,
+            agent_id,
+            anchored_state_id,
+            pinned_objective,
+            verified_progress: serde_json::from_str(&verified_progress_json)?,
+            pinned_decisions: serde_json::from_str(&pinned_decisions_json)?,
+            ruled_out_paths: serde_json::from_str(&ruled_out_paths_json)?,
+            next_actions: serde_json::from_str(&next_actions_json)?,
+            token_count: token_count_raw.max(0) as usize,
+        })
+    })();
+
+    Ok(parsed)
+}
+
+fn row_to_message(row: &Row<'_>) -> rusqlite::Result<AgentMessage> {
+    let pinned_raw: i64 = row.get(4)?;
+    let timestamp_raw: i64 = row.get(6)?;
+    Ok(AgentMessage {
+        id: row.get(0)?,
+        channel: row.get(1)?,
+        from_agent: row.get(2)?,
+        state_node_id: row.get(3)?,
+        pinned: pinned_raw != 0,
+        body: row.get(5)?,
+        timestamp_ms: timestamp_raw.max(0) as u64,
+    })
+}
+
+fn row_to_semantic_lease(row: &Row<'_>) -> rusqlite::Result<SemanticLease> {
+    let acquired_raw: i64 = row.get(5)?;
+    Ok(SemanticLease {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        agent_id: row.get(2)?,
+        file_path: row.get(3)?,
+        symbol_name: row.get(4)?,
+        acquired_at_ms: acquired_raw.max(0) as u64,
+    })
+}
+
+const STATE_NODE_SELECT_COLS: &str = "\
+    id, git_tree_sha, parents_json, workspace_id, agent_id, role, compute_json, \
+    timestamp_ms, intent, handoff_id, ready_for_gate, touched_symbols_json, verification_json";
+
 impl StateStore for SqliteStateStore {
-    fn insert_workspace(&self, _ws: &WorkspaceRecord) -> Result<()> {
-        unimplemented!("vcs-core: implement SqliteStateStore::insert_workspace")
+    fn insert_workspace(&self, ws: &WorkspaceRecord) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let compute_json = serde_json::to_string(&ws.compute)?;
+        let res = conn.execute(
+            "INSERT INTO workspaces ( \
+                id, name, path, agent_id, role, compute_json, base_tree_sha, \
+                head_state_id, port_offset, driver_kind, status, created_at_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                ws.id,
+                ws.name,
+                ws.path.to_string_lossy().as_ref(),
+                ws.agent_id,
+                ws.role.to_string(),
+                compute_json,
+                ws.base_tree_sha,
+                ws.head_state_id,
+                i64::from(ws.port_offset),
+                ws.driver_kind.to_string(),
+                ws.status.to_string(),
+                ws.created_at_ms as i64,
+            ],
+        );
+
+        match res {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == ErrorCode::ConstraintViolation
+                    && (err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                        || err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY) =>
+            {
+                Err(RlyError::WorkspaceAlreadyExists(ws.name.clone()))
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
-    fn get_workspace(&self, _id_or_name: &str) -> Result<Option<WorkspaceRecord>> {
-        unimplemented!("vcs-core: implement SqliteStateStore::get_workspace")
+    fn get_workspace(&self, id_or_name: &str) -> Result<Option<WorkspaceRecord>> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT id, name, path, agent_id, role, compute_json, base_tree_sha, \
+                        head_state_id, port_offset, driver_kind, status, created_at_ms \
+                 FROM workspaces \
+                 WHERE id = ?1 OR name = ?1 \
+                 ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END \
+                 LIMIT 1",
+                params![id_or_name],
+                row_to_workspace,
+            )
+            .optional()?;
+        match row {
+            Some(parsed) => Ok(Some(parsed?)),
+            None => Ok(None),
+        }
     }
 
     fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
-        unimplemented!("vcs-core: implement SqliteStateStore::list_workspaces")
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, path, agent_id, role, compute_json, base_tree_sha, \
+                    head_state_id, port_offset, driver_kind, status, created_at_ms \
+             FROM workspaces \
+             ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_workspace)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
     }
 
     fn update_workspace_head(
         &self,
-        _workspace_id: &str,
-        _head_state_id: Option<&str>,
+        workspace_id: &str,
+        head_state_id: Option<&str>,
     ) -> Result<()> {
-        unimplemented!("vcs-core: implement SqliteStateStore::update_workspace_head")
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE workspaces SET head_state_id = ?1 WHERE id = ?2 OR name = ?2",
+            params![head_state_id, workspace_id],
+        )?;
+        if affected == 0 {
+            return Err(RlyError::WorkspaceNotFound(workspace_id.to_string()));
+        }
+        Ok(())
     }
 
-    fn next_port_offset(&self, _base: u16, _step: u16) -> Result<u16> {
-        unimplemented!("vcs-core: implement SqliteStateStore::next_port_offset")
+    fn next_port_offset(&self, base: u16, step: u16) -> Result<u16> {
+        let conn = self.lock_conn()?;
+        let max_offset: Option<i64> =
+            conn.query_row("SELECT MAX(port_offset) FROM workspaces", [], |row| {
+                row.get(0)
+            })?;
+        match max_offset {
+            None => Ok(base),
+            Some(max_existing) if max_existing < i64::from(base) => Ok(base),
+            Some(max_existing) => {
+                let effective_step = i64::from(step.max(1));
+                let next = max_existing.saturating_add(effective_step);
+                u16::try_from(next).map_err(|_| {
+                    RlyError::Config(format!(
+                        "port offset overflow: next offset {next} exceeds u16::MAX"
+                    ))
+                })
+            }
+        }
     }
 
-    fn insert_state_node(&self, _node: &StateNode) -> Result<()> {
-        unimplemented!("vcs-core: implement SqliteStateStore::insert_state_node")
+    fn insert_state_node(&self, node: &StateNode) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let parents_json = serde_json::to_string(&node.parents)?;
+        let compute_json = serde_json::to_string(&node.compute)?;
+        let touched_symbols_json = serde_json::to_string(&node.touched_symbols)?;
+        let verification_status = verification_status_key(&node.verification);
+        let verification_json = serde_json::to_string(&node.verification)?;
+
+        conn.execute(
+            "INSERT INTO state_nodes ( \
+                id, git_tree_sha, parents_json, workspace_id, agent_id, role, compute_json, \
+                timestamp_ms, intent, handoff_id, ready_for_gate, touched_symbols_json, \
+                verification_status, verification_json \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                node.id,
+                node.git_tree_sha,
+                parents_json,
+                node.workspace_id,
+                node.agent_id,
+                node.role.to_string(),
+                compute_json,
+                node.timestamp_ms as i64,
+                node.intent,
+                node.handoff_id,
+                i64::from(node.ready_for_gate),
+                touched_symbols_json,
+                verification_status,
+                verification_json,
+            ],
+        )?;
+        Ok(())
     }
 
-    fn get_state_node(&self, _id_or_prefix: &str) -> Result<Option<StateNode>> {
-        unimplemented!("vcs-core: implement SqliteStateStore::get_state_node")
+    fn get_state_node(&self, id_or_prefix: &str) -> Result<Option<StateNode>> {
+        if id_or_prefix.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock_conn()?;
+        let exact_sql = format!("SELECT {STATE_NODE_SELECT_COLS} FROM state_nodes WHERE id = ?1");
+        if let Some(parsed) = conn
+            .query_row(&exact_sql, params![id_or_prefix], row_to_state_node)
+            .optional()?
+        {
+            return Ok(Some(parsed?));
+        }
+
+        let prefix_sql = format!(
+            "SELECT {STATE_NODE_SELECT_COLS} FROM state_nodes \
+             WHERE substr(id, 1, length(?1)) = ?1 \
+             ORDER BY id ASC \
+             LIMIT 2"
+        );
+        let mut stmt = conn.prepare(&prefix_sql)?;
+        let rows = stmt.query_map(params![id_or_prefix], row_to_state_node)?;
+        let mut matches = Vec::new();
+        for row in rows {
+            matches.push(row??);
+        }
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(matches.into_iter().next()),
+            _ => Err(RlyError::AmbiguousStateNode(id_or_prefix.to_string())),
+        }
     }
 
-    fn list_state_nodes(&self, _workspace_id: Option<&str>) -> Result<Vec<StateNode>> {
-        unimplemented!("vcs-core: implement SqliteStateStore::list_state_nodes")
+    fn list_state_nodes(&self, workspace_id: Option<&str>) -> Result<Vec<StateNode>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        match workspace_id {
+            Some(ws_id) => {
+                let sql = format!(
+                    "SELECT {STATE_NODE_SELECT_COLS} FROM state_nodes \
+                     WHERE workspace_id = ?1 \
+                     ORDER BY timestamp_ms ASC, id ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![ws_id], row_to_state_node)?;
+                for row in rows {
+                    out.push(row??);
+                }
+            }
+            None => {
+                let sql = format!(
+                    "SELECT {STATE_NODE_SELECT_COLS} FROM state_nodes \
+                     ORDER BY timestamp_ms ASC, id ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map([], row_to_state_node)?;
+                for row in rows {
+                    out.push(row??);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn list_ready_queue(&self) -> Result<Vec<StateNode>> {
-        unimplemented!("vcs-core: implement SqliteStateStore::list_ready_queue")
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {STATE_NODE_SELECT_COLS} FROM state_nodes \
+             WHERE ready_for_gate = 1 \
+               AND verification_status IN ('unverified', 'queued') \
+             ORDER BY timestamp_ms ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_state_node)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
     }
 
     fn update_state_verification(
         &self,
-        _state_id: &str,
-        _state: &VerificationState,
+        state_id: &str,
+        state: &VerificationState,
     ) -> Result<()> {
-        unimplemented!("vcs-core: implement SqliteStateStore::update_state_verification")
+        let conn = self.lock_conn()?;
+        let status = verification_status_key(state);
+        let json = serde_json::to_string(state)?;
+        let affected = conn.execute(
+            "UPDATE state_nodes \
+             SET verification_status = ?1, verification_json = ?2 \
+             WHERE id = ?3",
+            params![status, json, state_id],
+        )?;
+        if affected == 0 {
+            return Err(RlyError::StateNodeNotFound(state_id.to_string()));
+        }
+        Ok(())
     }
 
-    fn record_verification_run(&self, _run: &VerificationRunRecord) -> Result<()> {
-        unimplemented!("vcs-core: implement SqliteStateStore::record_verification_run")
+    fn record_verification_run(&self, run: &VerificationRunRecord) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let report_json = serde_json::to_string(&run.report)?;
+        conn.execute(
+            "INSERT INTO verification_runs ( \
+                id, state_node_id, workspace_id, base_tree_sha, merged_tree_sha, \
+                status, report_json, timestamp_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                run.id,
+                run.state_node_id,
+                run.workspace_id,
+                run.base_tree_sha,
+                run.merged_tree_sha,
+                run.status,
+                report_json,
+                run.timestamp_ms as i64,
+            ],
+        )?;
+        Ok(())
     }
 
-    fn list_verification_runs(&self, _state_id: Option<&str>) -> Result<Vec<VerificationRunRecord>> {
-        unimplemented!("vcs-core: implement SqliteStateStore::list_verification_runs")
+    fn list_verification_runs(&self, state_id: Option<&str>) -> Result<Vec<VerificationRunRecord>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        match state_id {
+            Some(sid) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, state_node_id, workspace_id, base_tree_sha, merged_tree_sha, \
+                            status, report_json, timestamp_ms \
+                     FROM verification_runs \
+                     WHERE state_node_id = ?1 \
+                     ORDER BY timestamp_ms ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![sid], row_to_verification_run)?;
+                for row in rows {
+                    out.push(row??);
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, state_node_id, workspace_id, base_tree_sha, merged_tree_sha, \
+                            status, report_json, timestamp_ms \
+                     FROM verification_runs \
+                     ORDER BY timestamp_ms ASC, id ASC",
+                )?;
+                let rows = stmt.query_map([], row_to_verification_run)?;
+                for row in rows {
+                    out.push(row??);
+                }
+            }
+        }
+        Ok(out)
     }
 
-    fn insert_handoff_brief(&self, _brief: &HandoffBrief) -> Result<()> {
-        unimplemented!("vcs-core: implement SqliteStateStore::insert_handoff_brief")
+    fn insert_handoff_brief(&self, brief: &HandoffBrief) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let verified_progress_json = serde_json::to_string(&brief.verified_progress)?;
+        let pinned_decisions_json = serde_json::to_string(&brief.pinned_decisions)?;
+        let ruled_out_paths_json = serde_json::to_string(&brief.ruled_out_paths)?;
+        let next_actions_json = serde_json::to_string(&brief.next_actions)?;
+        conn.execute(
+            "INSERT INTO handoff_briefs ( \
+                id, agent_id, anchored_state_id, pinned_objective, \
+                verified_progress_json, pinned_decisions_json, ruled_out_paths_json, \
+                next_actions_json, token_count \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                brief.id,
+                brief.agent_id,
+                brief.anchored_state_id,
+                brief.pinned_objective,
+                verified_progress_json,
+                pinned_decisions_json,
+                ruled_out_paths_json,
+                next_actions_json,
+                brief.token_count as i64,
+            ],
+        )?;
+        Ok(())
     }
 
-    fn insert_message(&self, _msg: &AgentMessage) -> Result<()> {
-        unimplemented!("vcs-core: implement SqliteStateStore::insert_message")
+    fn insert_message(&self, msg: &AgentMessage) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO bus_messages ( \
+                id, channel, from_agent, state_node_id, pinned, body, timestamp_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                msg.id,
+                msg.channel,
+                msg.from_agent,
+                msg.state_node_id,
+                i64::from(msg.pinned),
+                msg.body,
+                msg.timestamp_ms as i64,
+            ],
+        )?;
+        Ok(())
     }
 
-    fn list_messages(&self, _channel: Option<&str>) -> Result<Vec<AgentMessage>> {
-        unimplemented!("vcs-core: implement SqliteStateStore::list_messages")
+    fn list_messages(&self, channel: Option<&str>) -> Result<Vec<AgentMessage>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        match channel {
+            Some(ch) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel, from_agent, state_node_id, pinned, body, timestamp_ms \
+                     FROM bus_messages \
+                     WHERE channel = ?1 \
+                     ORDER BY timestamp_ms ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![ch], row_to_message)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, channel, from_agent, state_node_id, pinned, body, timestamp_ms \
+                     FROM bus_messages \
+                     ORDER BY timestamp_ms ASC, id ASC",
+                )?;
+                let rows = stmt.query_map([], row_to_message)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+        }
+        Ok(out)
     }
 
-    fn upsert_semantic_lease(&self, _lease: &SemanticLease) -> Result<()> {
-        unimplemented!("vcs-core: implement SqliteStateStore::upsert_semantic_lease")
+    fn upsert_semantic_lease(&self, lease: &SemanticLease) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO semantic_leases ( \
+                id, workspace_id, agent_id, file_path, symbol_name, acquired_at_ms \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                lease.id,
+                lease.workspace_id,
+                lease.agent_id,
+                lease.file_path,
+                lease.symbol_name,
+                lease.acquired_at_ms as i64,
+            ],
+        )?;
+        Ok(())
     }
 
     fn list_semantic_leases(&self) -> Result<Vec<SemanticLease>> {
-        unimplemented!("vcs-core: implement SqliteStateStore::list_semantic_leases")
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, workspace_id, agent_id, file_path, symbol_name, acquired_at_ms \
+             FROM semantic_leases \
+             ORDER BY acquired_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_semantic_lease)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
-    fn get_meta(&self, _key: &str) -> Result<Option<String>> {
-        unimplemented!("vcs-core: implement SqliteStateStore::get_meta")
+    fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        let value = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value)
     }
 
-    fn set_meta(&self, _key: &str, _value: &str) -> Result<()> {
-        unimplemented!("vcs-core: implement SqliteStateStore::set_meta")
+    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ConflictDetail, EffortLevel};
+    use tempfile::tempdir;
+
+    fn sample_workspace(id: &str, name: &str, port_offset: u16, created_at_ms: u64) -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            path: PathBuf::from(format!(".relay/workspaces/{name}")),
+            agent_id: format!("agent-{name}"),
+            role: AgentRole::Worker,
+            compute: ComputeProfile {
+                cli: "agy".to_string(),
+                model: "gemini-4-neon-high".to_string(),
+                effort: EffortLevel::XHigh,
+            },
+            base_tree_sha: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string(),
+            head_state_id: None,
+            port_offset,
+            driver_kind: WorkspaceDriverKind::WindowsNtfsFallback,
+            status: WorkspaceStatus::Active,
+            created_at_ms,
+        }
+    }
+
+    fn sample_node(
+        id: &str,
+        ws_id: &str,
+        ts: u64,
+        ready: bool,
+        verification: VerificationState,
+    ) -> StateNode {
+        StateNode {
+            id: id.to_string(),
+            git_tree_sha: format!("tree_{id}"),
+            parents: vec!["parent_0".to_string()],
+            workspace_id: ws_id.to_string(),
+            agent_id: "worker-1".to_string(),
+            role: AgentRole::Worker,
+            compute: ComputeProfile::default(),
+            timestamp_ms: ts,
+            intent: format!("intent for {id}"),
+            handoff_id: None,
+            ready_for_gate: ready,
+            touched_symbols: vec![SymbolRef {
+                file_path: "src/lib.rs".to_string(),
+                symbol_name: "compute".to_string(),
+                kind: "function".to_string(),
+            }],
+            verification,
+        }
+    }
+
+    #[test]
+    fn opens_file_db_in_wal_mode_with_foreign_keys_and_migrations() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join(".relay").join("relay.db");
+        let store = SqliteStateStore::open(&db_path).unwrap();
+
+        assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        assert!(store.foreign_keys_enabled().unwrap());
+        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("1"));
+
+        // Re-opening is idempotent.
+        drop(store);
+        let store2 = SqliteStateStore::open(&db_path).unwrap();
+        assert_eq!(store2.get_meta("schema_version").unwrap().as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn workspace_crud_lookup_and_port_offset() {
+        let store = SqliteStateStore::open_in_memory().unwrap();
+        assert_eq!(store.next_port_offset(100, 100).unwrap(), 100);
+
+        let ws1 = sample_workspace("ws_01", "backend", 100, 1000);
+        store.insert_workspace(&ws1).unwrap();
+
+        // Duplicate name or id yields WorkspaceAlreadyExists.
+        let dup = sample_workspace("ws_02", "backend", 200, 1001);
+        assert!(matches!(
+            store.insert_workspace(&dup),
+            Err(RlyError::WorkspaceAlreadyExists(_))
+        ));
+
+        assert_eq!(store.next_port_offset(100, 100).unwrap(), 200);
+        let ws2 = sample_workspace("ws_02", "frontend", 200, 2000);
+        store.insert_workspace(&ws2).unwrap();
+        assert_eq!(store.next_port_offset(100, 100).unwrap(), 300);
+
+        // Lookup by ID and by name.
+        assert_eq!(store.get_workspace("ws_01").unwrap(), Some(ws1.clone()));
+        assert_eq!(store.get_workspace("backend").unwrap(), Some(ws1));
+        assert_eq!(store.get_workspace("missing").unwrap(), None);
+
+        store
+            .update_workspace_head("ws_01", Some("state_abc"))
+            .unwrap();
+        assert_eq!(
+            store.get_workspace("ws_01").unwrap().unwrap().head_state_id.as_deref(),
+            Some("state_abc")
+        );
+        assert!(matches!(
+            store.update_workspace_head("nonexistent", None),
+            Err(RlyError::WorkspaceNotFound(_))
+        ));
+
+        let listed = store.list_workspaces().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "ws_01");
+        assert_eq!(listed[1].id, "ws_02");
+    }
+
+    #[test]
+    fn state_nodes_prefix_lookup_ordering_and_ready_queue() {
+        let store = SqliteStateStore::open_in_memory().unwrap();
+
+        let n_b = sample_node("01JAAA222", "ws-1", 200, true, VerificationState::Unverified);
+        let n_a = sample_node("01JAAA111", "ws-1", 200, true, VerificationState::Queued);
+        let n_not_ready = sample_node("01JBBB000", "ws-2", 100, false, VerificationState::Unverified);
+        let n_done = sample_node(
+            "01JCCC000",
+            "ws-2",
+            150,
+            true,
+            VerificationState::Integrated(VerificationReport {
+                command: "cargo check".to_string(),
+                exit_code: 0,
+                stdout: "ok".to_string(),
+                stderr: String::new(),
+                duration_ms: 42,
+                blamed_workspace_id: None,
+                blamed_state_id: None,
+                conflicts: vec![],
+                summary: "passed".to_string(),
+            }),
+        );
+
+        for n in [&n_b, &n_a, &n_not_ready, &n_done] {
+            store.insert_state_node(n).unwrap();
+        }
+
+        // Exact match and unique prefix match.
+        assert_eq!(store.get_state_node("01JAAA111").unwrap(), Some(n_a.clone()));
+        assert_eq!(store.get_state_node("01JBBB").unwrap(), Some(n_not_ready.clone()));
+        assert_eq!(store.get_state_node("01JZZZ").unwrap(), None);
+        assert_eq!(store.get_state_node("").unwrap(), None);
+
+        // Ambiguous prefix returns AmbiguousStateNode.
+        assert!(matches!(
+            store.get_state_node("01JAAA"),
+            Err(RlyError::AmbiguousStateNode(_))
+        ));
+
+        // Ordering: timestamp_ms ASC, id ASC.
+        let all = store.list_state_nodes(None).unwrap();
+        let ids: Vec<&str> = all.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["01JBBB000", "01JCCC000", "01JAAA111", "01JAAA222"]);
+
+        let ws1_only = store.list_state_nodes(Some("ws-1")).unwrap();
+        assert_eq!(ws1_only.len(), 2);
+        assert_eq!(ws1_only[0].id, "01JAAA111");
+        assert_eq!(ws1_only[1].id, "01JAAA222");
+
+        // Ready queue: ready_for_gate=1 AND status IN ('unverified', 'queued').
+        let queue = store.list_ready_queue().unwrap();
+        let q_ids: Vec<&str> = queue.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(q_ids, vec!["01JAAA111", "01JAAA222"]);
+
+        // Update verification removes node from ready queue.
+        let failed = VerificationState::Failed(VerificationReport {
+            command: "cargo test".to_string(),
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "type mismatch".to_string(),
+            duration_ms: 120,
+            blamed_workspace_id: Some("ws-1".to_string()),
+            blamed_state_id: Some("01JAAA111".to_string()),
+            conflicts: vec![ConflictDetail {
+                file_path: "src/lib.rs".to_string(),
+                message: "conflict".to_string(),
+                conflict_markers: None,
+            }],
+            summary: "failed".to_string(),
+        });
+        store.update_state_verification("01JAAA111", &failed).unwrap();
+        let updated = store.get_state_node("01JAAA111").unwrap().unwrap();
+        assert_eq!(updated.verification, failed);
+
+        let queue_after = store.list_ready_queue().unwrap();
+        assert_eq!(queue_after.len(), 1);
+        assert_eq!(queue_after[0].id, "01JAAA222");
+    }
+
+    #[test]
+    fn verification_runs_handoffs_bus_messages_leases_and_meta() {
+        let store = SqliteStateStore::open_in_memory().unwrap();
+        let node = sample_node("S1_NODE", "ws-1", 100, true, VerificationState::Unverified);
+        store.insert_state_node(&node).unwrap();
+
+        let report = VerificationReport {
+            command: "cargo check".to_string(),
+            exit_code: 0,
+            stdout: "ok".to_string(),
+            stderr: String::new(),
+            duration_ms: 10,
+            blamed_workspace_id: None,
+            blamed_state_id: None,
+            conflicts: vec![],
+            summary: "clean".to_string(),
+        };
+        let run = VerificationRunRecord {
+            id: "run_1".to_string(),
+            state_node_id: "S1_NODE".to_string(),
+            workspace_id: "ws-1".to_string(),
+            base_tree_sha: "base".to_string(),
+            merged_tree_sha: Some("merged".to_string()),
+            status: "VERIFIED_INTEGRATED".to_string(),
+            report,
+            timestamp_ms: 500,
+        };
+        store.record_verification_run(&run).unwrap();
+        assert_eq!(store.list_verification_runs(Some("S1_NODE")).unwrap(), vec![run.clone()]);
+        assert_eq!(store.list_verification_runs(None).unwrap(), vec![run]);
+
+        let brief = HandoffBrief {
+            id: "hf_1".to_string(),
+            agent_id: "worker-1".to_string(),
+            anchored_state_id: "S1_NODE".to_string(),
+            pinned_objective: "Ship Slice 1".to_string(),
+            verified_progress: vec!["store done".to_string()],
+            pinned_decisions: vec!["WAL mode".to_string()],
+            ruled_out_paths: vec!["custom vcs".to_string()],
+            next_actions: vec!["implement git plumbing".to_string()],
+            token_count: 256,
+        };
+        store.insert_handoff_brief(&brief).unwrap();
+        assert_eq!(store.get_handoff_brief("hf_1").unwrap(), Some(brief));
+
+        let m1 = AgentMessage {
+            id: "msg_1".to_string(),
+            channel: "#team-decisions".to_string(),
+            from_agent: "lead".to_string(),
+            state_node_id: "S1_NODE".to_string(),
+            pinned: true,
+            body: "Use WAL mode".to_string(),
+            timestamp_ms: 100,
+        };
+        let m2 = AgentMessage {
+            id: "msg_2".to_string(),
+            channel: "#gate-events".to_string(),
+            from_agent: "gate".to_string(),
+            state_node_id: "S1_NODE".to_string(),
+            pinned: false,
+            body: "Gate passed".to_string(),
+            timestamp_ms: 200,
+        };
+        store.insert_message(&m1).unwrap();
+        store.insert_message(&m2).unwrap();
+        assert_eq!(store.list_messages(Some("#team-decisions")).unwrap(), vec![m1.clone()]);
+        assert_eq!(store.list_messages(None).unwrap(), vec![m1, m2]);
+
+        let l1 = SemanticLease {
+            id: "lease_1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            agent_id: "worker-1".to_string(),
+            file_path: "src/auth.rs".to_string(),
+            symbol_name: "Session".to_string(),
+            acquired_at_ms: 100,
+        };
+        store.upsert_semantic_lease(&l1).unwrap();
+        let l1_updated = SemanticLease {
+            id: "lease_2".to_string(),
+            acquired_at_ms: 200,
+            ..l1.clone()
+        };
+        store.upsert_semantic_lease(&l1_updated).unwrap();
+        let leases = store.list_semantic_leases().unwrap();
+        assert_eq!(leases, vec![l1_updated]);
+
+        store.set_meta("shadow_base", "abc123").unwrap();
+        assert_eq!(store.get_meta("shadow_base").unwrap().as_deref(), Some("abc123"));
+        store.set_meta("shadow_base", "def456").unwrap();
+        assert_eq!(store.get_meta("shadow_base").unwrap().as_deref(), Some("def456"));
     }
 }

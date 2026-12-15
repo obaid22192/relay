@@ -1,0 +1,721 @@
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use rly_core::{
+    GateCandidateResult, GateRunOutcome, GateStatus, PromoteResult, Result, StateNode,
+    VerificationReport, VerificationState, WorkspaceEnv, WorkspaceRecord,
+};
+use serde::{Deserialize, Serialize};
+
+/// Structured output for `rly init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitOutput {
+    pub repo_root: PathBuf,
+    pub relay_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub config_path: PathBuf,
+    pub config_written: bool,
+    pub shadow_main_ref: String,
+    pub shadow_main_tree_sha: String,
+    pub verify_cmd: String,
+}
+
+/// Structured output for `rly rewind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindOutput {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub previous_head_state_id: Option<String>,
+    pub state_id: String,
+    pub git_tree_sha: String,
+    pub intent: String,
+}
+
+pub fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
+    Ok(serde_json::to_string_pretty(value)?)
+}
+
+pub fn short_sha(sha: &str) -> &str {
+    match sha.char_indices().nth(8) {
+        Some((idx, _)) => &sha[..idx],
+        None => sha,
+    }
+}
+
+pub fn short_id(id: &str) -> &str {
+    match id.char_indices().nth(12) {
+        Some((idx, _)) => &id[..idx],
+        None => id,
+    }
+}
+
+pub fn format_timestamp_ms(ts_ms: u64) -> String {
+    let millis = i64::try_from(ts_ms).unwrap_or(i64::MAX);
+    match DateTime::<Utc>::from_timestamp_millis(millis) {
+        Some(dt) => dt.to_rfc3339_opts(SecondsFormat::Secs, true),
+        None => format!("{ts_ms}ms"),
+    }
+}
+
+pub fn format_init(out: &InitOutput) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "Initialized Relay in {}", out.repo_root.display());
+    let _ = writeln!(s, "  Relay dir:   {}", out.relay_dir.display());
+    let _ = writeln!(s, "  Database:    {}", out.db_path.display());
+    let config_note = if out.config_written {
+        "written"
+    } else {
+        "kept existing (use --force to overwrite)"
+    };
+    let _ = writeln!(
+        s,
+        "  Config:      {} ({})",
+        out.config_path.display(),
+        config_note
+    );
+    if !out.verify_cmd.is_empty() {
+        let _ = writeln!(s, "  Verify cmd:  {}", out.verify_cmd);
+    }
+    let _ = writeln!(
+        s,
+        "  Shadow ref:  {} -> {}",
+        out.shadow_main_ref,
+        short_sha(&out.shadow_main_tree_sha)
+    );
+    s.trim_end().to_string()
+}
+
+pub fn format_workspace_created(ws: &WorkspaceRecord, forked_from: Option<&str>) -> String {
+    let mut s = String::new();
+    match forked_from {
+        Some(src) => {
+            let _ = writeln!(s, "Forked workspace `{}` from `{}`", ws.name, src);
+        }
+        None => {
+            let _ = writeln!(s, "Created workspace `{}`", ws.name);
+        }
+    }
+    let _ = writeln!(s, "  ID:          {}", ws.id);
+    let _ = writeln!(s, "  Path:        {}", ws.path.display());
+    let _ = writeln!(s, "  Agent:       {} ({})", ws.agent_id, ws.role);
+    let _ = writeln!(
+        s,
+        "  Compute:     {}/{} (effort: {})",
+        ws.compute.cli, ws.compute.model, ws.compute.effort
+    );
+    let _ = writeln!(s, "  Base tree:   {}", short_sha(&ws.base_tree_sha));
+    if let Some(ref head) = ws.head_state_id {
+        let _ = writeln!(s, "  Head state:  {}", head);
+    }
+    let _ = writeln!(s, "  Port offset: {}", ws.port_offset);
+    let _ = writeln!(s, "  Driver:      {}", ws.driver_kind);
+    let _ = writeln!(s, "  Status:      {}", ws.status);
+    s.trim_end().to_string()
+}
+
+pub fn format_workspace_list(workspaces: &[WorkspaceRecord]) -> String {
+    if workspaces.is_empty() {
+        return "No workspaces found.".to_string();
+    }
+
+    let headers = [
+        "NAME",
+        "AGENT",
+        "ROLE",
+        "COMPUTE",
+        "PORT",
+        "HEAD",
+        "STATUS",
+        "PATH",
+    ];
+    let rows: Vec<[String; 8]> = workspaces
+        .iter()
+        .map(|ws| {
+            [
+                ws.name.clone(),
+                ws.agent_id.clone(),
+                ws.role.to_string(),
+                format!("{}/{}", ws.compute.cli, ws.compute.model),
+                format!("+{}", ws.port_offset),
+                ws.head_state_id
+                    .as_deref()
+                    .map(short_id)
+                    .unwrap_or("-")
+                    .to_string(),
+                ws.status.to_string(),
+                ws.path.display().to_string(),
+            ]
+        })
+        .collect();
+
+    let mut widths = [0usize; 7];
+    for i in 0..7 {
+        widths[i] = headers[i].len();
+        for row in &rows {
+            widths[i] = widths[i].max(row[i].len());
+        }
+    }
+
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {:<w6$}  {}",
+        headers[0],
+        headers[1],
+        headers[2],
+        headers[3],
+        headers[4],
+        headers[5],
+        headers[6],
+        headers[7],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2],
+        w3 = widths[3],
+        w4 = widths[4],
+        w5 = widths[5],
+        w6 = widths[6],
+    );
+    for row in &rows {
+        let _ = writeln!(
+            s,
+            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {:<w6$}  {}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            row[6],
+            row[7],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4],
+            w5 = widths[5],
+            w6 = widths[6],
+        );
+    }
+    s.trim_end().to_string()
+}
+
+pub fn format_workspace_env(env: &WorkspaceEnv) -> String {
+    let mut s = String::new();
+    for (key, value) in &env.vars {
+        let _ = writeln!(s, "{key}={value}");
+    }
+    s.trim_end().to_string()
+}
+
+pub fn format_checkpoint(node: &StateNode) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Checkpoint {} [{}]",
+        node.id,
+        node.verification.status_label()
+    );
+    let _ = writeln!(s, "  Workspace: {}", node.workspace_id);
+    let _ = writeln!(
+        s,
+        "  Agent:     {} ({}) via {}/{} [{}]",
+        node.agent_id, node.role, node.compute.cli, node.compute.model, node.compute.effort
+    );
+    let _ = writeln!(s, "  Tree SHA:  {}", node.git_tree_sha);
+    let parents = if node.parents.is_empty() {
+        "(root)".to_string()
+    } else {
+        node.parents.join(", ")
+    };
+    let _ = writeln!(s, "  Parents:   {}", parents);
+    let _ = writeln!(s, "  Ready:     {}", node.ready_for_gate);
+    let _ = writeln!(s, "  Summary:   {}", node.intent);
+    s.trim_end().to_string()
+}
+
+pub fn format_rewind(out: &RewindOutput) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Rewound workspace `{}` to StateNode {}",
+        out.workspace_name, out.state_id
+    );
+    if let Some(ref prev) = out.previous_head_state_id {
+        let _ = writeln!(s, "  Previous: {}", prev);
+    }
+    let _ = writeln!(s, "  Tree SHA: {}", out.git_tree_sha);
+    let _ = writeln!(s, "  Summary:  {}", out.intent);
+    s.trim_end().to_string()
+}
+
+fn append_indented_block(out: &mut String, label: &str, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "    {label}:");
+    for line in trimmed.lines() {
+        let _ = writeln!(out, "      {line}");
+    }
+}
+
+fn append_report_diagnostics(out: &mut String, report: &VerificationReport, is_failure: bool) {
+    if !report.summary.is_empty() {
+        let _ = writeln!(out, "    Summary:  {}", report.summary);
+    }
+    if is_failure {
+        let blame_ws = report.blamed_workspace_id.as_deref().unwrap_or("unknown");
+        let blame_state = report.blamed_state_id.as_deref().unwrap_or("unknown");
+        let _ = writeln!(
+            out,
+            "    Blame:    workspace={blame_ws} state={blame_state}"
+        );
+    }
+    if !report.command.is_empty() {
+        let _ = writeln!(
+            out,
+            "    Command:  `{}` (exit {}, {}ms)",
+            report.command, report.exit_code, report.duration_ms
+        );
+    }
+    if !report.conflicts.is_empty() {
+        let _ = writeln!(out, "    Conflicts ({}):", report.conflicts.len());
+        for c in &report.conflicts {
+            let _ = writeln!(out, "      - {}: {}", c.file_path, c.message);
+            if let Some(ref markers) = c.conflict_markers {
+                for line in markers.trim().lines() {
+                    let _ = writeln!(out, "        {line}");
+                }
+            }
+        }
+    }
+    if is_failure {
+        append_indented_block(out, "Stderr", &report.stderr);
+        append_indented_block(out, "Stdout", &report.stdout);
+    }
+}
+
+fn format_gate_candidate(out: &mut String, item: &GateCandidateResult) {
+    let label = item.state.status_label();
+    let _ = writeln!(
+        out,
+        "  [{label}] {}  ws={}  agent={}",
+        item.state_node_id, item.workspace_id, item.agent_id
+    );
+    match &item.state {
+        VerificationState::Integrated(report) => {
+            if let Some(ref sha) = item.shadow_tree_sha {
+                let _ = writeln!(out, "    Shadow:   {}", short_sha(sha));
+            }
+            append_report_diagnostics(out, report, false);
+        }
+        VerificationState::Failed(report) => {
+            append_report_diagnostics(out, report, true);
+        }
+        VerificationState::Conflict(report) => {
+            append_report_diagnostics(out, report, true);
+        }
+        VerificationState::Queued | VerificationState::Unverified => {}
+    }
+}
+
+pub fn format_gate_run(outcome: &GateRunOutcome) -> String {
+    let mut s = String::new();
+    let integrated = outcome
+        .processed
+        .iter()
+        .filter(|c| matches!(c.state, VerificationState::Integrated(_)))
+        .count();
+    let failed = outcome
+        .processed
+        .iter()
+        .filter(|c| matches!(c.state, VerificationState::Failed(_)))
+        .count();
+    let conflicts = outcome
+        .processed
+        .iter()
+        .filter(|c| matches!(c.state, VerificationState::Conflict(_)))
+        .count();
+
+    let _ = writeln!(
+        s,
+        "Shadow Gate run complete (processed={}, integrated={}, failed={}, conflict={})",
+        outcome.processed.len(),
+        integrated,
+        failed,
+        conflicts
+    );
+    let _ = writeln!(s, "Shadow main: {}", outcome.shadow_main_tree_sha);
+
+    if outcome.processed.is_empty() {
+        let _ = writeln!(s, "No READY state nodes were queued.");
+    } else {
+        for item in &outcome.processed {
+            format_gate_candidate(&mut s, item);
+        }
+    }
+    s.trim_end().to_string()
+}
+
+fn append_status_group(out: &mut String, title: &str, nodes: &[StateNode], show_diagnostics: bool) {
+    let _ = writeln!(out, "{title} ({}):", nodes.len());
+    if nodes.is_empty() {
+        let _ = writeln!(out, "  (none)");
+        return;
+    }
+    for node in nodes {
+        let _ = writeln!(
+            out,
+            "  - {}  ws={}  agent={}  tree={}  \"{}\"",
+            node.id,
+            node.workspace_id,
+            node.agent_id,
+            short_sha(&node.git_tree_sha),
+            node.intent
+        );
+        if show_diagnostics {
+            if let Some(report) = node.verification.report() {
+                append_report_diagnostics(out, report, true);
+            }
+        }
+    }
+}
+
+pub fn format_gate_status(status: &GateStatus) -> String {
+    let mut s = String::new();
+    let shadow_sha = status
+        .shadow_main_tree_sha
+        .as_deref()
+        .unwrap_or("(uninitialized)");
+    let _ = writeln!(s, "Shadow Gate Status");
+    let _ = writeln!(s, "  Shadow main:      {}", shadow_sha);
+    let _ = writeln!(
+        s,
+        "  Shadow workspace: {}",
+        status.shadow_workspace_path.display()
+    );
+    append_status_group(&mut s, "Queued", &status.queued_nodes, false);
+    append_status_group(&mut s, "Integrated", &status.integrated_nodes, false);
+    append_status_group(&mut s, "Failed", &status.failed_nodes, true);
+    append_status_group(&mut s, "Conflict", &status.conflict_nodes, true);
+    s.trim_end().to_string()
+}
+
+pub fn format_log(nodes: &[StateNode]) -> String {
+    if nodes.is_empty() {
+        return "No state nodes recorded.".to_string();
+    }
+
+    let mut s = String::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if idx > 0 {
+            let _ = writeln!(s);
+        }
+        let status = node.verification.status_label();
+        let ready_tag = if node.ready_for_gate && node.verification.is_pending_gate() {
+            " [READY]"
+        } else {
+            ""
+        };
+        let _ = writeln!(s, "* {} [{status}]{ready_tag}", node.id);
+        let parents = if node.parents.is_empty() {
+            "(root)".to_string()
+        } else {
+            node.parents
+                .iter()
+                .map(|p| short_id(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(
+            s,
+            "  ws={}  agent={} ({})  compute={}/{}[{}]  tree={}  parents={}",
+            node.workspace_id,
+            node.agent_id,
+            node.role,
+            node.compute.cli,
+            node.compute.model,
+            node.compute.effort,
+            short_sha(&node.git_tree_sha),
+            parents
+        );
+        let _ = writeln!(
+            s,
+            "  time={}  intent={}",
+            format_timestamp_ms(node.timestamp_ms),
+            node.intent
+        );
+        if matches!(
+            node.verification,
+            VerificationState::Failed(_) | VerificationState::Conflict(_)
+        ) {
+            if let Some(report) = node.verification.report() {
+                if !report.summary.is_empty() {
+                    let _ = writeln!(s, "  diagnostic={}", report.summary);
+                }
+                if let Some(ref blamed_ws) = report.blamed_workspace_id {
+                    let _ = writeln!(s, "  blame=workspace:{blamed_ws}");
+                }
+            }
+        }
+    }
+    s.trim_end().to_string()
+}
+
+pub fn format_promote(result: &PromoteResult) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Promoted {} state(s) to branch `{}`",
+        result.promoted_state_ids.len(),
+        result.branch
+    );
+    let _ = writeln!(s, "  Commit:  {}", result.commit_sha);
+    let _ = writeln!(s, "  Tree:    {}", result.tree_sha);
+    let _ = writeln!(s, "  States:  {}", result.promoted_state_ids.join(", "));
+    if !result.trailers.is_empty() {
+        let _ = writeln!(s, "  Trailers:");
+        for (key, value) in &result.trailers {
+            let _ = writeln!(s, "    {key}: {value}");
+        }
+    }
+    s.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use rly_core::{
+        AgentRole, ComputeProfile, ConflictDetail, EffortLevel, WorkspaceDriverKind,
+        WorkspaceStatus,
+    };
+
+    fn sample_workspace(name: &str, port_offset: u16, head: Option<&str>) -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: name.to_string(),
+            name: name.to_string(),
+            path: PathBuf::from(format!("/repo/.relay/workspaces/{name}")),
+            agent_id: format!("agent-{name}"),
+            role: AgentRole::Worker,
+            compute: ComputeProfile {
+                cli: "claude".to_string(),
+                model: "sonnet".to_string(),
+                effort: EffortLevel::Medium,
+            },
+            base_tree_sha: "abcdef1234567890abcdef1234567890abcdef12".to_string(),
+            head_state_id: head.map(ToString::to_string),
+            port_offset,
+            driver_kind: WorkspaceDriverKind::WindowsNtfsFallback,
+            status: WorkspaceStatus::Active,
+            created_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn sample_state_node(id: &str, ws: &str, verification: VerificationState) -> StateNode {
+        StateNode {
+            id: id.to_string(),
+            git_tree_sha: "1234567890abcdef1234567890abcdef12345678".to_string(),
+            parents: vec!["01JPARENT00000000000000000".to_string()],
+            workspace_id: ws.to_string(),
+            agent_id: format!("agent-{ws}"),
+            role: AgentRole::Worker,
+            compute: ComputeProfile {
+                cli: "claude".to_string(),
+                model: "sonnet".to_string(),
+                effort: EffortLevel::High,
+            },
+            timestamp_ms: 1_700_000_000_000,
+            intent: "add feature".to_string(),
+            handoff_id: None,
+            ready_for_gate: true,
+            touched_symbols: Vec::new(),
+            verification,
+        }
+    }
+
+    #[test]
+    fn format_init_shows_config_state_and_shadow_ref() {
+        let out = InitOutput {
+            repo_root: PathBuf::from("/repo"),
+            relay_dir: PathBuf::from("/repo/.relay"),
+            db_path: PathBuf::from("/repo/.relay/relay.db"),
+            config_path: PathBuf::from("/repo/relay.toml"),
+            config_written: false,
+            shadow_main_ref: "refs/relay/shadow/main".to_string(),
+            shadow_main_tree_sha: "deadbeef1234567890".to_string(),
+            verify_cmd: "cargo check".to_string(),
+        };
+        let text = format_init(&out);
+        assert!(text.contains("kept existing"));
+        assert!(text.contains("cargo check"));
+        assert!(text.contains("refs/relay/shadow/main -> deadbeef"));
+
+        let json = to_pretty_json(&out).expect("json");
+        let roundtrip: InitOutput = serde_json::from_str(&json).expect("roundtrip");
+        assert_eq!(roundtrip, out);
+    }
+
+    #[test]
+    fn format_workspace_list_and_env() {
+        assert_eq!(format_workspace_list(&[]), "No workspaces found.");
+
+        let ws1 = sample_workspace("ws-good", 100, Some("01JSTATE000000000000000001"));
+        let ws2 = sample_workspace("ws-broken", 200, None);
+        let table = format_workspace_list(&[ws1, ws2]);
+        assert!(table.contains("NAME"));
+        assert!(table.contains("ws-good"));
+        assert!(table.contains("+100"));
+        assert!(table.contains("ws-broken"));
+        assert!(table.contains("+200"));
+
+        let mut vars = BTreeMap::new();
+        vars.insert("RLY_PORT_OFFSET".to_string(), "100".to_string());
+        vars.insert("RLY_WORKSPACE_ID".to_string(), "ws-good".to_string());
+        vars.insert("SCCACHE_DIR".to_string(), "/cache/sccache".to_string());
+        let env = WorkspaceEnv {
+            workspace_id: "ws-good".to_string(),
+            port_offset: 100,
+            vars,
+        };
+        let env_text = format_workspace_env(&env);
+        assert_eq!(
+            env_text,
+            "RLY_PORT_OFFSET=100\nRLY_WORKSPACE_ID=ws-good\nSCCACHE_DIR=/cache/sccache"
+        );
+    }
+
+    #[test]
+    fn format_gate_run_surfaces_blame_diagnostics_and_conflicts() {
+        let failed_report = VerificationReport {
+            command: "cargo check".to_string(),
+            exit_code: 101,
+            stdout: String::new(),
+            stderr: "error[E0061]: this function takes 2 arguments but 1 argument was supplied"
+                .to_string(),
+            duration_ms: 420,
+            blamed_workspace_id: Some("ws-broken".to_string()),
+            blamed_state_id: Some("01JFAIL0000000000000000001".to_string()),
+            conflicts: Vec::new(),
+            summary: "verification failed with exit code 101".to_string(),
+        };
+        let conflict_report = VerificationReport {
+            command: "git merge-tree".to_string(),
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 15,
+            blamed_workspace_id: Some("ws-conflict".to_string()),
+            blamed_state_id: Some("01JCONF0000000000000000002".to_string()),
+            conflicts: vec![ConflictDetail {
+                file_path: "src/lib.rs".to_string(),
+                message: "content conflict".to_string(),
+                conflict_markers: Some("<<<<<<< ours\n=======\n>>>>>>> theirs".to_string()),
+            }],
+            summary: "merge conflict in 1 file".to_string(),
+        };
+        let ok_report = VerificationReport {
+            command: "cargo check".to_string(),
+            exit_code: 0,
+            stdout: "Finished".to_string(),
+            stderr: String::new(),
+            duration_ms: 310,
+            blamed_workspace_id: None,
+            blamed_state_id: None,
+            conflicts: Vec::new(),
+            summary: "verification passed".to_string(),
+        };
+
+        let outcome = GateRunOutcome {
+            processed: vec![
+                GateCandidateResult {
+                    state_node_id: "01JFAIL0000000000000000001".to_string(),
+                    workspace_id: "ws-broken".to_string(),
+                    agent_id: "agent-broken".to_string(),
+                    state: VerificationState::Failed(failed_report),
+                    shadow_tree_sha: None,
+                },
+                GateCandidateResult {
+                    state_node_id: "01JCONF0000000000000000002".to_string(),
+                    workspace_id: "ws-conflict".to_string(),
+                    agent_id: "agent-conflict".to_string(),
+                    state: VerificationState::Conflict(conflict_report),
+                    shadow_tree_sha: None,
+                },
+                GateCandidateResult {
+                    state_node_id: "01JGOOD0000000000000000003".to_string(),
+                    workspace_id: "ws-good".to_string(),
+                    agent_id: "agent-good".to_string(),
+                    state: VerificationState::Integrated(ok_report),
+                    shadow_tree_sha: Some("9999aaaa0000bbbb".to_string()),
+                },
+            ],
+            shadow_main_tree_sha: "9999aaaa0000bbbb".to_string(),
+        };
+
+        let text = format_gate_run(&outcome);
+        assert!(text.contains("processed=3, integrated=1, failed=1, conflict=1"));
+        assert!(text.contains("[FAILED] 01JFAIL0000000000000000001"));
+        assert!(text.contains("Blame:    workspace=ws-broken state=01JFAIL0000000000000000001"));
+        assert!(text.contains("error[E0061]"));
+        assert!(text.contains("[CONFLICT] 01JCONF0000000000000000002"));
+        assert!(text.contains("src/lib.rs: content conflict"));
+        assert!(text.contains("[VERIFIED_INTEGRATED] 01JGOOD0000000000000000003"));
+    }
+
+    #[test]
+    fn format_log_and_promote_output() {
+        let node = sample_state_node("01JNODE0000000000000000001", "ws-good", VerificationState::Queued);
+        let log_text = format_log(&[node]);
+        assert!(log_text.contains("01JNODE0000000000000000001"));
+        assert!(log_text.contains("[QUEUED] [READY]"));
+        assert!(log_text.contains("ws=ws-good"));
+        assert!(log_text.contains("intent=add feature"));
+
+        let promote = PromoteResult {
+            commit_sha: "fedcba9876543210fedcba9876543210fedcba98".to_string(),
+            branch: "main".to_string(),
+            tree_sha: "1122334455667788112233445566778811223344".to_string(),
+            promoted_state_ids: vec!["01JNODE0000000000000000001".to_string()],
+            trailers: vec![
+                ("Agent-Id".to_string(), "agent-ws-good".to_string()),
+                ("Agent-Cli".to_string(), "claude".to_string()),
+                ("Team-Blueprint".to_string(), "relay-wave1".to_string()),
+                ("Verified-By".to_string(), "cargo check".to_string()),
+                (
+                    "Relay-State".to_string(),
+                    "01JNODE0000000000000000001".to_string(),
+                ),
+            ],
+        };
+        let text = format_promote(&promote);
+        assert!(text.contains("Promoted 1 state(s) to branch `main`"));
+        assert!(text.contains("Commit:  fedcba9876543210fedcba9876543210fedcba98"));
+        assert!(text.contains("Agent-Id: agent-ws-good"));
+        assert!(text.contains("Relay-State: 01JNODE0000000000000000001"));
+    }
+
+    #[test]
+    fn format_gate_status_includes_all_buckets() {
+        let status = GateStatus {
+            shadow_main_tree_sha: Some("aaaabbbbccccdddd".to_string()),
+            shadow_workspace_path: PathBuf::from("/repo/.relay/shadow"),
+            queued_nodes: vec![sample_state_node(
+                "01JQUEUED00000000000000001",
+                "ws-q",
+                VerificationState::Queued,
+            )],
+            integrated_nodes: Vec::new(),
+            failed_nodes: Vec::new(),
+            conflict_nodes: Vec::new(),
+        };
+        let text = format_gate_status(&status);
+        assert!(text.contains("Shadow main:      aaaabbbbccccdddd"));
+        assert!(text.contains("Queued (1):"));
+        assert!(text.contains("Integrated (0):"));
+        assert!(text.contains("Failed (0):"));
+        assert!(text.contains("Conflict (0):"));
+    }
+}
