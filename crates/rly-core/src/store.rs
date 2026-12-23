@@ -16,7 +16,7 @@ use crate::types::{
     WorkspaceRecord, WorkspaceStatus,
 };
 
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "4";
 
 const MIGRATIONS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -152,6 +152,14 @@ CREATE TABLE IF NOT EXISTS semantic_alerts (
 
 CREATE INDEX IF NOT EXISTS idx_semantic_alerts_target
     ON semantic_alerts (target_agent_id, timestamp_ms ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS daemon_state (
+    namespace     TEXT NOT NULL,
+    key           TEXT NOT NULL,
+    value_json    TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (namespace, key)
+);
 "#;
 
 pub struct SqliteStateStore {
@@ -1130,6 +1138,60 @@ impl StateStore for SqliteStateStore {
         Ok(out)
     }
 
+    fn put_daemon_state(&self, namespace: &str, key: &str, value_json: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO daemon_state (namespace, key, value_json, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(namespace, key) DO UPDATE SET \
+                value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+            params![namespace, key, value_json, crate::types::now_ms() as i64],
+        )?;
+        Ok(())
+    }
+
+    fn get_daemon_state(&self, namespace: &str, key: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        let value = conn
+            .query_row(
+                "SELECT value_json FROM daemon_state WHERE namespace = ?1 AND key = ?2",
+                params![namespace, key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    fn list_daemon_state(&self, namespace: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT key, value_json FROM daemon_state WHERE namespace = ?1 ORDER BY key ASC",
+        )?;
+        let rows = stmt.query_map(params![namespace], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn delete_daemon_state(&self, namespace: &str, key: Option<&str>) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let n = match key {
+            Some(key) => conn.execute(
+                "DELETE FROM daemon_state WHERE namespace = ?1 AND key = ?2",
+                params![namespace, key],
+            )?,
+            None => conn.execute(
+                "DELETE FROM daemon_state WHERE namespace = ?1",
+                params![namespace],
+            )?,
+        };
+        Ok(n)
+    }
+
     fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let conn = self.lock_conn()?;
         let value = conn
@@ -1216,12 +1278,12 @@ mod tests {
 
         assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
         assert!(store.foreign_keys_enabled().unwrap());
-        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("3"));
+        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("4"));
 
         // Re-opening is idempotent.
         drop(store);
         let store2 = SqliteStateStore::open(&db_path).unwrap();
-        assert_eq!(store2.get_meta("schema_version").unwrap().as_deref(), Some("3"));
+        assert_eq!(store2.get_meta("schema_version").unwrap().as_deref(), Some("4"));
     }
 
     #[test]
@@ -1489,6 +1551,28 @@ mod tests {
             ids(store.list_semantic_alerts(Some("worker-2"), Some("al1")).unwrap()),
             vec!["al3"]
         );
+
+        // Wave 4: durable daemon state survives independent of other tables.
+        store.put_daemon_state("self_heal", "worker-1", "{\"a\":1}").unwrap();
+        store.put_daemon_state("self_heal", "worker-0", "{\"a\":0}").unwrap();
+        store.put_daemon_state("self_heal", "worker-1", "{\"a\":2}").unwrap();
+        store.put_daemon_state("open_prompts", "worker-1", "{}").unwrap();
+        assert_eq!(
+            store.get_daemon_state("self_heal", "worker-1").unwrap().as_deref(),
+            Some("{\"a\":2}")
+        );
+        assert_eq!(store.get_daemon_state("self_heal", "nobody").unwrap(), None);
+        assert_eq!(
+            store.list_daemon_state("self_heal").unwrap(),
+            vec![
+                ("worker-0".to_string(), "{\"a\":0}".to_string()),
+                ("worker-1".to_string(), "{\"a\":2}".to_string()),
+            ]
+        );
+        assert_eq!(store.delete_daemon_state("self_heal", Some("worker-0")).unwrap(), 1);
+        assert_eq!(store.delete_daemon_state("self_heal", None).unwrap(), 1);
+        assert!(store.list_daemon_state("self_heal").unwrap().is_empty());
+        assert_eq!(store.list_daemon_state("open_prompts").unwrap().len(), 1);
 
         store.set_meta("shadow_base", "abc123").unwrap();
         assert_eq!(store.get_meta("shadow_base").unwrap().as_deref(), Some("abc123"));

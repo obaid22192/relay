@@ -22,6 +22,7 @@ pub use semantic::*;
 pub use store::SqliteStateStore;
 pub use traits::{
     GitPlumbing, PromoteCompiler, ShadowGate, StateStore, WorkspaceDriver, DAEMON_LOCK_FILE,
+    DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_RELEASED_FILES, DAEMON_NS_SELF_HEAL,
     INDEXES_SUBDIR, NODES_REF_PREFIX, RELAY_CONFIG_FILE, RELAY_DB_FILE, RELAY_DIR, RUNTIME_SUBDIR,
     SHADOW_MAIN_REF, SHADOW_SUBDIR, TEAMS_SUBDIR, WORKSPACES_SUBDIR,
 };

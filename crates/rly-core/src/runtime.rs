@@ -56,6 +56,21 @@ impl fmt::Display for AgentStatus {
     }
 }
 
+/// Token usage reported by a coding CLI.
+///
+/// Two different quantities travel in this struct (Wave 4 contract):
+///
+/// - **Billing counters** (`input_tokens`, `output_tokens`, `cache_read_tokens`,
+///   `cache_write_tokens`, `cost_usd`) are *deltas*: every `StreamEvent::Usage` /
+///   `TurnComplete.usage` carries only tokens not reported before, so `accumulate` sums them
+///   into a session total. A turn with several model calls legitimately counts the resent
+///   context once per call here.
+/// - **`context_used`** is a *gauge*: the number of tokens occupying the context window as of
+///   the most recent model call (that call's prompt incl. cache reads/writes plus its output).
+///   It is never summed; the latest non-zero value wins. `0` means the CLI did not report it.
+///
+/// `context_window` is `0` when the CLI did not report its window; consumers then resolve it
+/// with [`crate::types::TelemetryConfig::resolve_context_window`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
     #[serde(default)]
@@ -70,6 +85,9 @@ pub struct TokenUsage {
     pub context_window: u64,
     #[serde(default)]
     pub cost_usd: f64,
+    /// Context-window occupancy gauge as of the latest model call (`0` = not reported).
+    #[serde(default)]
+    pub context_used: u64,
 }
 
 fn default_context_window() -> u64 {
@@ -85,17 +103,43 @@ impl Default for TokenUsage {
             cache_write_tokens: 0,
             context_window: DEFAULT_CONTEXT_WINDOW,
             cost_usd: 0.0,
+            context_used: 0,
         }
     }
 }
 
 impl TokenUsage {
-    /// Total prompt/context tokens currently occupying the context window.
-    pub fn context_tokens(&self) -> u64 {
+    /// Sum of the billing counters (prompt + cache + output tokens).
+    pub fn billed_tokens(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.cache_write_tokens)
             .saturating_add(self.output_tokens)
+    }
+
+    /// Tokens currently occupying the context window: the `context_used` gauge when the CLI
+    /// reported one, otherwise the legacy fallback of summing the billing counters (which
+    /// over-counts multi-call turns and is only kept for CLIs that report nothing better).
+    pub fn context_tokens(&self) -> u64 {
+        if self.context_used > 0 {
+            self.context_used
+        } else {
+            self.billed_tokens()
+        }
+    }
+
+    /// Gauge value for a single model call's usage: its prompt (input + cache read + cache
+    /// write) plus its output. Adapters use this to fill `context_used` from per-call usage.
+    pub fn single_call_context(
+        input_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        output_tokens: u64,
+    ) -> u64 {
+        input_tokens
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens)
+            .saturating_add(output_tokens)
     }
 
     /// Context window utilization ratio in `[0.0, +inf)`.
@@ -107,8 +151,12 @@ impl TokenUsage {
         }
     }
 
-    /// Accumulate incremental usage deltas into a running total.
+    /// Accumulate incremental usage into a running total: billing counters are summed, while
+    /// the `context_used` gauge and `context_window` take the latest non-zero value.
     pub fn accumulate(&mut self, delta: &TokenUsage) {
+        if delta.context_used > 0 {
+            self.context_used = delta.context_used;
+        }
         self.input_tokens = self.input_tokens.saturating_add(delta.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(delta.output_tokens);
         self.cache_read_tokens = self
@@ -426,4 +474,69 @@ pub fn format_handoff_system_prompt(
 
     out.push_str("=== END RELAY HANDOFF BRIEF ===");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::TelemetryConfig;
+
+    #[test]
+    fn context_gauge_is_latest_not_summed_while_billing_accumulates() {
+        let mut total = TokenUsage {
+            context_window: 0,
+            ..TokenUsage::default()
+        };
+        // Three model calls of one turn, each resending most of the same context.
+        for (input, cache_read, output) in [(20_000, 0, 100), (500, 20_100, 200), (300, 20_800, 136)] {
+            total.accumulate(&TokenUsage {
+                input_tokens: input,
+                cache_read_tokens: cache_read,
+                output_tokens: output,
+                context_window: 0,
+                context_used: TokenUsage::single_call_context(input, cache_read, 0, output),
+                ..TokenUsage::default()
+            });
+        }
+        assert_eq!(total.billed_tokens(), 62_136);
+        assert_eq!(total.context_used, 21_236);
+        assert_eq!(total.context_tokens(), 21_236);
+        // A delta without a gauge keeps the previous gauge.
+        total.accumulate(&TokenUsage {
+            output_tokens: 10,
+            context_window: 200_000,
+            ..TokenUsage::default()
+        });
+        assert_eq!(total.context_tokens(), 21_236);
+        assert_eq!(total.context_window, 200_000);
+        assert!((total.utilization() - 0.10618).abs() < 1e-6);
+    }
+
+    #[test]
+    fn context_tokens_falls_back_to_billing_sum_without_a_gauge() {
+        let usage = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 25,
+            cache_write_tokens: 25,
+            ..TokenUsage::default()
+        };
+        assert_eq!(usage.context_tokens(), 200);
+        assert!((usage.utilization() - 0.001).abs() < 1e-9);
+    }
+
+    #[test]
+    fn context_window_resolution_prefers_reported_then_longest_prefix_then_default() {
+        let mut cfg = TelemetryConfig::default();
+        assert_eq!(cfg.resolve_context_window("anything", None), DEFAULT_CONTEXT_WINDOW);
+        cfg.default_context_window = 128_000;
+        cfg.context_windows.insert("gemini-4".to_string(), 1_000_000);
+        cfg.context_windows.insert("Gemini-4-Neon".to_string(), 2_000_000);
+        cfg.context_windows.insert("broken".to_string(), 0);
+        assert_eq!(cfg.resolve_context_window("gemini-4-neon-high", None), 2_000_000);
+        assert_eq!(cfg.resolve_context_window("gemini-4-carbon-low", Some(0)), 1_000_000);
+        assert_eq!(cfg.resolve_context_window("gemini-4-neon-high", Some(400_000)), 400_000);
+        assert_eq!(cfg.resolve_context_window("claude-opus-5-6", None), 128_000);
+        assert_eq!(cfg.resolve_context_window("broken-model", None), 128_000);
+    }
 }

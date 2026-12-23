@@ -1172,6 +1172,7 @@ fn small_usage() -> TokenUsage {
         cache_write_tokens: 0,
         context_window: 200_000,
         cost_usd: 0.0,
+        context_used: 0,
     }
 }
 

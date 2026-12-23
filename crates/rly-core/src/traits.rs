@@ -19,6 +19,12 @@ pub const INDEXES_SUBDIR: &str = "indexes";
 pub const TEAMS_SUBDIR: &str = "teams";
 pub const RUNTIME_SUBDIR: &str = "runtime";
 pub const SHADOW_MAIN_REF: &str = "refs/relay/shadow/main";
+/// `daemon_state` namespace: key = agent id, value = `SelfHealStatus` JSON.
+pub const DAEMON_NS_SELF_HEAL: &str = "self_heal";
+/// `daemon_state` namespace: key = agent id, value = the open self-heal prompt record.
+pub const DAEMON_NS_OPEN_PROMPTS: &str = "open_prompts";
+/// `daemon_state` namespace: key = `<workspace_id>\n<file_path>`, value = release marker.
+pub const DAEMON_NS_RELEASED_FILES: &str = "released_files";
 pub const NODES_REF_PREFIX: &str = "refs/relay/nodes/";
 
 /// Transactional SQLite WAL metadata & DAG store (`.relay/relay.db`).
@@ -77,6 +83,24 @@ pub trait StateStore: Send + Sync {
         target_agent_id: Option<&str>,
         since_id: Option<&str>,
     ) -> Result<Vec<SemanticAlert>>;
+
+    /// Durable daemon state (schema v4): a namespaced key → JSON value store that `rlyd` uses
+    /// for state that must survive a restart (see the `DAEMON_NS_*` constants).
+    /// Default implementations are no-ops for in-memory test doubles.
+    fn put_daemon_state(&self, _namespace: &str, _key: &str, _value_json: &str) -> Result<()> {
+        Ok(())
+    }
+    fn get_daemon_state(&self, _namespace: &str, _key: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// All `(key, value_json)` pairs of `namespace`, ordered by key.
+    fn list_daemon_state(&self, _namespace: &str) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+    /// Delete one key, or the whole namespace when `key` is `None`. Returns rows deleted.
+    fn delete_daemon_state(&self, _namespace: &str, _key: Option<&str>) -> Result<usize> {
+        Ok(0)
+    }
 
     fn get_meta(&self, key: &str) -> Result<Option<String>>;
     fn set_meta(&self, key: &str, value: &str) -> Result<()>;

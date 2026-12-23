@@ -485,6 +485,52 @@ impl Default for GateAutomationConfig {
     }
 }
 
+/// `[telemetry]` — context-window sizes for CLIs/models that do not report their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    /// Used when the CLI reports no window and no `context_windows` entry matches.
+    #[serde(default = "default_context_window_tokens")]
+    pub default_context_window: u64,
+    /// Context window in tokens keyed by model id or model-id prefix
+    /// (e.g. `"claude-opus" = 200000`). The longest matching key wins; matching is
+    /// case-insensitive.
+    #[serde(default)]
+    pub context_windows: BTreeMap<String, u64>,
+}
+
+fn default_context_window_tokens() -> u64 {
+    crate::runtime::DEFAULT_CONTEXT_WINDOW
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            default_context_window: default_context_window_tokens(),
+            context_windows: BTreeMap::new(),
+        }
+    }
+}
+
+impl TelemetryConfig {
+    /// Resolve the context window for `model`: a non-zero window `reported` by the CLI wins,
+    /// then the longest `context_windows` key that equals or prefixes `model`, then
+    /// `default_context_window`.
+    pub fn resolve_context_window(&self, model: &str, reported: Option<u64>) -> u64 {
+        if let Some(window) = reported.filter(|w| *w > 0) {
+            return window;
+        }
+        let model = model.trim().to_ascii_lowercase();
+        self.context_windows
+            .iter()
+            .filter(|(key, window)| {
+                **window > 0 && !key.trim().is_empty() && model.starts_with(&key.trim().to_ascii_lowercase())
+            })
+            .max_by_key(|(key, _)| key.trim().len())
+            .map(|(_, window)| *window)
+            .unwrap_or(self.default_context_window)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayConfig {
     #[serde(default)]
@@ -497,6 +543,8 @@ pub struct RelayConfig {
     pub semantic: SemanticConfig,
     #[serde(default)]
     pub gate: GateAutomationConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

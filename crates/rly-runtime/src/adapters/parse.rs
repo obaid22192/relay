@@ -107,6 +107,7 @@ pub(crate) fn parse_token_usage(usage_obj: Option<&Value>, top: &Value) -> Optio
         cache_write_tokens: cache_write_tokens.unwrap_or(0),
         context_window: context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
         cost_usd: cost_usd.unwrap_or(0.0),
+        context_used: 0,
     })
 }
 
