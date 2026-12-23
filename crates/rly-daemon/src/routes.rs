@@ -10,9 +10,10 @@ use rly_core::{
     AlertsQuery, ApiComputeRequest, ApiErrorBody, ApiHandoffRequest, BusMessagesQuery,
     BusSendRequest, CheckpointApiRequest, CheckpointApiResponse, ForkApiRequest, HealthResponse,
     HookPreEditRequest, JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseTouchRequest,
-    LeasesQuery, PromptAgentRequest, ResolveApprovalRequest, RewindApiRequest, RlyError,
-    SpawnAgentRequest, TeamControlRequest, TeamUpRequest, TelemetryIngestRequest, RPC_ALERTS_LIST,
-    RPC_GATE_HEAL, RPC_LEASES_LIST, RPC_LEASES_RELEASE, RPC_LEASES_TOUCH,
+    LeasesQuery, PromoteApiRequest, PromptAgentRequest, ResolveApprovalRequest, RewindApiRequest,
+    RlyError, SpawnAgentRequest, TeamControlRequest, TeamUpRequest, TelemetryIngestRequest,
+    RPC_ALERTS_LIST, RPC_GATE_HEAL, RPC_LEASES_LIST, RPC_LEASES_RELEASE, RPC_LEASES_TOUCH,
+    RPC_PROMOTE,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,9 @@ impl IntoResponse for ApiError {
             RlyError::Config(_) => (StatusCode::BAD_REQUEST, "config_error"),
             RlyError::WorkspaceAlreadyExists(_) => (StatusCode::CONFLICT, "workspace_exists"),
             RlyError::ApprovalRequired { .. } => (StatusCode::CONFLICT, "approval_required"),
+            RlyError::NothingToPromote(_) => (StatusCode::CONFLICT, "nothing_to_promote"),
+            RlyError::DirtyWorkingTree(_) => (StatusCode::CONFLICT, "dirty_working_tree"),
+            RlyError::PromoteConflict(_) => (StatusCode::CONFLICT, "promote_conflict"),
             RlyError::NotInitialized(_) => (StatusCode::PRECONDITION_FAILED, "not_initialized"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         };
@@ -260,6 +264,15 @@ pub async fn gate_status(
 ) -> ApiResult<rly_core::GateStatus> {
     let status = state.gate_status().await?;
     Ok(Json(status))
+}
+
+/// `POST /api/v1/promote`
+pub async fn promote(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<PromoteApiRequest>,
+) -> ApiResult<rly_core::PromoteResult> {
+    let result = state.promote(req).await?;
+    Ok(Json(result))
 }
 
 /// `POST /api/v1/hook/pre-edit`
@@ -493,6 +506,22 @@ pub async fn rpc_dispatch(
 
         RPC_GATE_HEAL => serde_json::to_value(selfheal::status(&state).await)
             .map_err(|e| (-32000, e.to_string())),
+
+        RPC_PROMOTE => {
+            // Omitted params promote everything that is verified.
+            let params = match req.params {
+                Value::Null => Ok(PromoteApiRequest::default()),
+                params => serde_json::from_value::<PromoteApiRequest>(params),
+            };
+            match params {
+                Ok(params) => state
+                    .promote(params)
+                    .await
+                    .and_then(|v| Ok(serde_json::to_value(v)?))
+                    .map_err(|e| (-32000, e.to_string())),
+                Err(e) => Err((-32602, format!("invalid params for {RPC_PROMOTE}: {e}"))),
+            }
+        }
 
         other => Err((-32601, format!("method not found: `{other}`"))),
     };

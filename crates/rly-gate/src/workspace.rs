@@ -15,13 +15,24 @@ pub fn apply_workspace_extras(
     Ok(())
 }
 
-/// Validate that `rel` is a safe relative path (no root, drive prefix, or `..` traversal).
+/// Validate that `rel` is a safe relative path (no root, drive prefix, or `..` traversal)
+/// across both Windows and Unix path separator conventions.
 fn validate_relative_path(raw: &str) -> Result<Option<PathBuf>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let path = Path::new(trimmed);
+    let slash_normalized = trimmed.replace('\\', "/");
+    if slash_normalized.starts_with('/')
+        || (slash_normalized.len() >= 2
+            && slash_normalized.as_bytes()[0].is_ascii_alphabetic()
+            && slash_normalized.as_bytes()[1] == b':')
+    {
+        return Err(RlyError::Config(format!(
+            "configured path `{raw}` must be relative to repository root without `..`"
+        )));
+    }
+    let path = Path::new(&slash_normalized);
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -170,11 +181,14 @@ fn strip_extended_prefix(path: &Path) -> String {
 
 #[cfg(unix)]
 fn create_dir_link(source_dir: &Path, target_dir: &Path) -> Result<()> {
-    std::os::unix::fs::symlink(source_dir, target_dir).map_err(|e| {
+    // Resolve relative `source_dir` against cwd so the symlink does not depend on `target_dir`'s
+    // parent directory.
+    let abs_source = std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+    std::os::unix::fs::symlink(&abs_source, target_dir).map_err(|e| {
         RlyError::Driver(format!(
             "failed to create symlink `{}` -> `{}`: {e}",
             target_dir.display(),
-            source_dir.display()
+            abs_source.display()
         ))
     })
 }

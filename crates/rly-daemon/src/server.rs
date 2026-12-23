@@ -8,8 +8,8 @@ use rly_core::{
     Result, RlyError, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS,
     ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_FORK, ROUTE_GATE_HEAL,
     ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES,
-    ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN,
-    ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WS,
+    ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC,
+    ROUTE_SHUTDOWN, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WS,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -72,6 +72,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route(ROUTE_GATE_RUN, post(routes::gate_run))
         .route(ROUTE_GATE_STATUS, get(routes::gate_status))
         .route(ROUTE_GATE_HEAL, get(routes::gate_heal))
+        .route(ROUTE_PROMOTE, post(routes::promote))
         .route(ROUTE_LEASES, get(routes::list_leases))
         .route(ROUTE_LEASES_TOUCH, post(routes::touch_lease))
         .route(ROUTE_LEASES_RELEASE, post(routes::release_leases))

@@ -500,13 +500,20 @@ export function createSession(userId: string, token: string): UserSession {
         claude_json["hookSpecificOutput"]["hookEventName"], "PreToolUse",
         "unexpected Claude hook JSON: {claude_json}"
     );
-    assert_eq!(
-        claude_json["hookSpecificOutput"]["permissionDecision"], "allow",
-        "soft lease should allow in default mode: {claude_json}"
-    );
     assert!(
-        hook_claude.stdout.contains(&expected_alert),
-        "Claude hook JSON must deliver SEMANTIC ALERT to the model: {claude_json}"
+        claude_json["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "warn-mode soft lease must NOT emit permissionDecision (would bypass Claude Code's permission prompt): {claude_json}"
+    );
+    let additional_ctx = claude_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!("warn-mode Claude hook JSON must deliver additionalContext: {claude_json}")
+        });
+    assert!(
+        additional_ctx.contains(&expected_alert),
+        "Claude hook additionalContext must deliver SEMANTIC ALERT to the model: {claude_json}"
     );
 
     // Env fallback: RLY_AGENT_ID + RLY_WORKSPACE_ID without --agent / --workspace flags

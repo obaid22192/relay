@@ -1,4 +1,4 @@
-use rly_core::{StreamEvent, TokenUsage, DEFAULT_CONTEXT_WINDOW};
+use rly_core::{StreamEvent, TokenUsage};
 use serde_json::{json, Value};
 
 /// Extract a string from the first matching key in a JSON object.
@@ -34,6 +34,10 @@ pub(crate) fn first_f64(val: &Value, keys: &[&str]) -> Option<f64> {
 }
 
 /// Parse a `TokenUsage` structure from a `usage` object and/or enclosing envelope.
+///
+/// `context_window` is `0` when not reported. `context_used` is only filled from Claude's
+/// `usage.iterations`, whose last message is a single model call; `StreamDecoder` derives it for
+/// everything else.
 pub(crate) fn parse_token_usage(usage_obj: Option<&Value>, top: &Value) -> Option<TokenUsage> {
     let primary = usage_obj.unwrap_or(top);
 
@@ -90,6 +94,17 @@ pub(crate) fn parse_token_usage(usage_obj: Option<&Value>, top: &Value) -> Optio
                 })
         });
 
+    let context_used = primary
+        .get("iterations")
+        .and_then(Value::as_array)
+        .and_then(|calls| {
+            calls
+                .iter()
+                .rfind(|call| first_str(call, &["type"]).is_none_or(|t| t == "message"))
+        })
+        .and_then(|call| parse_token_usage(Some(call), call))
+        .map_or(0, |call| call.billed_tokens());
+
     let has_any = input_tokens.is_some()
         || output_tokens.is_some()
         || cache_read_tokens.is_some()
@@ -105,9 +120,9 @@ pub(crate) fn parse_token_usage(usage_obj: Option<&Value>, top: &Value) -> Optio
         output_tokens: output_tokens.unwrap_or(0),
         cache_read_tokens: cache_read_tokens.unwrap_or(0),
         cache_write_tokens: cache_write_tokens.unwrap_or(0),
-        context_window: context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+        context_window: context_window.unwrap_or(0),
         cost_usd: cost_usd.unwrap_or(0.0),
-        context_used: 0,
+        context_used,
     })
 }
 
@@ -227,15 +242,8 @@ pub(crate) fn parse_stream_json_value(val: &Value, default_cli: &str) -> Option<
                         is_delta: false,
                     });
                 }
-
-                if let Some(usage) = parse_token_usage(
-                    message
-                        .get("usage")
-                        .or_else(|| message.get("usageMetadata")),
-                    val,
-                ) {
-                    return Some(StreamEvent::Usage { usage });
-                }
+                // `message.usage` is one call's share of the closing `result`; `StreamDecoder`
+                // reports it as a gauge.
             }
 
             if let Some(text) = first_str(val, &["text", "delta"]) {

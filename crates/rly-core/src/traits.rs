@@ -19,9 +19,10 @@ pub const INDEXES_SUBDIR: &str = "indexes";
 pub const TEAMS_SUBDIR: &str = "teams";
 pub const RUNTIME_SUBDIR: &str = "runtime";
 pub const SHADOW_MAIN_REF: &str = "refs/relay/shadow/main";
-/// `daemon_state` namespace: key = agent id, value = `SelfHealStatus` JSON.
+/// `daemon_state` namespace: key = workspace id (an agent may have several workspaces in
+/// self-heal at once), value = `SelfHealStatus` JSON.
 pub const DAEMON_NS_SELF_HEAL: &str = "self_heal";
-/// `daemon_state` namespace: key = agent id, value = the open self-heal prompt record.
+/// `daemon_state` namespace: key = workspace id, value = the open self-heal prompt record.
 pub const DAEMON_NS_OPEN_PROMPTS: &str = "open_prompts";
 /// `daemon_state` namespace: key = `<workspace_id>\n<file_path>`, value = release marker.
 pub const DAEMON_NS_RELEASED_FILES: &str = "released_files";

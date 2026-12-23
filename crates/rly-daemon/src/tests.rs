@@ -40,6 +40,8 @@ pub struct MockRuntime {
     pub handoff_calls: RwLock<Vec<HandoffRequest>>,
     /// `(agent_id, prompt)` in delivery order.
     pub prompts: RwLock<Vec<(String, String)>>,
+    /// Reported by an agent's old process right before a handoff replaces it.
+    pub last_words: RwLock<Vec<StreamEvent>>,
 }
 
 impl MockRuntime {
@@ -51,6 +53,7 @@ impl MockRuntime {
             stop_all_called: AtomicBool::new(false),
             handoff_calls: RwLock::new(Vec::new()),
             prompts: RwLock::new(Vec::new()),
+            last_words: RwLock::new(Vec::new()),
         }
     }
 
@@ -136,6 +139,14 @@ impl MockRuntime {
         _dry_run: bool,
     ) -> Result<HandoffOutcome> {
         self.handoff_calls.write().await.push(req.clone());
+        let last_words = std::mem::take(&mut *self.last_words.write().await);
+        if !last_words.is_empty() {
+            for event in last_words {
+                self.emit_stream(&req.agent_id, event);
+            }
+            // Stopping and respawning a real process takes longer than reading its output.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
 
         let mut map = self.agents.write().await;
         let agent = map

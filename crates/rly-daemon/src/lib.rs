@@ -13,6 +13,8 @@ pub mod watcher;
 mod slice3_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wave4_tests;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -91,10 +93,12 @@ impl DaemonHandle {
         if let Some(handle) = self.watcher_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
-        // Let a short verification finish and record its result; a long one is not waited for.
+        // The verification itself was cancelled. Wait until results that were already in are
+        // recorded and routed, also for runs and promotions requested over the API.
         if let Some(handle) = self.gate_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.state.gate_run_lock.lock()).await;
 
         let lock_res = lock::remove_lock_file(&self.state.repo_root, Some(self.lock_info.pid));
 
@@ -165,6 +169,14 @@ pub(crate) async fn start_daemon_inner(
         shutdown_tx,
     ));
 
+    // What previous daemons left behind, before anything can touch it.
+    if let Err(err) = selfheal::restore(&state).await {
+        warn!(error = %err, "cannot restore self-heal state");
+    }
+    if let Err(err) = state.blocking(leases::restore_released).await {
+        warn!(error = %err, "cannot restore lease releases");
+    }
+
     let listener_task = telemetry::spawn_stream_listener(Arc::clone(&state));
     let watcher_task = watcher::spawn_workspace_watcher(Arc::clone(&state));
     let gate_task = selfheal::spawn_gate_worker(Arc::clone(&state));
@@ -197,6 +209,16 @@ pub(crate) async fn start_daemon_inner(
         }
     }
 
+    // Checkpoints queued while no daemon was running. Last, so that a rejected one can be routed to
+    // the team that has just been started.
+    if handle.state.config.gate.auto_run {
+        match handle.state.store.list_ready_queue() {
+            Ok(queue) if queue.is_empty() => {}
+            Ok(_) => handle.state.gate_trigger.notify_one(),
+            Err(err) => warn!(error = %err, "cannot check for leftover checkpoints"),
+        }
+    }
+
     info!(
         host = %handle.lock_info.host,
         port = handle.lock_info.port,
@@ -207,25 +229,57 @@ pub(crate) async fn start_daemon_inner(
     Ok(handle)
 }
 
-/// Run `rlyd` until Ctrl+C or `POST /api/v1/shutdown`, then perform graceful shutdown.
+/// Run `rlyd` until Ctrl+C (on Unix also `SIGTERM` or `SIGHUP`) or `POST /api/v1/shutdown`, then
+/// perform graceful shutdown.
 pub async fn run_daemon_forever(config: DaemonConfig) -> Result<()> {
+    let stop_signal = listen_for_stop_signal()
+        .map_err(|err| RlyError::Daemon(format!("failed to listen for stop signals: {err}")))?;
     let handle = start_daemon(config).await?;
     let mut shutdown_rx = handle.shutdown_receiver();
 
     tokio::select! {
-        ctrl_c = tokio::signal::ctrl_c() => {
-            if let Err(err) = ctrl_c {
+        signal = stop_signal => match signal {
+            Ok(signal) => info!("received {signal}, shutting down rlyd"),
+            Err(err) => {
                 let _ = handle.shutdown().await;
                 return Err(RlyError::Daemon(format!("failed to listen for Ctrl+C: {err}")));
             }
-            info!("received Ctrl+C, shutting down rlyd");
-        }
+        },
         _ = wait_for_shutdown_signal(&mut shutdown_rx) => {
             info!("received API shutdown request, shutting down rlyd");
         }
     }
 
     handle.shutdown().await
+}
+
+/// Resolves with the name of the first signal that asks `rlyd` to stop.
+///
+/// All of them are caught from this call on, so one that arrives while the daemon starts its team
+/// is handled afterwards. Uncaught, they would end `rlyd` on the spot and leave its agents, which
+/// have process groups of their own, running.
+#[cfg(unix)]
+fn listen_for_stop_signal(
+) -> std::io::Result<impl std::future::Future<Output = std::io::Result<&'static str>>> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => Ok("SIGINT"),
+            _ = terminate.recv() => Ok("SIGTERM"),
+            _ = hangup.recv() => Ok("SIGHUP"),
+        }
+    })
+}
+
+/// Resolves when the user presses Ctrl+C.
+#[cfg(not(unix))]
+fn listen_for_stop_signal(
+) -> std::io::Result<impl std::future::Future<Output = std::io::Result<&'static str>>> {
+    Ok(async { tokio::signal::ctrl_c().await.map(|()| "Ctrl+C") })
 }
 
 async fn wait_for_shutdown_signal(rx: &mut watch::Receiver<bool>) {

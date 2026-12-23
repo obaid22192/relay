@@ -1,15 +1,20 @@
 mod agy;
 mod claude;
+mod decoder;
 mod ephemeral;
 mod parse;
+mod permission;
 mod pty;
 
 use rly_core::AgentAdapter;
 
-pub(crate) use agy::{fold_system_prompt, session_usage_to_turn};
+pub(crate) use agy::fold_system_prompt;
 pub use agy::AntigravityAdapter;
 pub use claude::ClaudeAdapter;
+pub(crate) use decoder::StreamDecoder;
 pub use ephemeral::{materialize_ephemeral_configs, EphemeralConfigFiles};
+pub(crate) use permission::carry_extra_args;
+pub use permission::permission_mode_args;
 pub use pty::{GenericPtyAdapter, PtySession};
 
 pub fn adapter_for_cli(cli: &str) -> Box<dyn AgentAdapter> {
@@ -81,13 +86,15 @@ mod tests {
 
         assert_eq!(spec.program, "claude");
         assert_eq!(
-            &spec.args[..5],
+            &spec.args[..6],
             &[
                 "-p",
                 "--input-format",
                 "stream-json",
                 "--output-format",
-                "stream-json"
+                "stream-json",
+                // claude 2.1.357 exits 1 without it.
+                "--verbose"
             ]
         );
         assert!(spec.args.windows(2).any(|w| w == ["--model", "sonnet"]));
@@ -346,7 +353,7 @@ mod tests {
                 is_error: true,
             })
         );
-        // Neither carries anything to report; the step's usage is repeated in `result`.
+        // Nothing to report on their own; `StreamDecoder` turns the step's usage into a gauge.
         for silent in [
             r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
             r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":9,"output_tokens":1}}}"#,

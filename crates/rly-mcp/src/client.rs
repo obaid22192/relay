@@ -9,14 +9,15 @@ use rly_core::{
     CheckpointApiResponse, DaemonLockInfo, DaemonStatusResponse, ForkApiRequest, GateRunOutcome,
     GateStatus, HandoffOutcome, HealthResponse, HookPreEditRequest, HookPreEditResponse,
     JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseReleaseResponse, LeaseTouchRequest,
-    LeaseTouchResponse, LeasesQuery, LeasesResponse, PendingApproval, PromptAgentRequest,
+    LeaseTouchResponse, LeasesQuery, LeasesResponse, PendingApproval, PromoteApiRequest, PromoteResult,
+    PromptAgentRequest,
     ResolveApprovalRequest, ResolveApprovalResponse, Result, RewindApiRequest, RewindApiResponse,
     RlyError, RuntimeAgentInfo, SelfHealResponse, SemanticAlert, SpawnAgentRequest, TeamBlueprint,
     TeamControlRequest, TeamControlResponse, TeamUpRequest, TeamUpResponse, TelemetryIngestRequest,
     TelemetryIngestResponse, WorkspaceRecord, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS,
     ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_FORK,
     ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT,
-    ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_REWIND, ROUTE_RPC,
+    ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC,
     ROUTE_SHUTDOWN, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL,
 };
 use serde::de::DeserializeOwned;
@@ -28,6 +29,7 @@ const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Snapshotting a large workspace can outlast the default; giving up early invites a duplicate.
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A gate run lasts as long as the verification command, which has no time limit by default.
+/// A promote waits for a run in progress.
 const GATE_RUN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Thin authenticated HTTP client communicating with `rlyd` over `127.0.0.1:<port>`.
@@ -297,6 +299,28 @@ impl DaemonHttpClient {
             .await
             .map_err(|e| RlyError::Daemon(format!("POST {ROUTE_GATE_RUN} failed: {e}")))?;
         parse_json_response(resp, ROUTE_GATE_RUN).await
+    }
+
+    /// Compile verified states into a canonical Git commit (`POST /api/v1/promote`).
+    pub async fn promote(&self, req: &PromoteApiRequest) -> Result<PromoteResult> {
+        let resp = self
+            .http
+            .post(self.url(ROUTE_PROMOTE))
+            .header(header::AUTHORIZATION, self.auth_header_value())
+            .timeout(GATE_RUN_TIMEOUT)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| RlyError::Daemon(format!("POST {ROUTE_PROMOTE} failed: {e}")))?;
+        // An unknown workspace is a 404 with a JSON body; an unknown route has none.
+        if resp.status() == StatusCode::NOT_FOUND && resp.content_length() == Some(0) {
+            return Err(RlyError::Daemon(format!(
+                "the running rlyd (version {}) cannot promote yet; restart it (`rly daemon stop`) \
+                 and try again",
+                self.lock.version
+            )));
+        }
+        parse_json_response(resp, ROUTE_PROMOTE).await
     }
 
     pub async fn gate_status(&self) -> Result<GateStatus> {
@@ -698,6 +722,43 @@ mod tests {
         assert_eq!(heal.max_attempts, 3);
         let raw_req = server.await.unwrap();
         assert!(raw_req.starts_with("GET /api/v1/gate/heal HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn promote_posts_filters_and_tells_an_old_daemon_from_an_unknown_workspace() {
+        let promoted = PromoteResult {
+            commit_sha: "c".repeat(40),
+            branch: "release".to_string(),
+            tree_sha: "t".repeat(40),
+            promoted_state_ids: vec!["01JSTATE".to_string()],
+            trailers: vec![("Agent-Id".to_string(), "worker-1".to_string())],
+        };
+        let req = PromoteApiRequest {
+            workspace: Some("ws-auth".to_string()),
+            target_branch: Some("release".to_string()),
+            ..PromoteApiRequest::default()
+        };
+        let (port, server) =
+            spawn_mock_http_server("200 OK", serde_json::to_string(&promoted).unwrap()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        assert_eq!(client.promote(&req).await.unwrap(), promoted);
+        let raw_req = server.await.unwrap();
+        assert!(raw_req.starts_with("POST /api/v1/promote HTTP/1.1"));
+
+        for (body, expected) in [
+            (String::new(), "restart it"),
+            (
+                r#"{"error":"Workspace not found: ws-auth","code":"workspace_not_found"}"#
+                    .to_string(),
+                "Workspace not found: ws-auth",
+            ),
+        ] {
+            let (port, server) = spawn_mock_http_server("404 Not Found", body).await;
+            let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+            let err = client.promote(&req).await.unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+            server.await.unwrap();
+        }
     }
 
     #[test]

@@ -47,6 +47,8 @@ impl PlatformGuard {
         };
 
         // First send SIGTERM to the entire process group, wait briefly, then escalate to SIGKILL.
+        // Only an empty group (ESRCH) ends this early: descendants that ignore SIGTERM can outlive
+        // the leader.
         let rc_term = unsafe { libc::killpg(pgid, libc::SIGTERM) };
         if rc_term != 0 {
             let err = std::io::Error::last_os_error();
@@ -57,7 +59,10 @@ impl PlatformGuard {
 
         let deadline = Instant::now() + Duration::from_millis(100);
         while Instant::now() < deadline {
-            if !is_pid_alive(self.pid) {
+            // Signal 0 only checks whether the group still has members.
+            let rc_probe = unsafe { libc::killpg(pgid, 0) };
+            if rc_probe != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(10));

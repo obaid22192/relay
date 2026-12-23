@@ -35,17 +35,17 @@ use crate::tests::{init_test_git_repo, run_git, MockRuntime};
 use crate::{bus, leases, start_daemon_inner, DaemonConfig, DaemonHandle};
 
 const SESSION_TS: &str = "export interface UserSession {\n  userId: string;\n}\n\nexport function createSession(userId: string): UserSession {\n  return { userId };\n}\n";
-const SESSION_TS_EDITED: &str = "export interface UserSession {\n  userId: string;\n  scope: string;\n}\n\nexport function createSession(userId: string): UserSession {\n  return { userId };\n}\n";
+pub(crate) const SESSION_TS_EDITED: &str = "export interface UserSession {\n  userId: string;\n  scope: string;\n}\n\nexport function createSession(userId: string): UserSession {\n  return { userId };\n}\n";
 const CHECKOUT_TS: &str = "import { UserSession } from \"../auth/session\";\n\nexport function checkout(session: UserSession): string {\n  return session.userId;\n}\n";
-const CHECKOUT_TS_EDITED: &str = "import { UserSession } from \"../auth/session\";\n\nexport function checkout(session: UserSession): string {\n  return \"order-\" + session.userId;\n}\n";
+pub(crate) const CHECKOUT_TS_EDITED: &str = "import { UserSession } from \"../auth/session\";\n\nexport function checkout(session: UserSession): string {\n  return \"order-\" + session.userId;\n}\n";
 
-const SESSION: &str = "src/auth/session.ts";
-const CHECKOUT: &str = "src/orders/checkout.ts";
+pub(crate) const SESSION: &str = "src/auth/session.ts";
+pub(crate) const CHECKOUT: &str = "src/orders/checkout.ts";
 
 const RED_ERROR: &str = "error: check.txt is not GREEN";
 
 /// Passes only while `check.txt` contains `GREEN`.
-fn green_check() -> String {
+pub(crate) fn green_check() -> String {
     if cfg!(windows) {
         format!("findstr GREEN check.txt >nul || (echo {RED_ERROR} 1>&2 & exit /b 1)")
     } else {
@@ -53,7 +53,7 @@ fn green_check() -> String {
     }
 }
 
-fn lease_config() -> RelayConfig {
+pub(crate) fn lease_config() -> RelayConfig {
     RelayConfig {
         semantic: SemanticConfig {
             enabled: true,
@@ -68,7 +68,7 @@ fn lease_config() -> RelayConfig {
     }
 }
 
-fn gate_config(auto_run: bool, max_self_heal_attempts: u32) -> RelayConfig {
+pub(crate) fn gate_config(auto_run: bool, max_self_heal_attempts: u32) -> RelayConfig {
     RelayConfig {
         verification: VerificationConfig {
             command: green_check(),
@@ -84,16 +84,16 @@ fn gate_config(auto_run: bool, max_self_heal_attempts: u32) -> RelayConfig {
     }
 }
 
-struct Fixture {
-    repo: TempDir,
-    mock: Arc<MockRuntime>,
-    handle: DaemonHandle,
-    state: Arc<DaemonState>,
-    client: Client,
+pub(crate) struct Fixture {
+    pub(crate) repo: TempDir,
+    pub(crate) mock: Arc<MockRuntime>,
+    pub(crate) handle: DaemonHandle,
+    pub(crate) state: Arc<DaemonState>,
+    pub(crate) client: Client,
 }
 
 impl Fixture {
-    async fn start(config: RelayConfig) -> Self {
+    pub(crate) async fn start(config: RelayConfig) -> Self {
         let repo = init_test_git_repo();
         for (file, text) in [
             (SESSION, SESSION_TS),
@@ -111,7 +111,7 @@ impl Fixture {
         Self::start_in(repo).await
     }
 
-    async fn start_in(repo: TempDir) -> Self {
+    pub(crate) async fn start_in(repo: TempDir) -> Self {
         let mock = Arc::new(MockRuntime::new());
         let mut cfg = DaemonConfig::new(repo.path());
         cfg.port = 0;
@@ -128,7 +128,11 @@ impl Fixture {
         }
     }
 
-    async fn spawn(&self, name: &str) -> WorkspaceRecord {
+    pub(crate) async fn spawn(&self, name: &str) -> WorkspaceRecord {
+        self.spawn_in(name, name).await
+    }
+
+    pub(crate) async fn spawn_in(&self, name: &str, workspace: &str) -> WorkspaceRecord {
         self.state
             .spawn_agent(SpawnAgentRequest {
                 name: name.to_string(),
@@ -138,7 +142,7 @@ impl Fixture {
                 effort: None,
                 mode: Default::default(),
                 prompt: Some("task".to_string()),
-                workspace_name: None,
+                workspace_name: (workspace != name).then(|| workspace.to_string()),
                 cli_binary_override: None,
                 extra_args: vec![],
                 env: BTreeMap::new(),
@@ -146,10 +150,10 @@ impl Fixture {
             })
             .await
             .expect("spawn agent");
-        self.workspace(name)
+        self.workspace(workspace)
     }
 
-    fn workspace(&self, id: &str) -> WorkspaceRecord {
+    pub(crate) fn workspace(&self, id: &str) -> WorkspaceRecord {
         self.state
             .store
             .get_workspace(id)
@@ -157,18 +161,18 @@ impl Fixture {
             .expect("workspace exists")
     }
 
-    fn path(&self, workspace: &str, rel: &str) -> PathBuf {
+    pub(crate) fn path(&self, workspace: &str, rel: &str) -> PathBuf {
         self.workspace(workspace).path.join(rel)
     }
 
-    fn write(&self, workspace: &str, rel: &str, text: &str) {
+    pub(crate) fn write(&self, workspace: &str, rel: &str, text: &str) {
         let path = self.path(workspace, rel);
         fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
         fs::write(path, text).expect("write workspace file");
     }
 
     /// Wait until the watcher has made `rel` leased (or not) in `workspace`.
-    async fn wait_leased(&self, workspace: &str, rel: &str, expected: bool) {
+    pub(crate) async fn wait_leased(&self, workspace: &str, rel: &str, expected: bool) {
         eventually(
             &format!("{workspace}/{rel} leased = {expected}"),
             || async {
@@ -179,7 +183,7 @@ impl Fixture {
         .await;
     }
 
-    async fn get<T: DeserializeOwned>(&self, route: &str, query: &[(&str, &str)]) -> T {
+    pub(crate) async fn get<T: DeserializeOwned>(&self, route: &str, query: &[(&str, &str)]) -> T {
         let lock = self.handle.lock_info();
         let res = self
             .client
@@ -193,7 +197,7 @@ impl Fixture {
         res.json().await.expect("parse response")
     }
 
-    async fn post_raw<B: Serialize>(&self, route: &str, body: &B) -> reqwest::Response {
+    pub(crate) async fn post_raw<B: Serialize>(&self, route: &str, body: &B) -> reqwest::Response {
         let lock = self.handle.lock_info();
         self.client
             .post(format!("{}{route}", lock.base_url()))
@@ -204,13 +208,13 @@ impl Fixture {
             .expect("POST")
     }
 
-    async fn post<B: Serialize, T: DeserializeOwned>(&self, route: &str, body: &B) -> T {
+    pub(crate) async fn post<B: Serialize, T: DeserializeOwned>(&self, route: &str, body: &B) -> T {
         let res = self.post_raw(route, body).await;
         assert_eq!(res.status(), StatusCode::OK, "POST {route}");
         res.json().await.expect("parse response")
     }
 
-    async fn rpc(&self, method: &str, params: serde_json::Value) -> JsonRpcResponse {
+    pub(crate) async fn rpc(&self, method: &str, params: serde_json::Value) -> JsonRpcResponse {
         self.post(
             ROUTE_RPC,
             &JsonRpcRequest {
@@ -223,7 +227,7 @@ impl Fixture {
         .await
     }
 
-    async fn touch(&self, workspace: &str, file: &str) -> LeaseTouchResponse {
+    pub(crate) async fn touch(&self, workspace: &str, file: &str) -> LeaseTouchResponse {
         self.post(
             ROUTE_LEASES_TOUCH,
             &LeaseTouchRequest {
@@ -234,7 +238,7 @@ impl Fixture {
         .await
     }
 
-    async fn pre_edit(&self, agent: &str, file: Option<&str>) -> HookPreEditResponse {
+    pub(crate) async fn pre_edit(&self, agent: &str, file: Option<&str>) -> HookPreEditResponse {
         self.post(
             ROUTE_HOOK_PRE_EDIT,
             &HookPreEditRequest {
@@ -248,13 +252,13 @@ impl Fixture {
         .await
     }
 
-    fn leases_of(&self, workspace: &str) -> Vec<SemanticLease> {
+    pub(crate) fn leases_of(&self, workspace: &str) -> Vec<SemanticLease> {
         let mut held = self.state.soft_leases.list_leases().expect("list leases");
         held.retain(|l| l.workspace_id == workspace);
         held
     }
 
-    fn messages(&self, channel: &str) -> Vec<AgentMessage> {
+    pub(crate) fn messages(&self, channel: &str) -> Vec<AgentMessage> {
         bus::read_messages(
             &self.state,
             &BusMessagesQuery {
@@ -265,7 +269,7 @@ impl Fixture {
         .expect("read messages")
     }
 
-    fn self_heal_events(&self) -> Vec<String> {
+    pub(crate) fn self_heal_events(&self) -> Vec<String> {
         self.messages(CHANNEL_GATE_EVENTS)
             .into_iter()
             .filter(|m| m.from_agent == SELF_HEAL_AGENT)
@@ -273,7 +277,7 @@ impl Fixture {
             .collect()
     }
 
-    fn checkpoint(&self, workspace: &str, ready: bool) -> StateNode {
+    pub(crate) fn checkpoint(&self, workspace: &str, ready: bool) -> StateNode {
         self.state
             .checkpoint(CheckpointApiRequest {
                 workspace: workspace.to_string(),
@@ -285,7 +289,7 @@ impl Fixture {
             .expect("checkpoint")
     }
 
-    fn ready_checkpoints(&self, workspace: &str) -> Vec<StateNode> {
+    pub(crate) fn ready_checkpoints(&self, workspace: &str) -> Vec<StateNode> {
         let nodes = self.state.store.list_state_nodes(Some(workspace));
         let mut nodes = nodes.expect("list nodes");
         nodes.retain(|n| n.ready_for_gate);
@@ -293,7 +297,7 @@ impl Fixture {
     }
 
     /// Emit a turn completion and wait until the daemon has fully handled it.
-    async fn finish_turn(&self, agent: &str, is_error: bool, usage: Option<TokenUsage>) {
+    pub(crate) async fn finish_turn(&self, agent: &str, is_error: bool, usage: Option<TokenUsage>) {
         let mut events = self.state.events_tx.subscribe();
         self.mock.emit_stream(
             agent,
@@ -319,7 +323,11 @@ impl Fixture {
         .await;
     }
 
-    async fn wait_for_phase(&self, workspace: &str, phase: SelfHealPhase) -> SelfHealStatus {
+    pub(crate) async fn wait_for_phase(
+        &self,
+        workspace: &str,
+        phase: SelfHealPhase,
+    ) -> SelfHealStatus {
         eventually(&format!("{workspace} is {phase:?}"), || async {
             self.heal_status(workspace)
                 .await
@@ -328,7 +336,7 @@ impl Fixture {
         .await
     }
 
-    async fn heal_status(&self, workspace: &str) -> Option<SelfHealStatus> {
+    pub(crate) async fn heal_status(&self, workspace: &str) -> Option<SelfHealStatus> {
         let resp: SelfHealResponse = self.get(ROUTE_GATE_HEAL, &[]).await;
         resp.agents
             .into_iter()
@@ -336,7 +344,7 @@ impl Fixture {
     }
 
     /// Write `check.txt`, checkpoint it as ready, and wait until the loop reported on it.
-    async fn submit(&self, workspace: &str, check: &str) -> SelfHealStatus {
+    pub(crate) async fn submit(&self, workspace: &str, check: &str) -> SelfHealStatus {
         self.write(workspace, "check.txt", check);
         let node = self.checkpoint(workspace, true);
         eventually("self-heal status for the checkpoint", || async {
@@ -349,13 +357,13 @@ impl Fixture {
         .await
     }
 
-    async fn stop(self) -> TempDir {
+    pub(crate) async fn stop(self) -> TempDir {
         self.handle.shutdown().await.expect("shutdown");
         self.repo
     }
 }
 
-async fn eventually<T, F, Fut>(what: &str, mut probe: F) -> T
+pub(crate) async fn eventually<T, F, Fut>(what: &str, mut probe: F) -> T
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<T>>,
@@ -369,7 +377,7 @@ where
     panic!("timed out waiting for {what}");
 }
 
-fn drain(events: &mut broadcast::Receiver<DaemonEvent>) -> Vec<DaemonEvent> {
+pub(crate) fn drain(events: &mut broadcast::Receiver<DaemonEvent>) -> Vec<DaemonEvent> {
     let mut out = Vec::new();
     loop {
         match events.try_recv() {
@@ -380,7 +388,7 @@ fn drain(events: &mut broadcast::Receiver<DaemonEvent>) -> Vec<DaemonEvent> {
     }
 }
 
-async fn wait_for_gate_run(events: &mut broadcast::Receiver<DaemonEvent>) {
+pub(crate) async fn wait_for_gate_run(events: &mut broadcast::Receiver<DaemonEvent>) {
     eventually("gate run", || {
         let ran = drain(events)
             .iter()
@@ -395,7 +403,7 @@ fn symbols(leases: &[SemanticLease]) -> Vec<&str> {
 }
 
 /// Config whose watcher is too slow to interfere with explicit touches.
-fn no_watcher(mut config: RelayConfig) -> RelayConfig {
+pub(crate) fn no_watcher(mut config: RelayConfig) -> RelayConfig {
     config.semantic.watch_debounce_ms = 600_000;
     config
 }
@@ -1099,38 +1107,66 @@ async fn self_heal_can_be_disabled_independently() {
     fx.stop().await;
 }
 
+/// Passes, but not before `go` exists. Creates `started` first.
+fn held_check(started: &Path, go: &Path) -> String {
+    let (started, go) = (started.display(), go.display());
+    if cfg!(windows) {
+        format!(
+            "powershell -NoProfile -NonInteractive -Command \
+             \"[IO.File]::WriteAllText('{started}', ''); \
+             while (-not (Test-Path '{go}')) {{ Start-Sleep -Milliseconds 50 }}\""
+        )
+    } else {
+        format!("sh -c ': > \"{started}\"; while [ ! -e \"{go}\" ]; do sleep 0.05; done'")
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoints_during_a_run_collapse_into_one_follow_up() {
-    let fx = Fixture::start(gate_config(true, 3)).await;
+    let signals = tempfile::tempdir().expect("tempdir");
+    let (started, go) = (signals.path().join("started"), signals.path().join("go"));
+    let mut config = gate_config(true, 3);
+    config.verification.command = held_check(&started, &go);
+    let fx = Fixture::start(config).await;
     let mut events = fx.state.events_tx.subscribe();
     for worker in ["worker-1", "worker-2", "worker-3"] {
         fx.spawn(worker).await;
     }
 
-    // Hold the run lock: the first checkpoint's run is "in flight" while the others arrive.
-    let in_flight = fx.state.gate_run_lock.lock().await;
+    // The first checkpoint is being verified while the others arrive.
     fx.write("worker-1", "one.txt", "1\n");
     fx.checkpoint("worker-1", true);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    eventually("the run in flight", || async {
+        started.exists().then_some(())
+    })
+    .await;
     for worker in ["worker-2", "worker-3"] {
         fx.write(worker, &format!("{worker}.txt"), "x\n");
         fx.checkpoint(worker, true);
         fx.checkpoint(worker, true);
     }
-    drop(in_flight);
+    std::fs::write(&go, "").expect("release the check");
 
-    eventually("empty queue", || async {
-        let queue = fx.state.store.list_ready_queue().expect("queue");
-        queue.is_empty().then_some(())
+    let mut new_runs = || {
+        drain(&mut events)
+            .iter()
+            .filter(|e| matches!(e, DaemonEvent::GateUpdate { .. }))
+            .count()
+    };
+    let mut runs = 0;
+    eventually("the run in flight and its follow-up", || {
+        runs += new_runs();
+        let both = runs >= 2;
+        async move { both.then_some(()) }
     })
     .await;
+    // Time for a third one to show up.
     tokio::time::sleep(Duration::from_millis(1_000)).await;
     drop(fx.state.gate_run_lock.lock().await);
-    let runs = drain(&mut events)
-        .iter()
-        .filter(|e| matches!(e, DaemonEvent::GateUpdate { .. }))
-        .count();
+    runs += new_runs();
     assert_eq!(runs, 2, "one run in flight plus exactly one follow-up");
+    let queue = fx.state.store.list_ready_queue().expect("queue");
+    assert!(queue.is_empty());
     fx.stop().await;
 }
 
@@ -1142,13 +1178,8 @@ async fn handoff_after_repeated_failures_redelivers_the_diagnostic() {
     fx.submit("worker-1", "RED 2\n").await;
     assert_eq!(fx.mock.prompts.read().await.len(), 2);
 
-    // The agent's next turn trips the Slice 2 "2 consecutive gate failures" handoff.
-    fx.mock.emit_stream(
-        "worker-1",
-        StreamEvent::Usage {
-            usage: small_usage(),
-        },
-    );
+    // The end of the agent's next turn trips the Slice 2 "2 consecutive gate failures" handoff.
+    fx.finish_turn("worker-1", false, Some(small_usage())).await;
     eventually("prompt for the respawned agent", || async {
         (fx.mock.prompts.read().await.len() == 3).then_some(())
     })
@@ -1164,7 +1195,7 @@ async fn handoff_after_repeated_failures_redelivers_the_diagnostic() {
     fx.stop().await;
 }
 
-fn small_usage() -> TokenUsage {
+pub(crate) fn small_usage() -> TokenUsage {
     TokenUsage {
         input_tokens: 10,
         output_tokens: 0,

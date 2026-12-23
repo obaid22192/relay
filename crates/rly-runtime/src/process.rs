@@ -401,4 +401,43 @@ Start-Sleep -Seconds 60
         assert!(!is_pid_alive(parent_pid));
         assert!(!is_pid_alive(gc_pid));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_process_group_kills_descendants_that_outlive_a_reaped_leader() {
+        // An ignored SIGTERM is inherited, so only SIGKILL ends the `sleep`.
+        let spec = CommandSpec {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "trap '' TERM; sleep 60 & echo GRANDCHILD_PID=$!".to_string(),
+            ],
+            cwd: std::env::temp_dir(),
+            env: BTreeMap::new(),
+        };
+
+        let mut child = ManagedChild::spawn(&spec).expect("spawn leader");
+        let mut stdout = child.take_stdout_reader().expect("stdout reader");
+        let line = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+            .await
+            .expect("timeout")
+            .expect("io")
+            .expect("line");
+        let gc_pid: u32 = line
+            .trim()
+            .strip_prefix("GRANDCHILD_PID=")
+            .expect("prefix")
+            .parse()
+            .expect("pid");
+        child.wait_blocking().expect("reap leader");
+        assert!(is_pid_alive(gc_pid));
+
+        child.terminate().expect("terminate process group");
+
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        while is_pid_alive(gc_pid) && Instant::now() < reap_deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!is_pid_alive(gc_pid));
+    }
 }

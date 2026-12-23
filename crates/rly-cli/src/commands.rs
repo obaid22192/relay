@@ -13,7 +13,7 @@ use rly_core::{
     AgentMessage, AgentRole, AlertsQuery, ApiComputeRequest, ApiHandoffRequest, BusMessagesQuery,
     BusSendRequest, CheckpointApiRequest, ComputeProfile, ContextPolicy, EffortLevel, GateRunOutcome, GateStatus,
     GitCliPlumbing, GitPlumbing, GovernanceMode, HandoffTrigger, HookPreEditRequest, HookPreEditResponse,
-    LeaseReleaseRequest, LeaseTouchRequest, LeasesQuery, PromoteCompiler, PromoteRequest,
+    LeaseReleaseRequest, LeaseTouchRequest, LeasesQuery, PromoteApiRequest, PromoteCompiler, PromoteRequest,
     PromoteResult, RelayConfig, Result, RlyError, ShadowGate, SpawnAgentRequest, SqliteStateStore,
     StateNode, StateStore, TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest,
     VerificationState, WorkspaceDriver, WorkspaceEnv, WorkspaceRecord, WorkspaceStatus,
@@ -26,6 +26,7 @@ use rly_mcp::{
     run_hook_pre_edit_request, run_mcp_stdio, safe_allow_response, workspace_from_file_path,
     DaemonHttpClient, HookStdinPayload, McpServerConfig,
 };
+use rly_runtime::permission_mode_args;
 
 use crate::cli::{
     AlertsArgs, AttachArgs, BusCommand, BusReadArgs, BusSendArgs, CheckpointArgs, Cli, Commands, ComputeArgs,
@@ -179,13 +180,18 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
         }
         Commands::Promote(args) => {
             require_initialized(&repo_root)?;
-            let store = Arc::new(SqliteStateStore::open(&relay_db_path(&repo_root))?);
-            let git: Arc<dyn GitPlumbing> = Arc::new(GitCliPlumbing::new(&repo_root)?);
-            let config = load_config(&repo_root)?;
-            let store_dyn: Arc<dyn StateStore> = store.clone();
-            let engine = ShadowGateEngine::new(&repo_root, store_dyn, git, config);
-
-            let result = promote_with(&args, store.as_ref(), &engine)?;
+            // A live daemon may be moving shadow-main, so it does the promote between gate runs.
+            let result = match DaemonHttpClient::connect_if_live(&repo_root).await? {
+                Some(client) => client.promote(&promote_request(&args)).await?,
+                None => {
+                    let store = Arc::new(SqliteStateStore::open(&relay_db_path(&repo_root))?);
+                    let git: Arc<dyn GitPlumbing> = Arc::new(GitCliPlumbing::new(&repo_root)?);
+                    let config = load_config(&repo_root)?;
+                    let store_dyn: Arc<dyn StateStore> = store.clone();
+                    let engine = ShadowGateEngine::new(&repo_root, store_dyn, git, config);
+                    promote_with(&args, store.as_ref(), &engine)?
+                }
+            };
             if json {
                 to_pretty_json(&result)
             } else {
@@ -575,6 +581,16 @@ pub fn log_with(args: &LogArgs, store: &dyn StateStore) -> Result<Vec<StateNode>
             store.list_state_nodes(Some(&ws.id))
         }
         None => store.list_state_nodes(None),
+    }
+}
+
+/// Daemon request equivalent to [`promote_with`].
+fn promote_request(args: &PromoteArgs) -> PromoteApiRequest {
+    PromoteApiRequest {
+        workspace: args.ws.clone(),
+        target_branch: args.branch.clone(),
+        team_blueprint: args.team.clone(),
+        commit_message: args.message.clone(),
     }
 }
 
@@ -1002,6 +1018,10 @@ async fn cmd_team_export(repo_root: &Path, args: &TeamExportArgs, json: bool) ->
 
 async fn cmd_run(repo_root: &Path, args: &RunArgs, json: bool) -> Result<String> {
     require_initialized(repo_root)?;
+    let extra_args = match &args.permission_mode {
+        Some(mode) => permission_mode_args(&args.cli, mode)?,
+        None => Vec::new(),
+    };
     let client = DaemonHttpClient::from_repo_root(repo_root)?;
 
     let name = args.name.clone().unwrap_or_else(|| {
@@ -1020,7 +1040,7 @@ async fn cmd_run(repo_root: &Path, args: &RunArgs, json: bool) -> Result<String>
             prompt: Some(args.prompt.clone()),
             workspace_name: None,
             cli_binary_override: None,
-            extra_args: Vec::new(),
+            extra_args,
             env: BTreeMap::new(),
             dry_run: args.dry_run,
         })
@@ -1858,7 +1878,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checkpoint_and_gate_use_the_live_daemon_and_fall_back_without_one() {
+    async fn checkpoint_gate_and_promote_use_the_live_daemon_and_fall_back_without_one() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         for args in [
@@ -1925,9 +1945,21 @@ mod tests {
         .await;
         let outcome: GateRunOutcome =
             serde_json::from_str(&rly(&["gate", "run"]).await.unwrap()).unwrap();
+        let unknown_live = rly(&["promote", "--ws", "nope"]).await;
+        let promoted = rly(&["promote", "--ws", "ws-a", "--branch", "release"]).await;
+        let promoted_again = rly(&["promote", "--branch", "release"]).await;
         daemon.shutdown().await.unwrap();
         integrated.expect("ready checkpoint should be gated by the daemon");
         assert!(outcome.processed.is_empty());
+        // Only the daemon's answer names its route.
+        let unknown_live = unknown_live.unwrap_err().to_string();
+        assert!(unknown_live.contains("/api/v1/promote"), "{unknown_live}");
+        assert!(unknown_live.contains("Workspace not found: nope"), "{unknown_live}");
+        let promoted: PromoteResult = serde_json::from_str(&promoted.unwrap()).unwrap();
+        assert_eq!(promoted.branch, "release");
+        assert_eq!(promoted.promoted_state_ids, std::slice::from_ref(&node.id));
+        let promoted_again = promoted_again.unwrap_err().to_string();
+        assert!(promoted_again.contains("Nothing to promote"), "{promoted_again}");
 
         let direct = checkpoint(true).await;
         assert_eq!(direct.parents, [node.id]);
@@ -1935,6 +1967,13 @@ mod tests {
             serde_json::from_str(&rly(&["gate", "run"]).await.unwrap()).unwrap();
         assert_eq!(outcome.processed.len(), 1);
         assert_eq!(outcome.processed[0].state_node_id, direct.id);
+        assert!(matches!(
+            rly(&["promote", "--ws", "nope"]).await,
+            Err(RlyError::WorkspaceNotFound(_))
+        ));
+        let promoted: PromoteResult =
+            serde_json::from_str(&rly(&["promote", "--branch", "release"]).await.unwrap()).unwrap();
+        assert_eq!(promoted.promoted_state_ids, [direct.id]);
     }
 
     #[test]

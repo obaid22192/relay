@@ -1,27 +1,185 @@
+//! Per-agent context/cost telemetry and the `ContextPolicy` handoffs derived from it.
+//!
+//! Utilization is the context gauge of the latest model call over the model's context window;
+//! billing counters only add up to session totals. Usage reported while a turn is running updates
+//! the numbers, but handoffs are decided when the turn ends.
+
 use std::sync::Arc;
 
 use rly_core::{
-    now_ms, AgentStatus, AgentTelemetry, ApprovalKind, ContextPolicy, DaemonEvent, GovernanceMode,
-    HandoffOutcome, HandoffRequest, HandoffTrigger, PendingApproval, Result, RlyError, StreamEvent,
-    TelemetryIngestRequest, TelemetryIngestResponse, TokenUsage,
+    now_ms, AgentStatus, AgentTelemetry, ApprovalKind, ComputeProfile, ContextPolicy, DaemonEvent,
+    GovernanceMode, HandoffOutcome, HandoffRequest, HandoffTrigger, PendingApproval, Result,
+    RlyError, StreamEvent, TelemetryConfig, TelemetryIngestRequest, TelemetryIngestResponse,
+    TokenUsage,
 };
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::leases::lock;
 use crate::selfheal;
-use crate::state::{DaemonState, DeferredApprovalAction};
+use crate::state::{AgentPolicyRecord, DaemonState, DeferredApprovalAction};
 
 const DEFAULT_WARN_AT: f32 = 0.75;
 const DEFAULT_COMPACT_AT: f32 = 0.85;
 const DEFAULT_STRATEGY: &str = "auto_handoff_respawn";
 const CONSECUTIVE_GATE_FAILURE_THRESHOLD: u32 = 2;
 
+/// What the daemon knows about the context window of an agent's current process.
+#[derive(Debug, Clone, Default)]
+pub struct SessionWindow {
+    pub pid: Option<u32>,
+    /// Whether the spawn or handoff that started the process has been booked. Its first events can
+    /// be faster.
+    pub registered: bool,
+    /// Exact model id; `ComputeProfile::model` may be an alias (`opus`) or `default`.
+    pub model: Option<String>,
+    /// Window size reported by the CLI, `0` until it reports one.
+    pub reported: u64,
+    /// Tokens billed to the agent's earlier processes, which its totals include.
+    pub billed_before: u64,
+}
+
+impl SessionWindow {
+    fn resolve(&self, config: &TelemetryConfig, compute: &ComputeProfile) -> u64 {
+        let reported = Some(self.reported);
+        let window = config.resolve_context_window(&compute.model, reported);
+        match &self.model {
+            Some(model) if window == config.default_context_window => {
+                config.resolve_context_window(model, reported)
+            }
+            _ => window,
+        }
+    }
+}
+
+/// Record what the process `pid` disclosed about its session.
+fn note_session(
+    state: &DaemonState,
+    tel: &mut AgentTelemetry,
+    pid: Option<u32>,
+    update: impl FnOnce(&mut SessionWindow),
+) {
+    let mut windows = lock(&state.session_windows);
+    let window = windows.entry(tel.agent_id.clone()).or_default();
+    if pid.is_some() && window.pid != pid {
+        *window = new_session(tel, pid);
+    }
+    update(window);
+}
+
+/// Book the start of `pid`, which replaces the agent's previous process.
+pub(crate) fn begin_session(state: &DaemonState, tel: &mut AgentTelemetry, pid: Option<u32>) {
+    {
+        let mut windows = lock(&state.session_windows);
+        let window = windows.entry(tel.agent_id.clone()).or_default();
+        if window.registered || pid.is_none() || window.pid != pid {
+            *window = new_session(tel, pid);
+        }
+        window.registered = true;
+    }
+    refresh_utilization(state, tel);
+}
+
+/// Nothing is in the context of a new process, but the agent's bill goes on.
+fn new_session(tel: &mut AgentTelemetry, pid: Option<u32>) -> SessionWindow {
+    tel.usage.context_used = 0;
+    tel.warn_triggered = false;
+    tel.compact_triggered = false;
+    SessionWindow {
+        pid,
+        billed_before: tel.usage.billed_tokens(),
+        ..SessionWindow::default()
+    }
+}
+
+/// Usage of an agent that has not reported any yet.
+pub(crate) fn fresh_usage(
+    state: &DaemonState,
+    agent_id: &str,
+    compute: &ComputeProfile,
+) -> TokenUsage {
+    TokenUsage {
+        context_window: session_window(state, agent_id).resolve(&state.config.telemetry, compute),
+        ..TokenUsage::default()
+    }
+}
+
+fn session_window(state: &DaemonState, agent_id: &str) -> SessionWindow {
+    let windows = lock(&state.session_windows);
+    windows.get(agent_id).cloned().unwrap_or_default()
+}
+
+/// Add newly reported usage: billing counters accumulate, utilization follows the context gauge.
+fn apply_usage(
+    state: &DaemonState,
+    tel: &mut AgentTelemetry,
+    pid: Option<u32>,
+    delta: &TokenUsage,
+) {
+    note_session(state, tel, pid, |window| {
+        if delta.context_window > 0 {
+            window.reported = delta.context_window;
+        }
+    });
+    tel.usage.accumulate(delta);
+    refresh_utilization(state, tel);
+}
+
+fn refresh_utilization(state: &DaemonState, tel: &mut AgentTelemetry) {
+    let session = session_window(state, &tel.agent_id);
+    tel.usage.context_window = session.resolve(&state.config.telemetry, &tel.compute);
+    // Without a gauge, what was billed stands in for it: to this process, not to earlier ones.
+    let context_used = match tel.usage.context_used {
+        0 => tel
+            .usage
+            .billed_tokens()
+            .saturating_sub(session.billed_before),
+        gauge => gauge,
+    };
+    tel.utilization = TokenUsage {
+        context_used,
+        context_window: tel.usage.context_window,
+        ..TokenUsage::default()
+    }
+    .utilization();
+}
+
+/// Add the last usage of a replaced process to the agent's bill. Its context is gone.
+async fn book_late_usage(state: &DaemonState, agent_id: &str, usage: &TokenUsage) {
+    let mut tel_map = state.telemetry.write().await;
+    let Some(tel) = tel_map.get_mut(agent_id) else {
+        return;
+    };
+    let billing = TokenUsage {
+        context_used: 0,
+        context_window: 0,
+        ..usage.clone()
+    };
+    tel.usage.accumulate(&billing);
+    if let Some(window) = lock(&state.session_windows).get_mut(agent_id) {
+        window.billed_before = window.billed_before.saturating_add(billing.billed_tokens());
+    }
+    tel.updated_at_ms = now_ms();
+    state.broadcast(DaemonEvent::TelemetryUpdate {
+        telemetry: tel.clone(),
+    });
+}
+
+/// A runtime event and the process it came from.
+struct Observed {
+    agent_id: String,
+    /// The agent's pid when the event arrived.
+    pid: Option<u32>,
+    event: StreamEvent,
+}
+
 /// Spawn the background task that listens to `RuntimeManager::subscribe()`, updates per-agent
 /// `AgentTelemetry`, broadcasts `DaemonEvent::AgentStream` & `TelemetryUpdate`, and evaluates
 /// context/error-loop policies automatically.
 pub fn spawn_stream_listener(state: Arc<DaemonState>) -> JoinHandle<()> {
-    let mut stream_rx = state.runtime.subscribe();
+    let mut events = observe_runtime(&state);
     let mut shutdown_rx = state.shutdown_tx.subscribe();
 
     tokio::spawn(async move {
@@ -33,32 +191,81 @@ pub fn spawn_stream_listener(state: Arc<DaemonState>) -> JoinHandle<()> {
                         break;
                     }
                 }
-                recv = stream_rx.recv() => {
-                    match recv {
-                        Ok((agent_id, event)) => {
-                            handle_stream_event(&state, &agent_id, event).await;
-                        }
-                        Err(RecvError::Lagged(skipped)) => {
-                            warn!(skipped, "daemon stream listener lagged behind runtime events");
-                        }
-                        Err(RecvError::Closed) => {
-                            debug!("runtime stream channel closed");
-                            break;
-                        }
-                    }
+                observed = events.recv() => {
+                    let Some(observed) = observed else {
+                        debug!("runtime stream channel closed");
+                        break;
+                    };
+                    handle_stream_event(&state, observed).await;
                 }
             }
         }
     })
 }
 
-async fn handle_stream_event(state: &Arc<DaemonState>, agent_id: &str, event: StreamEvent) {
-    state.broadcast(DaemonEvent::AgentStream {
-        agent_id: agent_id.to_string(),
-        stream: event.clone(),
-    });
+/// Empty the runtime's bounded channel independently of how long the daemon takes to react (a
+/// handoff takes seconds), and note each event's process while that is still known.
+fn observe_runtime(state: &DaemonState) -> UnboundedReceiver<Observed> {
+    let mut stream_rx = state.runtime.subscribe();
+    let runtime = state.runtime.clone();
+    let (observed_tx, observed_rx) = unbounded_channel();
 
-    let mut should_evaluate_policy = false;
+    tokio::spawn(async move {
+        loop {
+            let received = tokio::select! {
+                _ = observed_tx.closed() => break,
+                received = stream_rx.recv() => received,
+            };
+            match received {
+                Ok((agent_id, event)) => {
+                    let pid = runtime.get_agent(&agent_id).await.and_then(|a| a.pid);
+                    let _ = observed_tx.send(Observed {
+                        agent_id,
+                        pid,
+                        event,
+                    });
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!(
+                        skipped,
+                        "daemon stream listener lagged behind runtime events"
+                    );
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+    observed_rx
+}
+
+/// Whether the event's process has been replaced since (handoff, respawn). Its last words say
+/// nothing about its successor: a stale gauge would hand the fresh process off right away.
+async fn is_from_replaced_process(state: &DaemonState, observed: &Observed) -> bool {
+    let current = state.runtime.get_agent(&observed.agent_id).await;
+    matches!(
+        (observed.pid, current.and_then(|a| a.pid)),
+        (Some(then), Some(now)) if then != now
+    )
+}
+
+async fn handle_stream_event(state: &Arc<DaemonState>, observed: Observed) {
+    state.broadcast(DaemonEvent::AgentStream {
+        agent_id: observed.agent_id.clone(),
+        stream: observed.event.clone(),
+    });
+    if is_from_replaced_process(state, &observed).await {
+        debug!(agent_id = %observed.agent_id, "event of a replaced process");
+        if let StreamEvent::Usage { usage }
+        | StreamEvent::TurnComplete {
+            usage: Some(usage), ..
+        } = &observed.event
+        {
+            book_late_usage(state, &observed.agent_id, usage).await;
+        }
+        return;
+    }
+    let (agent_id, pid, event) = (observed.agent_id.as_str(), observed.pid, observed.event);
+
     let updated_telemetry = {
         if !state.telemetry.read().await.contains_key(agent_id) {
             let info = state.runtime.get_agent(agent_id).await;
@@ -72,19 +279,9 @@ async fn handle_stream_event(state: &Arc<DaemonState>, agent_id: &str, event: St
                 .await
                 .entry(agent_id.to_string())
                 .or_insert_with(|| AgentTelemetry {
-                    agent_id: agent_id.to_string(),
-                    workspace_id: ws_id,
-                    compute,
-                    status: AgentStatus::Running,
                     session_id,
                     pid,
-                    usage: TokenUsage::default(),
-                    utilization: 0.0,
-                    consecutive_gate_failures: 0,
-                    handoff_count: 0,
-                    warn_triggered: false,
-                    compact_triggered: false,
-                    updated_at_ms: now_ms(),
+                    ..state.new_telemetry(agent_id, ws_id, compute)
                 });
         }
 
@@ -93,16 +290,22 @@ async fn handle_stream_event(state: &Arc<DaemonState>, agent_id: &str, event: St
 
         let mut changed = false;
         match &event {
-            StreamEvent::SessionInit { session_id, .. } => {
+            StreamEvent::SessionInit {
+                session_id, model, ..
+            } => {
                 entry.session_id = Some(session_id.clone());
                 entry.status = AgentStatus::Running;
+                if let Some(model) = model {
+                    note_session(state, entry, pid, |window| {
+                        window.model = Some(model.clone());
+                    });
+                    refresh_utilization(state, entry);
+                }
                 changed = true;
             }
             StreamEvent::Usage { usage } => {
-                entry.usage.accumulate(usage);
-                entry.utilization = entry.usage.utilization();
+                apply_usage(state, entry, pid, usage);
                 changed = true;
-                should_evaluate_policy = true;
             }
             StreamEvent::TurnComplete {
                 session_id,
@@ -114,9 +317,7 @@ async fn handle_stream_event(state: &Arc<DaemonState>, agent_id: &str, event: St
                     entry.session_id = Some(sid.clone());
                 }
                 if let Some(delta) = usage {
-                    entry.usage.accumulate(delta);
-                    entry.utilization = entry.usage.utilization();
-                    should_evaluate_policy = true;
+                    apply_usage(state, entry, pid, delta);
                 }
                 entry.status = if *is_error {
                     AgentStatus::Failed
@@ -163,10 +364,18 @@ async fn handle_stream_event(state: &Arc<DaemonState>, agent_id: &str, event: St
         selfheal::checkpoint_finished_turn(state, agent_id).await;
     }
 
-    if should_evaluate_policy {
-        if let Err(err) = evaluate_policy_and_act(state, agent_id, None).await {
-            warn!(agent_id, error = %err, "automatic policy evaluation failed");
+    match event {
+        // Mid-turn: a handoff now would kill the agent in the middle of its work.
+        StreamEvent::Usage { .. } => {
+            let policy = policy_record(state, agent_id).await;
+            check_thresholds(state, agent_id, &context_policy(&policy)).await;
         }
+        StreamEvent::TurnComplete { .. } => {
+            if let Err(err) = evaluate_policy_and_act(state, agent_id, None).await {
+                warn!(agent_id, error = %err, "automatic policy evaluation failed");
+            }
+        }
+        _ => {}
     }
 }
 
@@ -186,9 +395,8 @@ pub async fn ingest_telemetry(
             .get_mut(agent_id)
             .ok_or_else(|| RlyError::AgentNotFound(agent_id.to_string()))?;
 
-        if let Some(delta) = req.usage {
-            tel.usage.accumulate(&delta);
-            tel.utilization = tel.usage.utilization();
+        if let Some(delta) = &req.usage {
+            apply_usage(state, tel, tel.pid, delta);
         }
         if let Some(failed) = req.gate_failed {
             if failed {
@@ -201,9 +409,7 @@ pub async fn ingest_telemetry(
         tel.clone()
     };
 
-    state.broadcast(DaemonEvent::TelemetryUpdate {
-        telemetry: updated,
-    });
+    state.broadcast(DaemonEvent::TelemetryUpdate { telemetry: updated });
 
     let (handoff, pending_approval) = evaluate_policy_and_act(state, agent_id, req.summary).await?;
 
@@ -231,25 +437,55 @@ async fn ensure_agent_telemetry_exists(state: &DaemonState, agent_id: &str) -> R
         return Ok(());
     }
     if let Some(ws) = state.store.get_workspace(agent_id)? {
-        let tel = AgentTelemetry {
-            agent_id: agent_id.to_string(),
-            workspace_id: ws.id,
-            compute: ws.compute,
-            status: AgentStatus::Running,
-            session_id: None,
-            pid: None,
-            usage: TokenUsage::default(),
-            utilization: 0.0,
-            consecutive_gate_failures: 0,
-            handoff_count: 0,
-            warn_triggered: false,
-            compact_triggered: false,
-            updated_at_ms: now_ms(),
-        };
-        state.telemetry.write().await.insert(agent_id.to_string(), tel);
+        let tel = state.new_telemetry(agent_id, ws.id, ws.compute);
+        state
+            .telemetry
+            .write()
+            .await
+            .insert(agent_id.to_string(), tel);
         return Ok(());
     }
     Err(RlyError::AgentNotFound(agent_id.to_string()))
+}
+
+async fn policy_record(state: &DaemonState, agent_id: &str) -> AgentPolicyRecord {
+    let policies = state.agent_policies.read().await;
+    policies.get(agent_id).cloned().unwrap_or_default()
+}
+
+fn context_policy(record: &AgentPolicyRecord) -> ContextPolicy {
+    record.context_policy.clone().unwrap_or(ContextPolicy {
+        warn_at: DEFAULT_WARN_AT,
+        compact_at: DEFAULT_COMPACT_AT,
+        strategy: DEFAULT_STRATEGY.to_string(),
+    })
+}
+
+/// Bring `warn_triggered`/`compact_triggered` in line with the current utilization, which also
+/// drops when the CLI compacts its own context. Returns the up-to-date telemetry.
+async fn check_thresholds(
+    state: &DaemonState,
+    agent_id: &str,
+    policy: &ContextPolicy,
+) -> Option<AgentTelemetry> {
+    let mut tel_map = state.telemetry.write().await;
+    let tel = tel_map.get_mut(agent_id)?;
+
+    // Compared as `f32`, the policy's precision: 85% of a window does reach `compact_at = 0.85`.
+    let utilization = tel.utilization as f32;
+    let (warn, compact) = (
+        utilization >= policy.warn_at,
+        utilization >= policy.compact_at,
+    );
+    if (tel.warn_triggered, tel.compact_triggered) != (warn, compact) {
+        tel.warn_triggered = warn;
+        tel.compact_triggered = compact;
+        tel.updated_at_ms = now_ms();
+        state.broadcast(DaemonEvent::TelemetryUpdate {
+            telemetry: tel.clone(),
+        });
+    }
+    Some(tel.clone())
 }
 
 async fn evaluate_policy_and_act(
@@ -257,72 +493,34 @@ async fn evaluate_policy_and_act(
     agent_id: &str,
     summary: Option<String>,
 ) -> Result<(Option<HandoffOutcome>, Option<PendingApproval>)> {
-    let policy_record = state
-        .agent_policies
-        .read()
-        .await
-        .get(agent_id)
-        .cloned()
-        .unwrap_or_default();
-
-    let policy = policy_record.context_policy.unwrap_or(ContextPolicy {
-        warn_at: DEFAULT_WARN_AT,
-        compact_at: DEFAULT_COMPACT_AT,
-        strategy: DEFAULT_STRATEGY.to_string(),
-    });
-
-    let (trigger, workspace_id, reason, telemetry_changed) = {
-        let mut tel_map = state.telemetry.write().await;
-        let Some(tel) = tel_map.get_mut(agent_id) else {
-            return Ok((None, None));
-        };
-
-        let mut changed = false;
-        if tel.utilization >= policy.warn_at as f64 && !tel.warn_triggered {
-            tel.warn_triggered = true;
-            changed = true;
-        }
-
-        let trigger = if tel.utilization >= policy.compact_at as f64 {
-            if !tel.compact_triggered {
-                tel.compact_triggered = true;
-                changed = true;
-            }
-            Some((
-                HandoffTrigger::ContextThreshold,
-                format!(
-                    "Context utilization {:.1}% reached compact_at threshold {:.1}%",
-                    tel.utilization * 100.0,
-                    policy.compact_at * 100.0
-                ),
-            ))
-        } else if tel.consecutive_gate_failures >= CONSECUTIVE_GATE_FAILURE_THRESHOLD {
-            Some((
-                HandoffTrigger::ConsecutiveGateFailures,
-                format!(
-                    "Agent reached {} consecutive Shadow Gate failures",
-                    tel.consecutive_gate_failures
-                ),
-            ))
-        } else {
-            None
-        };
-
-        if changed {
-            tel.updated_at_ms = now_ms();
-        }
-        let ws_id = tel.workspace_id.clone();
-        let snap = if changed { Some(tel.clone()) } else { None };
-        (trigger, ws_id, snap, changed)
+    // A respawn now would outlive the daemon.
+    if state.is_shutting_down() {
+        return Ok((None, None));
+    }
+    let policy_record = policy_record(state, agent_id).await;
+    let policy = context_policy(&policy_record);
+    let Some(tel) = check_thresholds(state, agent_id, &policy).await else {
+        return Ok((None, None));
     };
 
-    if telemetry_changed {
-        if let Some(tel) = reason {
-            state.broadcast(DaemonEvent::TelemetryUpdate { telemetry: tel });
-        }
-    }
-
-    let Some((trigger_kind, trigger_reason)) = trigger else {
+    let (trigger_kind, trigger_reason) = if tel.compact_triggered {
+        (
+            HandoffTrigger::ContextThreshold,
+            format!(
+                "Context utilization {:.1}% reached compact_at threshold {:.1}%",
+                tel.utilization * 100.0,
+                policy.compact_at * 100.0
+            ),
+        )
+    } else if tel.consecutive_gate_failures >= CONSECUTIVE_GATE_FAILURE_THRESHOLD {
+        (
+            HandoffTrigger::ConsecutiveGateFailures,
+            format!(
+                "Agent reached {} consecutive Shadow Gate failures",
+                tel.consecutive_gate_failures
+            ),
+        )
+    } else {
         return Ok((None, None));
     };
 
@@ -333,7 +531,7 @@ async fn evaluate_policy_and_act(
 
     let handoff_req = HandoffRequest {
         agent_id: agent_id.to_string(),
-        workspace_id,
+        workspace_id: tel.workspace_id,
         trigger: trigger_kind,
         pinned_objective: policy_record.pinned_objective,
         summary: summary.or_else(|| Some(trigger_reason.clone())),

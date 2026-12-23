@@ -53,6 +53,11 @@ pub const ROUTE_ALERTS: &str = "/api/v1/alerts";
 /// `GET` → [`SelfHealResponse`]: closed-loop self-heal state per agent.
 pub const ROUTE_GATE_HEAL: &str = "/api/v1/gate/heal";
 
+/// `POST` [`PromoteApiRequest`] → `PromoteResult`: compile verified states into a Git commit.
+pub const ROUTE_PROMOTE: &str = "/api/v1/promote";
+/// JSON-RPC 2.0 mirror of [`ROUTE_PROMOTE`] (same params and result).
+pub const RPC_PROMOTE: &str = "promote";
+
 /// JSON-RPC 2.0 method names mirroring the Slice 3 REST routes on `POST /rpc`.
 pub const RPC_LEASES_LIST: &str = "leases.list";
 pub const RPC_LEASES_TOUCH: &str = "leases.touch";
@@ -540,4 +545,18 @@ pub struct SelfHealResponse {
     pub self_heal: bool,
     pub max_attempts: u32,
     pub agents: Vec<SelfHealStatus>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromoteApiRequest {
+    /// Workspace id or name; every workspace when omitted. Unknown workspaces are a 404.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Defaults to `[git] default_branch`, else the checked-out branch.
+    #[serde(default)]
+    pub target_branch: Option<String>,
+    #[serde(default)]
+    pub team_blueprint: Option<String>,
+    #[serde(default)]
+    pub commit_message: Option<String>,
 }

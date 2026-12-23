@@ -450,3 +450,169 @@ fn file_creation_deletion_and_three_tier_collision_ordering() {
     assert_eq!(deleted.len(), 1);
     assert_eq!(deleted[0].symbol_name, "Legacy");
 }
+
+#[test]
+fn soft_leases_detect_collisions_through_ts_index_barrel_and_aliased_exports() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    let session_base = "function makeSession() { return 1; }\nexport { makeSession as UserSession };\n";
+    let session_mod = "function makeSession() { return 2; }\nexport { makeSession as UserSession };\n";
+    let barrel_src = "export { UserSession as AuthSession } from './session';\n";
+    let checkout_src = "import { AuthSession } from './auth';\nexport const run = () => AuthSession();\n";
+
+    write_file(root, "src/auth/session.ts", session_mod);
+    write_file(root, "src/auth/index.ts", barrel_src);
+    write_file(root, "src/checkout.ts", checkout_src);
+
+    let store = Arc::new(SqliteStateStore::open_in_memory().unwrap());
+    let engine = SoftLeaseEngine::new(store);
+    let ws_auth = make_workspace("ws-auth", "worker-auth", root.to_path_buf());
+
+    let leases = engine
+        .record_file_change(
+            &ws_auth,
+            "src/auth/session.ts",
+            Some(session_base),
+            Some(session_mod),
+        )
+        .unwrap();
+    assert!(leases.iter().any(|l| l.symbol_name == "UserSession"));
+
+    let collisions = engine
+        .check_edit("worker-checkout", root, "src/checkout.ts", &[])
+        .unwrap();
+    assert_eq!(collisions.len(), 1);
+    assert_eq!(collisions[0].kind, LeaseCollisionKind::ImportCoupled);
+    assert_eq!(collisions[0].lease.symbol_name, "UserSession");
+    assert_eq!(collisions[0].lease.file_path, "src/auth/session.ts");
+}
+
+#[test]
+fn soft_leases_handle_bom_crlf_oversized_python_parent_and_go_test_coupling() {
+    use crate::MAX_INDEXED_FILE_BYTES;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let store = Arc::new(SqliteStateStore::open_in_memory().unwrap());
+    let engine = SoftLeaseEngine::new(store);
+    let ws_a = make_workspace("ws-a", "worker-a", root.to_path_buf());
+
+    // 1. UTF-8 BOM + CRLF: editing only the second symbol leases only the second symbol.
+    let base_bom = "\u{FEFF}pub fn keep() -> i32 { 1 }\r\npub fn edit() -> i32 { 2 }\r\n";
+    let curr_bom = "\u{FEFF}pub fn keep() -> i32 { 1 }\r\npub fn edit() -> i32 { 9 }\r\n";
+    let bom_leases = engine
+        .record_file_change(&ws_a, "src/bom.rs", Some(base_bom), Some(curr_bom))
+        .unwrap();
+    assert_eq!(bom_leases.len(), 1);
+    assert_eq!(bom_leases[0].symbol_name, "edit");
+
+    // 2. Oversized (> 4 MiB) source falls back to whole-file `*` lease without blowing up.
+    let big_base = format!("pub fn f() {{}}\n// {}", "a".repeat(MAX_INDEXED_FILE_BYTES as usize));
+    let big_curr = format!("pub fn f() {{}}\n// {}", "b".repeat(MAX_INDEXED_FILE_BYTES as usize));
+    let big_leases = engine
+        .record_file_change(&ws_a, "src/big.rs", Some(&big_base), Some(&big_curr))
+        .unwrap();
+    assert_eq!(big_leases.len(), 1);
+    assert_eq!(big_leases[0].symbol_name, FILE_LEASE_SYMBOL);
+
+    // 3. Python `from ..models import UserSession` triggers ImportCoupled collision.
+    write_file(root, "pkg/models.py", "class UserSession:\n    x = 2\n");
+    write_file(
+        root,
+        "pkg/sub/worker.py",
+        "from ..models import UserSession\ndef run():\n    return UserSession\n",
+    );
+    engine
+        .record_file_change(
+            &ws_a,
+            "pkg/models.py",
+            Some("class UserSession:\n    x = 1\n"),
+            Some("class UserSession:\n    x = 2\n"),
+        )
+        .unwrap();
+    let py_hits = engine
+        .check_edit("worker-b", root, "pkg/sub/worker.py", &[])
+        .unwrap();
+    assert_eq!(py_hits.len(), 1);
+    assert_eq!(py_hits[0].kind, LeaseCollisionKind::ImportCoupled);
+    assert_eq!(py_hits[0].lease.symbol_name, "UserSession");
+
+    // 4. Go `_test.go` importing package under test collides when package file is leased.
+    write_file(root, "go.mod", "module example.com/testapp\n\ngo 1.22\n");
+    write_file(root, "auth/session.go", "package auth\ntype Session struct{ V int }\n");
+    write_file(
+        root,
+        "auth/session_test.go",
+        "package auth_test\nimport \"example.com/testapp/auth\"\nfunc TestS() { _ = auth.Session{} }\n",
+    );
+    engine
+        .record_file_change(
+            &ws_a,
+            "auth/session.go",
+            Some("package auth\ntype Session struct{ V string }\n"),
+            Some("package auth\ntype Session struct{ V int }\n"),
+        )
+        .unwrap();
+    let go_hits = engine
+        .check_edit("worker-b", root, "auth/session_test.go", &[])
+        .unwrap();
+    assert_eq!(go_hits.len(), 1);
+    assert_eq!(go_hits[0].kind, LeaseCollisionKind::ImportCoupled);
+    assert_eq!(go_hits[0].lease.symbol_name, "Session");
+}
+
+#[test]
+fn soft_leases_match_case_folded_paths_on_case_insensitive_fs() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "src/Auth/Session.ts",
+        "export interface UserSession { id: string; role: string; }\n",
+    );
+    write_file(
+        root,
+        "src/checkout.ts",
+        "import { UserSession } from './auth/session';\nexport const fn1 = (s: UserSession) => s.id;\n",
+    );
+
+    if !root.join("src/auth/session.ts").is_file() {
+        // Case-sensitive filesystem: mismatched case must not collide.
+        return;
+    }
+
+    let store = Arc::new(SqliteStateStore::open_in_memory().unwrap());
+    let engine = SoftLeaseEngine::new(store);
+    let ws_a = make_workspace("ws-a", "worker-a", root.to_path_buf());
+
+    engine
+        .record_file_change(
+            &ws_a,
+            "src/Auth/Session.ts",
+            Some("export interface UserSession { id: string; }\n"),
+            Some("export interface UserSession { id: string; role: string; }\n"),
+        )
+        .unwrap();
+
+    // Direct/SameFile edit queried with lowercase path collides with `src/Auth/Session.ts`.
+    let direct = engine
+        .check_edit(
+            "worker-b",
+            root,
+            "src/auth/session.ts",
+            &["UserSession".to_string()],
+        )
+        .unwrap();
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0].kind, LeaseCollisionKind::DirectSymbol);
+
+    // ImportCoupled through lowercase import `./auth/session` resolves to `src/Auth/Session.ts`.
+    let coupled = engine
+        .check_edit("worker-b", root, "src/checkout.ts", &[])
+        .unwrap();
+    assert_eq!(coupled.len(), 1);
+    assert_eq!(coupled[0].kind, LeaseCollisionKind::ImportCoupled);
+    assert_eq!(coupled[0].lease.symbol_name, "UserSession");
+}

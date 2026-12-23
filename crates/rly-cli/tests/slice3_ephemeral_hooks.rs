@@ -22,7 +22,12 @@ fn collect_hook_commands(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::Object(map) => {
             if let Some(cmd) = map.get("command").and_then(Value::as_str) {
-                out.push(cmd.to_string());
+                if let Some(args) = map.get("args").and_then(Value::as_array) {
+                    let arg_strs: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+                    out.push(format!("{cmd} {}", arg_strs.join(" ")));
+                } else {
+                    out.push(cmd.to_string());
+                }
             }
             for v in map.values() {
                 collect_hook_commands(v, out);
@@ -427,4 +432,55 @@ async fn mock_cli_spawned_via_rlyd_receives_ephemeral_settings_with_hooks() {
         "orphan mock processes still alive after shutdown: {:?}",
         pids.into_iter().filter(|&p| is_pid_alive(p)).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn claude_ephemeral_hooks_use_args_vector_form_when_values_contain_spaces() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo_with_space = temp.path().join("my relay repo");
+    fs::create_dir_all(&repo_with_space).expect("create repo dir with space");
+
+    let cfg = SpawnConfig {
+        agent_id: "worker claude".to_string(),
+        workspace_id: "ws claude".to_string(),
+        workspace_path: repo_with_space.join(".relay/workspaces/ws claude"),
+        role: AgentRole::Worker,
+        compute: ComputeProfile {
+            cli: "claude".to_string(),
+            model: "sonnet".to_string(),
+            effort: EffortLevel::Medium,
+        },
+        mode: AdapterMode::StructuredStream,
+        initial_prompt: None,
+        append_system_prompt: None,
+        mcp_config_path: None,
+        settings_path: None,
+        json_schema: None,
+        resume_session_id: None,
+        agy_mode: None,
+        env: BTreeMap::new(),
+        cli_binary_override: None,
+        extra_args: Vec::new(),
+    };
+
+    let files =
+        materialize_ephemeral_configs(&repo_with_space, &cfg).expect("materialize claude configs");
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(&files.settings_path).expect("read settings"),
+    )
+    .expect("parse settings");
+
+    // Both PreToolUse and PostToolUse must use the shell-free `args` array form!
+    for event in ["PreToolUse", "PostToolUse"] {
+        let hook = &settings["hooks"][event][0]["hooks"][0];
+        let args = hook["args"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected `args` array on {event} hook: {hook}"));
+        let arg_strs: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+        assert!(
+            arg_strs.contains(&"worker claude") && arg_strs.contains(&"ws claude"),
+            "expected agent/workspace in args vector for {event}: {arg_strs:?}"
+        );
+    }
+    assert_claude_settings_has_hooks(&settings, "worker claude", "ws claude");
 }

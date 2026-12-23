@@ -20,6 +20,9 @@ use rly_core::{
 };
 use tree_sitter::{Language, Node, Parser};
 
+/// Maximum file size indexed by Tree-sitter (4 MiB — matches the daemon's `MAX_LEASED_FILE_BYTES`).
+pub const MAX_INDEXED_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 const SKIP_DIRS: &[&str] = &[
     ".git",
     ".relay",
@@ -30,6 +33,17 @@ const SKIP_DIRS: &[&str] = &[
     "build",
     "__pycache__",
 ];
+
+/// Strip a leading UTF-8 BOM (`\u{FEFF}`) if present so grammars parse from the first token.
+pub(crate) fn strip_utf8_bom(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
+}
+
+/// Resolve the actual on-disk casing of `rel_path` under `root` when the file exists on disk
+/// (important on case-insensitive filesystems such as Windows NTFS and macOS APFS).
+pub(crate) fn canonicalize_existing_rel(root: &Path, rel_path: &str) -> Option<String> {
+    resolve::existing_rel_file(root, rel_path)
+}
 
 /// Stateless Tree-sitter implementation of [`SymbolIndexer`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -49,6 +63,17 @@ impl SymbolIndexer for TreeSitterIndexer {
                 "unsupported source language for `{norm_path}`"
             ))
         })?;
+
+        if source.len() as u64 > MAX_INDEXED_FILE_BYTES {
+            return Ok(FileIndex {
+                file_path: norm_path,
+                language,
+                symbols: Vec::new(),
+                imports: Vec::new(),
+            });
+        }
+
+        let source = strip_utf8_bom(source);
 
         let mut parser = Parser::new();
         let ts_lang = ts_language(language);
@@ -90,19 +115,31 @@ impl SymbolIndexer for TreeSitterIndexer {
         if norm_path.is_empty() || SourceLanguage::from_path(&norm_path).is_none() {
             return Ok(None);
         }
+        let Some(clean_path) = resolve::clean_rel_path(&norm_path) else {
+            return Ok(None);
+        };
 
-        let full_path = root.join(&norm_path);
-        let bytes = match fs::read(&full_path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) if full_path.is_dir() => {
-                let _ = err;
+        let full_path = resolve::join_rel(root, &clean_path);
+        let meta = match fs::metadata(&full_path) {
+            Ok(meta) => meta,
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 return Ok(None);
             }
             Err(err) => return Err(err.into()),
         };
+        if !meta.is_file() || meta.len() > MAX_INDEXED_FILE_BYTES {
+            return Ok(None);
+        }
+
+        let canonical_rel =
+            resolve::canonicalize_rel_casing(root, &clean_path).unwrap_or(clean_path);
+        let bytes = match fs::read(&full_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
         let source = String::from_utf8_lossy(&bytes);
-        let mut index = self.index_source(&norm_path, &source)?;
+        let mut index = self.index_source(&canonical_rel, &source)?;
         resolve::resolve_imports(root, &mut index);
         Ok(Some(index))
     }
@@ -136,7 +173,7 @@ fn walk_workspace(
         let ft = entry.file_type()?;
 
         if ft.is_dir() {
-            if SKIP_DIRS.contains(&name_str.as_ref()) {
+            if is_skip_dir(&name_str) {
                 continue;
             }
             walk_workspace(indexer, root, &entry.path(), out)?;
@@ -158,7 +195,17 @@ fn walk_workspace(
     Ok(())
 }
 
-fn ts_language(lang: SourceLanguage) -> Language {
+fn is_skip_dir(name: &str) -> bool {
+    SKIP_DIRS.iter().any(|ignored| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(ignored)
+        } else {
+            name == *ignored
+        }
+    })
+}
+
+pub(crate) fn ts_language(lang: SourceLanguage) -> Language {
     match lang {
         SourceLanguage::Rust => tree_sitter_rust::LANGUAGE.into(),
         SourceLanguage::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),

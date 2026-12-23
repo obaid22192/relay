@@ -395,6 +395,13 @@ pub struct RunArgs {
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
+    /// Permission mode for this agent. Relay never sets one by itself.
+    ///
+    /// Without it a headless `claude` agent cannot edit files, because nobody is there to approve
+    /// the edit. `accept-edits` lets it edit its workspace.
+    #[arg(long, value_name = "MODE", value_parser = ["accept-edits", "auto", "plan"])]
+    pub permission_mode: Option<String>,
+
     /// Register workspace and agent without spawning the external CLI process.
     #[arg(long)]
     pub dry_run: bool,
@@ -544,6 +551,12 @@ pub struct HookArgs {
 #[derive(Debug, Subcommand)]
 pub enum HookCommand {
     /// Query `rlyd` for soft-lease collisions, `#ast-alerts` and `#team-decisions` before an edit.
+    ///
+    /// By default a collision only warns: the edit goes ahead, and the model reads the alert
+    /// together with the edit's result, not before it. Set `[semantic] block_on_collision = true`
+    /// in relay.toml to block the edit instead; the model then gets the alert as the reason.
+    ///
+    /// Without a running `rlyd` the edit is always allowed.
     PreEdit(HookEditArgs),
 
     /// Refresh soft leases for a file that was just edited (silent; always succeeds).
@@ -1168,6 +1181,34 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_takes_an_opt_in_permission_mode() {
+        let mode = |args: &[&str]| match parse(args) {
+            Commands::Run(run) => run.permission_mode,
+            other => panic!("unexpected command {other:?}"),
+        };
+        assert_eq!(mode(&["rly", "run", "--cli", "claude", "x"]), None);
+        let with_mode = |mode| ["rly", "run", "--cli", "claude", "--permission-mode", mode, "x"];
+        assert_eq!(mode(&with_mode("accept-edits")).as_deref(), Some("accept-edits"));
+        assert!(Cli::try_parse_from(with_mode("bypassPermissions")).is_err());
+
+        let help = Cli::try_parse_from(["rly", "run", "--help"])
+            .unwrap_err()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("a headless `claude` agent cannot edit files"), "{help}");
+    }
+
+    #[test]
+    fn pre_edit_help_explains_warn_and_block_modes() {
+        let help = Cli::try_parse_from(["rly", "hook", "pre-edit", "--help"])
+            .unwrap_err()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("together with the edit's result"), "{help}");
+        assert!(help.contains("block_on_collision = true"), "{help}");
     }
 
     fn parse(args: &[&str]) -> Commands {

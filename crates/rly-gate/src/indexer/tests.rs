@@ -797,3 +797,666 @@ func (c *Cache[T]) Get(key string) T {
     assert_eq!(find_sym(&go.symbols, "Cache.Get").kind, SymbolKind::Method);
     assert!(find_sym(&go.symbols, "Cache.Get").exported);
 }
+
+// ---------------------------------------------------------------------------
+// Wave 4 Hardening Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn utf8_bom_is_stripped_across_all_languages_and_go_mod() {
+    let idx = TreeSitterIndexer::new();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    let rs_plain = "pub fn bom_rust() -> i32 { 1 }\n";
+    let rs_bom = format!("\u{FEFF}{rs_plain}");
+    let i_plain = idx.index_source("src/lib.rs", rs_plain).unwrap();
+    let i_bom = idx.index_source("src/lib.rs", &rs_bom).unwrap();
+    assert_eq!(
+        find_sym(&i_bom.symbols, "bom_rust").content_hash,
+        find_sym(&i_plain.symbols, "bom_rust").content_hash
+    );
+    assert_eq!(find_sym(&i_bom.symbols, "bom_rust").start_line, 1);
+    assert!(find_sym(&i_bom.symbols, "bom_rust").exported);
+
+    // Write actual raw UTF-8 BOM bytes (EF BB BF) to disk for all 5 languages + go.mod.
+    let write_bom = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(body.as_bytes());
+        fs::write(full, bytes).unwrap();
+    };
+
+    write_bom("src/bom.rs", "use crate::other::Item;\npub struct BomRs;\n");
+    write_bom(
+        "src/bom.ts",
+        "import { Foo } from './dep';\nexport function bomTs() { return 1; }\n",
+    );
+    write_bom(
+        "src/bom.js",
+        "const { x } = require('./dep');\nexport const bomJs = () => x;\n",
+    );
+    write_bom(
+        "src/bom.py",
+        "from .dep import Thing\ndef bom_py():\n    return 1\n",
+    );
+    write_bom(
+        "go.mod",
+        "module example.com/bommod\n\ngo 1.22\n",
+    );
+    write_bom(
+        "pkg/dep/dep.go",
+        "package dep\nfunc DepFn() {}\n",
+    );
+    write_bom(
+        "pkg/main.go",
+        "package main\nimport \"example.com/bommod/pkg/dep\"\nfunc BomGo() {}\n",
+    );
+
+    let rs_f = idx.index_file(root, "src/bom.rs").unwrap().unwrap();
+    assert!(find_sym(&rs_f.symbols, "BomRs").exported);
+    assert_eq!(rs_f.imports[0].specifier, "crate::other::Item");
+
+    let ts_f = idx.index_file(root, "src/bom.ts").unwrap().unwrap();
+    assert!(find_sym(&ts_f.symbols, "bomTs").exported);
+    assert_eq!(ts_f.imports[0].specifier, "./dep");
+
+    let js_f = idx.index_file(root, "src/bom.js").unwrap().unwrap();
+    assert!(find_sym(&js_f.symbols, "bomJs").exported);
+    assert_eq!(js_f.imports[0].specifier, "./dep");
+
+    let py_f = idx.index_file(root, "src/bom.py").unwrap().unwrap();
+    assert!(find_sym(&py_f.symbols, "bom_py").exported);
+    assert_eq!(py_f.imports[0].specifier, ".dep");
+
+    let go_f = idx.index_file(root, "pkg/main.go").unwrap().unwrap();
+    assert!(find_sym(&go_f.symbols, "BomGo").exported);
+    assert_eq!(go_f.imports[0].resolved_files, vec!["pkg/dep/dep.go"]);
+}
+
+#[test]
+fn crlf_only_files_preserve_spans_symbols_imports_and_hashes() {
+    let idx = TreeSitterIndexer::new();
+
+    let rs_lf = "pub struct Alpha {\n    pub x: i32,\n}\n\npub fn beta() -> i32 {\n    1\n}\n";
+    let rs_crlf = rs_lf.replace('\n', "\r\n");
+    let i_lf = idx.index_source("src/a.rs", rs_lf).unwrap();
+    let i_crlf = idx.index_source("src/a.rs", &rs_crlf).unwrap();
+    assert_eq!(find_sym(&i_crlf.symbols, "Alpha").start_line, 1);
+    assert_eq!(find_sym(&i_crlf.symbols, "Alpha").end_line, 3);
+    assert_eq!(find_sym(&i_crlf.symbols, "beta").start_line, 5);
+    assert_eq!(find_sym(&i_crlf.symbols, "beta").end_line, 7);
+    assert_eq!(
+        find_sym(&i_crlf.symbols, "Alpha").content_hash,
+        find_sym(&i_lf.symbols, "Alpha").content_hash
+    );
+
+    let py_crlf = "from ..shared import (\r\n    Session,\r\n)\r\n\r\n@decorator\r\ndef run(s):\r\n    return s\r\n";
+    let py = idx.index_source("pkg/sub/a.py", py_crlf).unwrap();
+    assert_eq!(py.imports[0].specifier, "..shared");
+    assert_eq!(py.imports[0].imported_names, vec!["Session"]);
+    let run = find_sym(&py.symbols, "run");
+    assert_eq!(run.start_line, 5);
+    assert_eq!(run.end_line, 7);
+
+    let ts_crlf = "export interface Opts {\r\n    id: string;\r\n}\r\nexport const fn1 = () => 1;";
+    let ts = idx.index_source("src/a.ts", ts_crlf).unwrap();
+    assert_eq!(find_sym(&ts.symbols, "Opts").start_line, 1);
+    assert_eq!(find_sym(&ts.symbols, "Opts").end_line, 3);
+    assert_eq!(find_sym(&ts.symbols, "fn1").start_line, 4);
+    assert_eq!(find_sym(&ts.symbols, "fn1").end_line, 4);
+
+    let go_crlf = "//go:build linux\r\n\r\npackage p\r\n\r\nfunc Run() int {\r\n\treturn 1\r\n}\r\n";
+    let go = idx.index_source("p/a.go", go_crlf).unwrap();
+    assert_eq!(find_sym(&go.symbols, "Run").start_line, 5);
+    assert_eq!(find_sym(&go.symbols, "Run").end_line, 7);
+}
+
+#[test]
+fn files_over_four_mib_are_skipped_without_blowing_up() {
+    use super::MAX_INDEXED_FILE_BYTES;
+
+    let idx = TreeSitterIndexer::new();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    let limit = MAX_INDEXED_FILE_BYTES as usize;
+    assert_eq!(limit, 4 * 1024 * 1024);
+
+    // 1. `index_source` with > 4 MiB returns an empty FileIndex promptly (no panic/hang).
+    let mut oversized = String::with_capacity(limit + 64);
+    oversized.push_str("pub fn first() {}\n");
+    oversized.push_str(&" ".repeat(limit));
+    let over_idx = idx.index_source("src/generated.rs", &oversized).unwrap();
+    assert_eq!(over_idx.file_path, "src/generated.rs");
+    assert!(over_idx.symbols.is_empty());
+    assert!(over_idx.imports.is_empty());
+
+    // Unsupported extension still errors even when oversized.
+    assert!(matches!(
+        idx.index_source("blob.bin", &oversized),
+        Err(RlyError::InvalidArgument(_))
+    ));
+
+    // 2. `index_file` and `index_workspace` skip files > 4 MiB while still indexing files <= 4 MiB.
+    write_fixture(root, "src/normal.rs", "pub fn ok() {}\n");
+    write_fixture(root, "src/huge.rs", &oversized);
+
+    let mut at_limit = String::with_capacity(limit);
+    let prefix = "pub fn exact_limit() {}\n// ";
+    at_limit.push_str(prefix);
+    at_limit.push_str(&"a".repeat(limit - prefix.len()));
+    assert_eq!(at_limit.len(), limit);
+    write_fixture(root, "src/exact.rs", &at_limit);
+
+    assert_eq!(idx.index_file(root, "src/huge.rs").unwrap(), None);
+    let exact = idx.index_file(root, "src/exact.rs").unwrap().unwrap();
+    assert!(find_sym(&exact.symbols, "exact_limit").exported);
+
+    let ws = idx.index_workspace(root).unwrap();
+    assert!(ws.files.contains_key("src/normal.rs"));
+    assert!(ws.files.contains_key("src/exact.rs"));
+    assert!(!ws.files.contains_key("src/huge.rs"));
+}
+
+#[test]
+fn rust_visibility_modifiers_distinguish_pub_crate_super_in_and_pub_self() {
+    let idx = TreeSitterIndexer::new();
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    let src = r#"pub mod pub_sub;
+pub(crate) mod crate_sub;
+
+pub fn bare_pub() {}
+pub(crate) fn crate_pub() {}
+pub(super) fn super_pub() {}
+pub(in crate::auth) fn in_path_pub() {}
+pub(self) fn self_only() {}
+pub(in self) fn in_self_only() {}
+pub ( in   self ) fn spaced_self_only() {}
+fn private_fn() {}
+
+pub(crate) struct CrateStruct;
+pub(self) struct SelfStruct;
+
+impl CrateStruct {
+    pub fn m_pub(&self) {}
+    pub(crate) fn m_crate(&self) {}
+    pub(self) fn m_self(&self) {}
+    fn m_priv(&self) {}
+}
+"#;
+
+    let file = idx.index_source("src/auth/mod.rs", src).unwrap();
+    let s = &file.symbols;
+
+    assert!(find_sym(s, "pub_sub").exported);
+    assert!(find_sym(s, "crate_sub").exported);
+    assert!(find_sym(s, "bare_pub").exported);
+    assert!(find_sym(s, "crate_pub").exported);
+    assert!(find_sym(s, "super_pub").exported);
+    assert!(find_sym(s, "in_path_pub").exported);
+    assert!(!find_sym(s, "self_only").exported);
+    assert!(!find_sym(s, "in_self_only").exported);
+    assert!(!find_sym(s, "spaced_self_only").exported);
+    assert!(!find_sym(s, "private_fn").exported);
+    assert!(find_sym(s, "CrateStruct").exported);
+    assert!(!find_sym(s, "SelfStruct").exported);
+    assert!(find_sym(s, "CrateStruct::m_pub").exported);
+    assert!(find_sym(s, "CrateStruct::m_crate").exported);
+    assert!(!find_sym(s, "CrateStruct::m_self").exported);
+    assert!(!find_sym(s, "CrateStruct::m_priv").exported);
+
+    // Changing `pub(crate)` to `pub` alters content_hash.
+    let v_crate = idx
+        .index_source("src/x.rs", "pub(crate) fn api() -> u32 { 1 }\n")
+        .unwrap();
+    let v_pub = idx
+        .index_source("src/x.rs", "pub fn api() -> u32 { 1 }\n")
+        .unwrap();
+    assert_ne!(
+        find_sym(&v_crate.symbols, "api").content_hash,
+        find_sym(&v_pub.symbols, "api").content_hash
+    );
+
+    // `pub(crate) mod crate_sub;` resolves as a module import edge.
+    write_fixture(root, "src/auth/mod.rs", "pub(crate) mod crate_sub;\n");
+    write_fixture(root, "src/auth/crate_sub.rs", "pub(crate) fn helper() {}\n");
+    let resolved = idx.index_file(root, "src/auth/mod.rs").unwrap().unwrap();
+    assert_eq!(
+        resolved.imports[0].resolved_files,
+        vec!["src/auth/crate_sub.rs"]
+    );
+}
+
+#[test]
+fn typescript_local_aliased_exports_and_star_namespace_reexports() {
+    let idx = TreeSitterIndexer::new();
+
+    let v1 = r#"function internalFn() { return 1; }
+class InternalSvc {
+    public run() { return 1; }
+    private secret() { return 2; }
+}
+const sameName = 42;
+function defaultImpl() { return 0; }
+
+export { internalFn as publicFn, InternalSvc as PublicSvc, sameName, defaultImpl as default };
+export * from './star';
+export * as nsHelpers from './helpers';
+export { Orig as Renamed } from './re';
+"#;
+
+    let f1 = idx.index_source("src/mod.ts", v1).unwrap();
+    let s = &f1.symbols;
+
+    // Original local items are marked exported while private class methods remain non-exported.
+    assert!(find_sym(s, "internalFn").exported);
+    assert!(find_sym(s, "InternalSvc").exported);
+    assert!(find_sym(s, "InternalSvc.run").exported);
+    assert!(!find_sym(s, "InternalSvc.secret").exported);
+    assert!(find_sym(s, "sameName").exported);
+    assert!(find_sym(s, "defaultImpl").exported);
+
+    // Exported aliases are emitted as exported symbols with matching kind.
+    assert_eq!(find_sym(s, "publicFn").kind, SymbolKind::Function);
+    assert!(find_sym(s, "publicFn").exported);
+    assert_eq!(find_sym(s, "PublicSvc").kind, SymbolKind::Class);
+    assert!(find_sym(s, "PublicSvc").exported);
+
+    // Editing `internalFn` updates the hash of BOTH `internalFn` and its alias `publicFn`.
+    let v2 = v1.replace("return 1;", "return 99;");
+    let f2 = idx.index_source("src/mod.ts", &v2).unwrap();
+    assert_ne!(
+        find_sym(&f1.symbols, "publicFn").content_hash,
+        find_sym(&f2.symbols, "publicFn").content_hash
+    );
+
+    // Re-export import edges extracted cleanly.
+    let star_edge = f1.imports.iter().find(|e| e.specifier == "./star").unwrap();
+    assert!(star_edge.imported_names.is_empty());
+    let ns_edge = f1
+        .imports
+        .iter()
+        .find(|e| e.specifier == "./helpers")
+        .unwrap();
+    assert!(ns_edge.imported_names.is_empty());
+    let named_edge = f1.imports.iter().find(|e| e.specifier == "./re").unwrap();
+    assert_eq!(named_edge.imported_names, vec!["Orig"]);
+}
+
+#[test]
+fn typescript_reexports_through_index_ts_barrels_and_cycles() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let idx = TreeSitterIndexer::new();
+
+    write_fixture(
+        root,
+        "src/auth/session.ts",
+        "export class UserSession { id = ''; }\n",
+    );
+    write_fixture(
+        root,
+        "src/auth/audit.ts",
+        "export class AuditLog { ts = 0; }\n",
+    );
+    write_fixture(
+        root,
+        "src/auth/helpers.ts",
+        "export function hashToken(t: string) { return t; }\n",
+    );
+    write_fixture(
+        root,
+        "src/auth/store.ts",
+        "export default class DefaultStore {}\n",
+    );
+    write_fixture(
+        root,
+        "src/auth/index.ts",
+        "export { UserSession } from './session';\n\
+         export { UserSession as AuthSession } from './session';\n\
+         export { AuditLog } from './audit';\n\
+         export * as helpers from './helpers';\n\
+         export { default as SessionStore } from './store';\n",
+    );
+    write_fixture(
+        root,
+        "src/star/index.ts",
+        "export * from '../auth/session';\nexport * from '../auth/audit';\n",
+    );
+    // Nested barrel: src/index.ts -> src/auth/index.ts -> src/auth/session.ts
+    write_fixture(root, "src/index.ts", "export * from './auth';\n");
+
+    // 1. Named import through `index.ts` follows only the matching re-export target.
+    write_fixture(
+        root,
+        "src/consumer_named.ts",
+        "import { UserSession } from './auth';\nexport const x = UserSession;\n",
+    );
+    let named = idx
+        .index_file(root, "src/consumer_named.ts")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        named.imports[0].resolved_files,
+        vec!["src/auth/index.ts", "src/auth/session.ts"]
+    );
+    assert!(!named.imports[0]
+        .resolved_files
+        .contains(&"src/auth/audit.ts".to_string()));
+
+    // 2. Aliased re-export (`UserSession as AuthSession`) records original symbol name too.
+    write_fixture(
+        root,
+        "src/consumer_alias.ts",
+        "import { AuthSession } from './auth';\nexport const y = AuthSession;\n",
+    );
+    let aliased = idx
+        .index_file(root, "src/consumer_alias.ts")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        aliased.imports[0].resolved_files,
+        vec!["src/auth/index.ts", "src/auth/session.ts"]
+    );
+    assert!(aliased.imports[0]
+        .imported_names
+        .contains(&"UserSession".to_string()));
+
+    // 3. `export * from` barrel resolves through both star targets while keeping named filter.
+    write_fixture(
+        root,
+        "src/consumer_star.ts",
+        "import { UserSession } from './star';\nexport const z = UserSession;\n",
+    );
+    let star = idx
+        .index_file(root, "src/consumer_star.ts")
+        .unwrap()
+        .unwrap();
+    assert!(star.imports[0]
+        .resolved_files
+        .contains(&"src/star/index.ts".to_string()));
+    assert!(star.imports[0]
+        .resolved_files
+        .contains(&"src/auth/session.ts".to_string()));
+    assert_eq!(star.imports[0].imported_names, vec!["UserSession"]);
+
+    // 4. `export * as helpers` and `export { default as SessionStore }` add wildcard companion edges.
+    write_fixture(
+        root,
+        "src/consumer_ns_default.ts",
+        "import { helpers, SessionStore } from './auth';\nexport const w = [helpers, SessionStore];\n",
+    );
+    let ns_def = idx
+        .index_file(root, "src/consumer_ns_default.ts")
+        .unwrap()
+        .unwrap();
+    let all_resolved: Vec<&str> = ns_def
+        .imports
+        .iter()
+        .flat_map(|e| e.resolved_files.iter().map(String::as_str))
+        .collect();
+    assert!(all_resolved.contains(&"src/auth/helpers.ts"));
+    assert!(all_resolved.contains(&"src/auth/store.ts"));
+
+    // 5. Nested two-hop barrel (`src/index.ts` -> `src/auth/index.ts` -> `src/auth/session.ts`).
+    write_fixture(
+        root,
+        "src/consumer_nested.ts",
+        "import { UserSession } from '.';\nexport const n = UserSession;\n",
+    );
+    let nested = idx
+        .index_file(root, "src/consumer_nested.ts")
+        .unwrap()
+        .unwrap();
+    assert!(nested.imports[0]
+        .resolved_files
+        .contains(&"src/auth/session.ts".to_string()));
+
+    // 6. Cyclic barrels (`cyc_a/index.ts` <-> `cyc_b/index.ts`) terminate cleanly.
+    write_fixture(root, "src/cyc_a/index.ts", "export * from '../cyc_b';\n");
+    write_fixture(root, "src/cyc_b/index.ts", "export * from '../cyc_a';\n");
+    write_fixture(
+        root,
+        "src/consumer_cycle.ts",
+        "import { Anything } from './cyc_a';\nexport const c = Anything;\n",
+    );
+    let cyc = idx
+        .index_file(root, "src/consumer_cycle.ts")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cyc.imports[0].resolved_files,
+        vec!["src/cyc_a/index.ts", "src/cyc_b/index.ts"]
+    );
+}
+
+#[test]
+fn python_relative_imports_with_double_and_triple_dots() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let idx = TreeSitterIndexer::new();
+
+    write_fixture(root, "app/__init__.py", "APP_VERSION = '1'\n");
+    write_fixture(root, "app/common.py", "def shared_helper():\n    return 1\n");
+    write_fixture(root, "app/core/__init__.py", "CORE_FLAG = True\n");
+    write_fixture(root, "app/core/models.py", "class UserSession:\n    pass\n");
+    write_fixture(root, "app/core/sub/__init__.py", "");
+    write_fixture(
+        root,
+        "app/core/sub/worker.py",
+        "from .. import models, CORE_FLAG\n\
+         from ..models import UserSession\n\
+         from .. models import UserSession as SpacedSession\n\
+         from .. import *\n\
+         from ...common import shared_helper\n\
+         from .....too_far import Missing\n",
+    );
+
+    let worker = idx
+        .index_file(root, "app/core/sub/worker.py")
+        .unwrap()
+        .unwrap();
+
+    // `from .. import models, CORE_FLAG` splits into submodule + parent __init__.py symbol.
+    assert!(worker.imports.iter().any(|e| {
+        e.specifier == ".."
+            && e.resolved_files == vec!["app/core/models.py"]
+            && e.imported_names.is_empty()
+    }));
+    assert!(worker.imports.iter().any(|e| {
+        e.specifier == ".."
+            && e.resolved_files == vec!["app/core/__init__.py"]
+            && e.imported_names == vec!["CORE_FLAG"]
+    }));
+
+    // `from ..models import UserSession`
+    assert!(worker.imports.iter().any(|e| {
+        e.specifier == "..models"
+            && e.resolved_files == vec!["app/core/models.py"]
+            && e.imported_names == vec!["UserSession"]
+    }));
+
+    // `from .. models import UserSession as SpacedSession` (space after `..`)
+    assert!(worker.imports.iter().any(|e| {
+        e.specifier == ".. models"
+            && e.resolved_files == vec!["app/core/models.py"]
+            && e.imported_names == vec!["UserSession"]
+    }));
+
+    // `from .. import *` -> parent `__init__.py`
+    assert!(worker.imports.iter().any(|e| {
+        e.specifier == ".."
+            && e.resolved_files == vec!["app/core/__init__.py"]
+            && e.imported_names.is_empty()
+    }));
+
+    // `from ...common import shared_helper` (3 dots ascending 2 packages)
+    assert!(worker.imports.iter().any(|e| {
+        e.specifier == "...common"
+            && e.resolved_files == vec!["app/common.py"]
+            && e.imported_names == vec!["shared_helper"]
+    }));
+
+    // Too many dots: safely stays unresolved without escaping `root`.
+    let too_far = worker
+        .imports
+        .iter()
+        .find(|e| e.specifier == ".....too_far")
+        .unwrap();
+    assert!(too_far.resolved_files.is_empty());
+}
+
+#[test]
+fn go_build_tags_ignore_tag_test_files_and_nested_go_mod() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let idx = TreeSitterIndexer::new();
+
+    write_fixture(
+        root,
+        "services/api/go.mod",
+        "module example.com/api\n\ngo 1.22\n",
+    );
+    write_fixture(
+        root,
+        "services/api/auth/session.go",
+        "package auth\n\ntype UserSession struct{ ID string }\n",
+    );
+    write_fixture(
+        root,
+        "services/api/auth/platform_linux.go",
+        "//go:build linux && amd64\n// +build linux,amd64\n\npackage auth\n\nfunc PlatformCheck() bool { return true }\n",
+    );
+    write_fixture(
+        root,
+        "services/api/auth/gen_ignore.go",
+        "//go:build ignore\n\npackage main\n\nfunc main() {}\n",
+    );
+    write_fixture(
+        root,
+        "services/api/auth/gen_legacy_ignore.go",
+        "// +build ignore\n\npackage main\n\nfunc legacyGen() {}\n",
+    );
+    write_fixture(
+        root,
+        "services/api/auth/session_test.go",
+        "package auth_test\n\nimport \"example.com/api/auth\"\n\nfunc TestSession() { _ = auth.UserSession{} }\n",
+    );
+    write_fixture(
+        root,
+        "services/api/cmd/main.go",
+        "package main\n\nimport (\n\t\"example.com/api/auth\"\n\t\"example.com/api/../../outside\"\n)\n\nfunc main() {}\n",
+    );
+
+    // Build-tagged file itself parses symbols cleanly.
+    let linux_f = idx
+        .index_file(root, "services/api/auth/platform_linux.go")
+        .unwrap()
+        .unwrap();
+    assert!(find_sym(&linux_f.symbols, "PlatformCheck").exported);
+
+    // Ignored generator file itself can still be indexed directly.
+    let gen_f = idx
+        .index_file(root, "services/api/auth/gen_ignore.go")
+        .unwrap()
+        .unwrap();
+    assert_eq!(find_sym(&gen_f.symbols, "main").kind, SymbolKind::Function);
+
+    // Importing `example.com/api/auth` includes normal + platform-tagged files,
+    // and excludes `_test.go` and `//go:build ignore` / `// +build ignore` files!
+    let main_f = idx
+        .index_file(root, "services/api/cmd/main.go")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        main_f.imports[0].resolved_files,
+        vec![
+            "services/api/auth/platform_linux.go",
+            "services/api/auth/session.go",
+        ]
+    );
+    // Traversal import path never escapes root.
+    assert!(main_f.imports[1].resolved_files.is_empty());
+
+    // External `_test.go` file resolves its import of the package under test (excluding itself).
+    let test_f = idx
+        .index_file(root, "services/api/auth/session_test.go")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        test_f.imports[0].resolved_files,
+        vec![
+            "services/api/auth/platform_linux.go",
+            "services/api/auth/session.go",
+        ]
+    );
+}
+
+#[test]
+fn path_resolution_canonicalizes_case_on_case_insensitive_fs_and_rejects_traversal() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let idx = TreeSitterIndexer::new();
+
+    write_fixture(
+        root,
+        "src/Auth/Session.ts",
+        "export class UserSession { id = '1'; }\n",
+    );
+    write_fixture(
+        root,
+        "src/checkout.ts",
+        "import { UserSession } from './auth/session';\nexport const s = UserSession;\n",
+    );
+
+    // Detect at runtime whether this temp directory resides on a case-insensitive filesystem.
+    let is_case_insensitive_fs = root.join("src/auth/session.ts").is_file();
+
+    let checkout = idx.index_file(root, "src/checkout.ts").unwrap().unwrap();
+    if is_case_insensitive_fs {
+        assert_eq!(
+            checkout.imports[0].resolved_files,
+            vec!["src/Auth/Session.ts"],
+            "case-insensitive FS must resolve import to canonical on-disk casing"
+        );
+        // WorkspaceIndex::importers_of matches canonical on-disk key.
+        let ws = idx.index_workspace(root).unwrap();
+        let importers: Vec<&str> = ws
+            .importers_of("src/Auth/Session.ts")
+            .into_iter()
+            .map(|f| f.file_path.as_str())
+            .collect();
+        assert_eq!(importers, vec!["src/checkout.ts"]);
+
+        // `index_file` with folded casing also canonicalizes `file_path`.
+        let direct = idx
+            .index_file(root, "src/auth/session.ts")
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.file_path, "src/Auth/Session.ts");
+    } else {
+        assert!(
+            checkout.imports[0].resolved_files.is_empty(),
+            "case-sensitive FS must not falsely resolve mismatched casing"
+        );
+    }
+
+    // Canonicalized root (which uses `\\?\` verbatim prefix on Windows) works cleanly.
+    let canonical_root = fs::canonicalize(root).unwrap();
+    let via_canon = idx
+        .index_file(&canonical_root, "src/Auth/Session.ts")
+        .unwrap()
+        .unwrap();
+    assert_eq!(via_canon.file_path, "src/Auth/Session.ts");
+
+    // Path traversal / absolute paths are rejected cleanly.
+    assert_eq!(idx.index_file(root, "../outside.rs").unwrap(), None);
+    assert_eq!(idx.index_file(root, "/etc/passwd.rs").unwrap(), None);
+    assert_eq!(idx.index_file(root, "C:/Windows/test.rs").unwrap(), None);
+}

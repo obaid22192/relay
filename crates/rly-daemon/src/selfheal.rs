@@ -4,6 +4,10 @@
 //! `#gate-events`, live prompt) → worker fixes and re-checkpoints (or `rlyd` does it when the
 //! worker's turn ends) → … → green, or escalation to the Lead after `max_self_heal_attempts`.
 
+//!
+//! The loop's state is written through to the store, so that it continues after a restart.
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,8 +15,10 @@ use rly_core::{
     format_self_heal_prompt, load_team_blueprint, now_ms, AgentRole, AgentStatus, BusSendRequest,
     CheckpointApiRequest, DaemonEvent, GateCandidateResult, GateDiagnostic, GateRunOutcome, Result,
     RlyError, RuntimeAgentInfo, SelfHealPhase, SelfHealResponse, SelfHealStatus, ShadowGate,
-    VerificationReport, VerificationState, CHANNEL_GATE_EVENTS,
+    StateNode, VerificationReport, VerificationState, WorkspaceStatus, CHANNEL_GATE_EVENTS,
+    DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_SELF_HEAL,
 };
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -32,9 +38,10 @@ const MAX_AUTO_RUN_RETRIES: u32 = 3;
 const AUTO_RUN_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// A self-heal prompt handed to a live agent whose fix has not been checkpointed yet.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenPrompt {
     pub agent_id: String,
+    pub workspace_id: String,
     pub failed_state_id: String,
     pub attempt: u32,
     pub max_attempts: u32,
@@ -57,6 +64,9 @@ pub fn spawn_gate_worker(state: Arc<DaemonState>) -> JoinHandle<()> {
                 retries = 0;
                 continue;
             };
+            if state.is_shutting_down() {
+                break;
+            }
             warn!(error = %err, retries, "automatic Shadow Gate run failed");
             if retries < MAX_AUTO_RUN_RETRIES {
                 retries += 1;
@@ -93,6 +103,12 @@ pub async fn run_gate(state: &Arc<DaemonState>) -> Result<GateRunOutcome> {
     let run = tokio::spawn(async move {
         let _serial = state.gate_run_lock.lock().await;
         let outcome = state.blocking(|state| state.gate.run_queue()).await?;
+        if outcome.processed.is_empty() && state.is_shutting_down() {
+            return Err(RlyError::Daemon(
+                "rlyd is shutting down; queued checkpoints stay queued for its next start"
+                    .to_string(),
+            ));
+        }
 
         state.broadcast(DaemonEvent::GateUpdate {
             outcome: outcome.clone(),
@@ -159,11 +175,7 @@ async fn on_integrated(state: &Arc<DaemonState>, candidate: &GateCandidateResult
     {
         warn!(workspace = %candidate.workspace_id, error = %err, "failed to release leases");
     }
-    state
-        .open_prompts
-        .write()
-        .await
-        .remove(&candidate.workspace_id);
+    close_prompt(state, &candidate.workspace_id, |_| true).await;
 
     let Some(mut status) = current_status(state, &candidate.workspace_id).await else {
         return;
@@ -213,11 +225,7 @@ async fn on_rejected(
         .is_some_and(|s| s.phase == SelfHealPhase::Exhausted);
     let attempts = streak.map_or(0, |s| s.attempts).saturating_add(1);
     // Whatever the previous prompt led to has now been judged.
-    state
-        .open_prompts
-        .write()
-        .await
-        .remove(&candidate.workspace_id);
+    close_prompt(state, &candidate.workspace_id, |_| true).await;
 
     let mut prompt_delivered = false;
     let phase = if attempts <= max_attempts {
@@ -340,16 +348,17 @@ async fn lead_agent(state: &DaemonState) -> Option<String> {
 /// A turn that left the rejected tree unchanged keeps the prompt open for the next one. If the
 /// agent submitted a checkpoint itself, that one decides how the loop continues.
 pub async fn checkpoint_finished_turn(state: &Arc<DaemonState>, agent_id: &str) {
-    let open: Vec<(String, OpenPrompt)> = state
+    let open: Vec<OpenPrompt> = state
         .open_prompts
         .read()
         .await
-        .iter()
-        .filter(|(_, prompt)| prompt.agent_id == agent_id)
-        .map(|(workspace_id, prompt)| (workspace_id.clone(), prompt.clone()))
+        .values()
+        .filter(|prompt| prompt.agent_id == agent_id)
+        .cloned()
         .collect();
 
-    for (workspace_id, prompt) in open {
+    for prompt in open {
+        let workspace_id = prompt.workspace_id.clone();
         let attempt = format!("{}/{}", prompt.attempt, prompt.max_attempts);
         let failed_state_id = prompt.failed_state_id.clone();
         let req = CheckpointApiRequest {
@@ -364,7 +373,7 @@ pub async fn checkpoint_finished_turn(state: &Arc<DaemonState>, agent_id: &str) 
             .await;
         match recorded {
             Ok(Some(node)) => {
-                close_prompt(state, &workspace_id, &prompt.failed_state_id).await;
+                close_prompt(state, &workspace_id, |open| *open == prompt).await;
                 post(
                     state,
                     CHANNEL_GATE_EVENTS,
@@ -387,14 +396,27 @@ pub async fn checkpoint_finished_turn(state: &Arc<DaemonState>, agent_id: &str) 
     }
 }
 
-/// Close the prompt for `failed_state_id`, unless a newer one took its place.
-async fn close_prompt(state: &DaemonState, workspace_id: &str, failed_state_id: &str) {
+async fn open_prompt(state: &DaemonState, prompt: OpenPrompt) {
     let mut open = state.open_prompts.write().await;
-    if open
-        .get(workspace_id)
-        .is_some_and(|p| p.failed_state_id == failed_state_id)
-    {
+    save_row(
+        state,
+        DAEMON_NS_OPEN_PROMPTS,
+        &prompt.workspace_id,
+        Some(&prompt),
+    );
+    open.insert(prompt.workspace_id.clone(), prompt);
+}
+
+/// Close the open prompt of `workspace_id` if it is the one `matches` expects.
+async fn close_prompt(
+    state: &DaemonState,
+    workspace_id: &str,
+    matches: impl FnOnce(&OpenPrompt) -> bool,
+) {
+    let mut open = state.open_prompts.write().await;
+    if open.get(workspace_id).is_some_and(matches) {
         open.remove(workspace_id);
+        save_row::<OpenPrompt>(state, DAEMON_NS_OPEN_PROMPTS, workspace_id, None);
     }
 }
 
@@ -461,12 +483,148 @@ async fn record(state: &DaemonState, status: SelfHealStatus) {
         attempts = status.attempts,
         "self-heal state changed"
     );
-    state
-        .self_heal
-        .write()
-        .await
-        .insert(status.workspace_id.clone(), status.clone());
+    {
+        let mut statuses = state.self_heal.write().await;
+        // A healed loop has nothing to continue after a restart.
+        let row = Some(&status).filter(|s| s.phase != SelfHealPhase::Healed);
+        save_row(state, DAEMON_NS_SELF_HEAL, &status.workspace_id, row);
+        statuses.insert(status.workspace_id.clone(), status.clone());
+    }
     state.broadcast(DaemonEvent::SelfHeal { status });
+}
+
+/// Called with the lock of the in-memory map held, so rows are written in the order of changes.
+/// A failing store costs the loop its memory across a restart, not the loop itself.
+fn save_row<T: Serialize>(
+    state: &DaemonState,
+    namespace: &str,
+    workspace_id: &str,
+    row: Option<&T>,
+) {
+    let saved = match row {
+        Some(row) => serde_json::to_string(row)
+            .map_err(RlyError::from)
+            .and_then(|json| state.store.put_daemon_state(namespace, workspace_id, &json)),
+        None => state
+            .store
+            .delete_daemon_state(namespace, Some(workspace_id))
+            .map(|_| ()),
+    };
+    if let Err(err) = saved {
+        warn!(workspace_id, namespace, error = %err, "failed to save self-heal state");
+    }
+}
+
+/// Continue the loops of previous daemons. Must run before anything can change their state.
+pub async fn restore(state: &Arc<DaemonState>) -> Result<()> {
+    if !state.config.gate.self_heal {
+        return Ok(());
+    }
+    let (statuses, prompts) = state
+        .blocking(|state| {
+            let statuses = load_rows(state, DAEMON_NS_SELF_HEAL, |id, s: &mut SelfHealStatus| {
+                let failed = s.last_failed_state_id.clone().unwrap_or_default();
+                let Some(failure) = latest_failure(state, id, &failed)? else {
+                    return Ok(false);
+                };
+                if failure.id != failed {
+                    s.last_diagnostic = diagnostic_of(&failure);
+                    s.last_failed_state_id = Some(failure.id);
+                }
+                Ok(s.workspace_id == id)
+            })?;
+            let prompts = load_rows(state, DAEMON_NS_OPEN_PROMPTS, |id, p: &mut OpenPrompt| {
+                let Some(failure) = latest_failure(state, id, &p.failed_state_id)? else {
+                    return Ok(false);
+                };
+                p.failed_state_id = failure.id;
+                Ok(p.workspace_id == id)
+            })?;
+            Ok((statuses, prompts))
+        })
+        .await?;
+    if !statuses.is_empty() {
+        info!(workspaces = statuses.len(), "continuing self-heal loops");
+    }
+    *state.self_heal.write().await = statuses;
+    *state.open_prompts.write().await = prompts;
+    Ok(())
+}
+
+/// Rows of `namespace` by workspace id, brought up to date by `revive`. Those it has no use for
+/// anymore are deleted, like those that cannot be read.
+fn load_rows<T: DeserializeOwned>(
+    state: &DaemonState,
+    namespace: &str,
+    revive: impl Fn(&str, &mut T) -> Result<bool>,
+) -> Result<BTreeMap<String, T>> {
+    let mut rows = BTreeMap::new();
+    for (workspace_id, json) in state.store.list_daemon_state(namespace)? {
+        let mut row: Option<T> = serde_json::from_str(&json)
+            .inspect_err(|err| warn!(workspace_id, namespace, error = %err, "unreadable row"))
+            .ok();
+        let keep = match &mut row {
+            Some(row) => revive(&workspace_id, row)?,
+            None => false,
+        };
+        match row.filter(|_| keep) {
+            Some(row) => {
+                rows.insert(workspace_id, row);
+            }
+            None => {
+                state
+                    .store
+                    .delete_daemon_state(namespace, Some(&workspace_id))?;
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// The rejected checkpoint a loop that stopped at `failed_state_id` has to continue from.
+///
+/// The gate may have run without a daemon since (`rly gate run`): a later rejection takes over,
+/// and `None` means that there is nothing left to fix (integrated, or the workspace is gone).
+fn latest_failure(
+    state: &DaemonState,
+    workspace_id: &str,
+    failed_state_id: &str,
+) -> Result<Option<StateNode>> {
+    let workspace = state.store.get_workspace(workspace_id)?;
+    if workspace.is_none_or(|ws| ws.status == WorkspaceStatus::Archived) {
+        return Ok(None);
+    }
+    let mut nodes = state.store.list_state_nodes(Some(workspace_id))?;
+    let Some(start) = nodes.iter().position(|n| n.id == failed_state_id) else {
+        return Ok(None);
+    };
+    let since = nodes.split_off(start);
+    if since.iter().any(|n| n.verification.is_integrated()) {
+        return Ok(None);
+    }
+    let latest = since
+        .iter()
+        .rposition(|n| rejection_report(&n.verification).is_some())
+        .unwrap_or(0);
+    Ok(since.into_iter().nth(latest))
+}
+
+fn rejection_report(verification: &VerificationState) -> Option<&VerificationReport> {
+    match verification {
+        VerificationState::Failed(report) | VerificationState::Conflict(report) => Some(report),
+        _ => None,
+    }
+}
+
+fn diagnostic_of(node: &StateNode) -> Option<GateDiagnostic> {
+    let report = rejection_report(&node.verification)?;
+    Some(GateDiagnostic::from_report(
+        &node.id,
+        &node.workspace_id,
+        &node.agent_id,
+        node.verification.status_label(),
+        report,
+    ))
 }
 
 fn direct_channel(agent_id: &str) -> String {
@@ -509,21 +667,23 @@ async fn deliver_prompt(
     match state.runtime.get_agent(agent_id).await {
         Some(agent) if is_live(&agent) => {}
         _ => {
-            close_prompt(state, workspace_id, failed_state_id).await;
+            close_prompt(state, workspace_id, |p| {
+                p.failed_state_id == failed_state_id
+            })
+            .await;
             return false;
         }
     }
 
     // Opened before the write, so that not even an instant answer can be missed.
-    state.open_prompts.write().await.insert(
-        workspace_id.to_string(),
-        OpenPrompt {
-            agent_id: agent_id.to_string(),
-            failed_state_id: failed_state_id.to_string(),
-            attempt,
-            max_attempts,
-        },
-    );
+    let prompt_record = OpenPrompt {
+        agent_id: agent_id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        failed_state_id: failed_state_id.to_string(),
+        attempt,
+        max_attempts,
+    };
+    open_prompt(state, prompt_record).await;
 
     // Spawned so that giving up on the wait cannot cut an NDJSON line in half.
     let runtime = state.runtime.clone();
@@ -542,6 +702,9 @@ async fn deliver_prompt(
             return false;
         }
     }
-    close_prompt(state, workspace_id, failed_state_id).await;
+    close_prompt(state, workspace_id, |p| {
+        p.failed_state_id == failed_state_id
+    })
+    .await;
     false
 }

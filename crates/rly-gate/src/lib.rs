@@ -1,3 +1,4 @@
+mod ancestry;
 pub mod indexer;
 pub mod lease;
 mod promote;
@@ -10,6 +11,7 @@ mod tests;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -20,7 +22,7 @@ use rly_core::{
     VerificationRunRecord, VerificationState, SHADOW_MAIN_REF,
 };
 
-pub use indexer::TreeSitterIndexer;
+pub use indexer::{TreeSitterIndexer, MAX_INDEXED_FILE_BYTES};
 pub use lease::SoftLeaseEngine;
 pub use promote::PROMOTED_STATE_IDS_META_KEY;
 
@@ -42,6 +44,14 @@ pub struct ShadowGateEngine {
     /// Enforces `max_parallel_verifiers = 1` across queue runs, workspace materialization,
     /// and promotion.
     verifier_lock: Mutex<()>,
+    /// Cooperative cancellation flag checked before each candidate and throughout
+    /// verification command execution.
+    cancelled: Arc<AtomicBool>,
+}
+
+enum CandidateOutcome {
+    Processed(Box<GateCandidateResult>),
+    Cancelled,
 }
 
 impl ShadowGateEngine {
@@ -57,7 +67,106 @@ impl ShadowGateEngine {
             git,
             config,
             verifier_lock: Mutex::new(()),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Request cancellation of any in-flight or upcoming queue run on this engine.
+    ///
+    /// Safe to call from any thread (including shutdown handlers) without acquiring
+    /// `verifier_lock`. An active verification command has its whole process tree terminated
+    /// promptly, `.relay/shadow/` is restored to the last green `shadow-main` tree, and the
+    /// unfinished candidate remains `Queued`.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Clear a previous [`Self::cancel`] request so future queue runs on this engine proceed.
+    pub fn reset_cancel(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
+
+    /// Returns `true` if [`Self::cancel`] is currently active on this engine.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Returns a shared handle to this engine's cancellation flag.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    /// Run the Shadow Merge Queue with an external cancellation flag in addition to this
+    /// engine's own [`Self::cancel`] flag.
+    ///
+    /// Stops promptly when either `cancel` or [`Self::cancel`] becomes `true`, terminating the
+    /// verification process tree, restoring `.relay/shadow/` to the last green `shadow-main`
+    /// tree, and leaving the unfinished candidate `Queued` for a future run.
+    pub fn run_queue_with_cancel(&self, cancel: &AtomicBool) -> Result<GateRunOutcome> {
+        self.run_queue_inner(|| {
+            self.cancelled.load(Ordering::Acquire) || cancel.load(Ordering::Acquire)
+        })
+    }
+
+    fn run_queue_inner<F>(&self, is_cancelled: F) -> Result<GateRunOutcome>
+    where
+        F: Fn() -> bool,
+    {
+        if is_cancelled() {
+            let shadow_main = self.git.resolve_ref(SHADOW_MAIN_REF)?.unwrap_or_default();
+            return Ok(GateRunOutcome {
+                processed: Vec::new(),
+                shadow_main_tree_sha: shadow_main,
+            });
+        }
+
+        let _guard = self.verifier_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        if is_cancelled() {
+            let shadow_main = self.git.resolve_ref(SHADOW_MAIN_REF)?.unwrap_or_default();
+            return Ok(GateRunOutcome {
+                processed: Vec::new(),
+                shadow_main_tree_sha: shadow_main,
+            });
+        }
+
+        let (shadow_path, mut shadow_main) = self.ensure_shadow_workspace_inner()?;
+
+        let mut queue: Vec<StateNode> = self
+            .store
+            .list_ready_queue()?
+            .into_iter()
+            .filter(|n| n.ready_for_gate && n.verification.is_pending_gate())
+            .collect();
+        sort_chronologically(&mut queue);
+
+        let mut processed = Vec::with_capacity(queue.len());
+
+        for candidate in queue {
+            if is_cancelled() {
+                break;
+            }
+            match self.process_queue_candidate(
+                candidate,
+                &shadow_path,
+                &mut shadow_main,
+                &is_cancelled,
+            ) {
+                Ok(CandidateOutcome::Processed(result)) => processed.push(*result),
+                Ok(CandidateOutcome::Cancelled) => break,
+                Err(err) => {
+                    if processed.is_empty() {
+                        return Err(err);
+                    }
+                    break;
+                }
+            }
+        }
+
+        Ok(GateRunOutcome {
+            processed,
+            shadow_main_tree_sha: shadow_main,
+        })
     }
 
     /// Returns `true` when at least one `VerificationState::Integrated` node has not yet
@@ -72,10 +181,47 @@ impl ShadowGateEngine {
             .any(|node| node.verification.is_integrated() && !promoted_ids.contains(&node.id)))
     }
 
+    /// Tree an idle `refs/relay/shadow/main` should hold: `HEAD`, plus the work Relay promoted
+    /// to branches that `HEAD` does not contain yet (e.g. `release` while `main` is checked
+    /// out), so follow-up checkpoints still find the content they build on.
+    ///
+    /// A promoted commit no longer on its branch (deleted or rewritten) is dropped, and one
+    /// that conflicts with `HEAD` is left out: `HEAD` wins.
+    fn desired_idle_shadow_tree(&self) -> Result<String> {
+        let mut base_tree = self.git.head_tree_sha()?;
+        let branches = promote::load_promoted_branches(self.store.as_ref())?;
+        if branches.is_empty() {
+            return Ok(base_tree);
+        }
+
+        let root = self.git.repo_root();
+        let mut base_commit = self.git.head_commit_sha()?;
+        for (branch, promoted) in branches {
+            let Some(tip) = self.git.resolve_ref(&format!("refs/heads/{branch}"))? else {
+                continue;
+            };
+            if !ancestry::is_ancestor(root, &promoted, &tip)?
+                || ancestry::is_ancestor(root, &promoted, &base_commit)?
+            {
+                continue;
+            }
+            if let Some(tree) = ancestry::merge_commits(root, &base_commit, &promoted)? {
+                // Unreferenced commit, so the next branch merges over a real merge base.
+                base_commit = self.git.commit_tree(
+                    &tree,
+                    &[base_commit, promoted],
+                    "relay: shadow base",
+                )?;
+                base_tree = tree;
+            }
+        }
+        Ok(base_tree)
+    }
+
     /// Initialize (if missing) or fast-sync (when idle with no unpromoted integrated nodes)
-    /// `refs/relay/shadow/main` to `git.head_tree_sha()`, materialize the shadow-main tree
-    /// into `.relay/shadow/` while preserving ignored build caches, and apply configured
-    /// `copy_ignored` / `link_dependencies`.
+    /// `refs/relay/shadow/main` to [`Self::desired_idle_shadow_tree`], materialize the
+    /// shadow-main tree into `.relay/shadow/` while preserving ignored build caches, and apply
+    /// configured `copy_ignored` / `link_dependencies`.
     fn ensure_shadow_workspace_inner(&self) -> Result<(PathBuf, String)> {
         let shadow_path = shadow_dir(&self.repo_root);
         fs::create_dir_all(&shadow_path)?;
@@ -83,17 +229,14 @@ impl ShadowGateEngine {
         let has_unpromoted_integrated = self.has_unpromoted_integrated_nodes()?;
         let shadow_tree = match self.git.resolve_ref(SHADOW_MAIN_REF)? {
             Some(existing) if has_unpromoted_integrated => existing,
-            Some(existing) => {
-                let head_tree = self.git.head_tree_sha()?;
-                if existing != head_tree {
-                    self.git.update_ref(SHADOW_MAIN_REF, &head_tree)?;
+            existing_opt => {
+                let desired = self.desired_idle_shadow_tree()?;
+                if existing_opt.as_deref() != Some(desired.as_str()) {
+                    self.git.update_ref(SHADOW_MAIN_REF, &desired)?;
                 }
-                head_tree
-            }
-            None => {
-                let head_tree = self.git.head_tree_sha()?;
-                self.git.update_ref(SHADOW_MAIN_REF, &head_tree)?;
-                head_tree
+                self.store
+                    .set_meta(promote::SHADOW_BASE_META_KEY, &desired)?;
+                desired
             }
         };
 
@@ -191,15 +334,23 @@ impl ShadowGateEngine {
         };
         self.store.record_verification_run(&run)
     }
-    fn process_queue_candidate(
+    fn process_queue_candidate<F>(
         &self,
         candidate: StateNode,
         shadow_path: &Path,
         shadow_main: &mut String,
-    ) -> Result<GateCandidateResult> {
+        is_cancelled: &F,
+    ) -> Result<CandidateOutcome>
+    where
+        F: Fn() -> bool,
+    {
         if matches!(candidate.verification, VerificationState::Unverified) {
             self.store
                 .update_state_verification(&candidate.id, &VerificationState::Queued)?;
+        }
+
+        if is_cancelled() {
+            return Ok(CandidateOutcome::Cancelled);
         }
 
         let base_tree = self.compute_merge_base(&candidate)?;
@@ -208,6 +359,10 @@ impl ShadowGateEngine {
             self.git
                 .merge_trees_in_memory(&base_tree, shadow_main, &candidate.git_tree_sha)?;
         let merge_duration_ms = merge_start.elapsed().as_millis() as u64;
+
+        if is_cancelled() {
+            return Ok(CandidateOutcome::Cancelled);
+        }
 
         match merge_outcome {
             MergeTreeOutcome::Conflict {
@@ -234,13 +389,13 @@ impl ShadowGateEngine {
                     format_conflict_event(&candidate, &summary, &conflicts, &raw_output),
                 )?;
 
-                Ok(GateCandidateResult {
+                Ok(CandidateOutcome::Processed(Box::new(GateCandidateResult {
                     state_node_id: candidate.id,
                     workspace_id: candidate.workspace_id,
                     agent_id: candidate.agent_id,
                     state,
                     shadow_tree_sha: None,
-                })
+                })))
             }
 
             MergeTreeOutcome::Clean {
@@ -257,11 +412,19 @@ impl ShadowGateEngine {
                     return Err(err);
                 }
 
+                if is_cancelled() {
+                    let _ = self
+                        .git
+                        .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main);
+                    return Ok(CandidateOutcome::Cancelled);
+                }
+
                 let exec = match runner::run_verification_command(
                     shadow_path,
                     &self.config.verification.command,
                     self.config.verification.timeout_secs,
                     &self.config.workspace.shared_cache_env,
+                    is_cancelled,
                 ) {
                     Ok(res) => res,
                     Err(err) => {
@@ -271,6 +434,13 @@ impl ShadowGateEngine {
                         return Err(err);
                     }
                 };
+
+                if exec.cancelled {
+                    let _ = self
+                        .git
+                        .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main);
+                    return Ok(CandidateOutcome::Cancelled);
+                }
 
                 if exec.exit_code == 0 {
                     self.git.update_ref(SHADOW_MAIN_REF, &merged_tree_sha)?;
@@ -306,13 +476,13 @@ impl ShadowGateEngine {
                     )?;
                     self.post_gate_event(&candidate.id, summary)?;
 
-                    Ok(GateCandidateResult {
+                    Ok(CandidateOutcome::Processed(Box::new(GateCandidateResult {
                         state_node_id: candidate.id,
                         workspace_id: candidate.workspace_id,
                         agent_id: candidate.agent_id,
                         state,
                         shadow_tree_sha: Some(merged_tree_sha),
-                    })
+                    })))
                 } else {
                     let summary = format!(
                         "FAILED: workspace `{}` (state {}, agent `{}`) broke verification (exit {}) in {}ms",
@@ -359,13 +529,13 @@ impl ShadowGateEngine {
                     self.git
                         .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main)?;
 
-                    Ok(GateCandidateResult {
+                    Ok(CandidateOutcome::Processed(Box::new(GateCandidateResult {
                         state_node_id: candidate.id,
                         workspace_id: candidate.workspace_id,
                         agent_id: candidate.agent_id,
                         state,
                         shadow_tree_sha: None,
-                    })
+                    })))
                 }
             }
         }
@@ -413,36 +583,7 @@ impl ShadowGate for ShadowGateEngine {
     }
 
     fn run_queue(&self) -> Result<GateRunOutcome> {
-        let _guard = self.verifier_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-        let (shadow_path, mut shadow_main) = self.ensure_shadow_workspace_inner()?;
-
-        let mut queue: Vec<StateNode> = self
-            .store
-            .list_ready_queue()?
-            .into_iter()
-            .filter(|n| n.ready_for_gate && n.verification.is_pending_gate())
-            .collect();
-        sort_chronologically(&mut queue);
-
-        let mut processed = Vec::with_capacity(queue.len());
-
-        for candidate in queue {
-            match self.process_queue_candidate(candidate, &shadow_path, &mut shadow_main) {
-                Ok(result) => processed.push(result),
-                Err(err) => {
-                    if processed.is_empty() {
-                        return Err(err);
-                    }
-                    break;
-                }
-            }
-        }
-
-        Ok(GateRunOutcome {
-            processed,
-            shadow_main_tree_sha: shadow_main,
-        })
+        self.run_queue_inner(|| self.cancelled.load(Ordering::Acquire))
     }
 }
 

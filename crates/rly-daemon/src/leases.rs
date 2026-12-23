@@ -18,7 +18,7 @@ use rly_core::{
     HookPreEditRequest, LeaseCollision, LeaseReleaseRequest, LeaseReleaseResponse,
     LeaseTouchRequest, LeaseTouchResponse, LeasesQuery, LeasesResponse, Result, RlyError,
     SemanticAlert, SemanticLease, WorkspaceRecord, WorkspaceStatus, CHANNEL_AST_ALERTS,
-    SOFT_LEASE_AGENT,
+    DAEMON_NS_RELEASED_FILES, SOFT_LEASE_AGENT,
 };
 use tracing::{debug, warn};
 
@@ -53,10 +53,13 @@ struct AlertLog {
     by_key: HashMap<AlertKey, SemanticAlert>,
 }
 
-/// Modification time each file had when its lease was explicitly released, by
-/// `(workspace id, file)`. Watcher passes over that same revision (e.g. still queued in the
-/// debounce window) must not re-acquire the lease.
-type ReleasedFiles = HashMap<(String, String), Option<SystemTime>>;
+/// Revision of a file, `None` when it does not exist.
+type Revision = Option<u64>;
+
+/// Revision each file had when its lease was explicitly released, by `(workspace id, file)`.
+/// Watcher passes over that same revision (still queued in the debounce window, or the startup
+/// scan of a restarted daemon) must not re-acquire the lease. Mirrored in the store.
+type ReleasedFiles = HashMap<(String, String), Revision>;
 
 /// In-memory bookkeeping of the soft-lease service (owned by `DaemonState`).
 #[derive(Default)]
@@ -72,6 +75,8 @@ pub struct LeaseTracker {
 /// Result of checking one prospective edit against other agents' leases.
 pub struct EditCheck {
     pub target_agent_id: String,
+    /// The edited file, relative to its workspace.
+    pub file_path: String,
     pub collisions: Vec<LeaseCollision>,
 }
 
@@ -245,7 +250,8 @@ pub(crate) fn release_locked(
         None => state.soft_leases.release_workspace(&ws.id)?,
     };
     for file in lease_files(&held).into_keys() {
-        let revision = modified_at(&root.join(&file));
+        let revision = revision(&root.join(&file));
+        save_mark(state, &ws.id, &file, revision);
         marks.insert((ws.id.clone(), file), revision);
     }
     broadcast_released(state, &ws.id, &held);
@@ -319,10 +325,18 @@ fn refresh_and_alert(
 
     let leases = {
         let mut marks = lock(&state.lease_tracker.refresh);
-        if keep_released && unchanged_since_release(state, &mut marks, ws, rel) {
+        let key = (ws.id.clone(), rel.to_string());
+        let released = marks.get(&key).copied();
+        let current = || revision(&workspace_root(state, ws).join(rel));
+        if keep_released && released.is_some_and(|released| released == current()) {
             Vec::new()
         } else {
-            refresh_file_leases(state, &ws.id, rel)?
+            let leases = refresh_file_leases(state, &ws.id, rel)?;
+            if released.is_some() {
+                marks.remove(&key);
+                delete_mark(state, &mark_key(&ws.id, rel));
+            }
+            leases
         }
     };
     let alerts = if leases.is_empty() {
@@ -342,21 +356,68 @@ pub fn touch_observed(state: &DaemonState, ws: &WorkspaceRecord, rel: &str) -> R
     refresh_and_alert(state, ws, rel, true).map(|_| ())
 }
 
-fn unchanged_since_release(
-    state: &DaemonState,
-    marks: &mut ReleasedFiles,
-    ws: &WorkspaceRecord,
-    rel: &str,
-) -> bool {
-    let key = (ws.id.clone(), rel.to_string());
-    let Some(released_revision) = marks.get(&key) else {
-        return false;
-    };
-    if *released_revision == modified_at(&workspace_root(state, ws).join(rel)) {
-        return true;
+fn mark_key(workspace_id: &str, rel: &str) -> String {
+    format!("{workspace_id}\n{rel}")
+}
+
+/// Losing a mark only means that the file may be leased again after a restart.
+fn save_mark(state: &DaemonState, workspace_id: &str, rel: &str, revision: Revision) {
+    let saved = serde_json::to_string(&revision)
+        .map_err(RlyError::from)
+        .and_then(|json| {
+            let key = mark_key(workspace_id, rel);
+            state
+                .store
+                .put_daemon_state(DAEMON_NS_RELEASED_FILES, &key, &json)
+        });
+    if let Err(err) = saved {
+        warn!(workspace_id, rel, error = %err, "failed to save lease release");
     }
-    marks.remove(&key);
-    false
+}
+
+fn delete_mark(state: &DaemonState, key: &str) {
+    if let Err(err) = state
+        .store
+        .delete_daemon_state(DAEMON_NS_RELEASED_FILES, Some(key))
+    {
+        warn!(key, error = %err, "failed to delete lease release");
+    }
+}
+
+/// Load the explicit releases recorded by previous daemons, dropping those that no longer matter:
+/// the workspace is gone, or the file changed since. Must run before the watcher's startup scan.
+pub fn restore_released(state: &DaemonState) -> Result<()> {
+    let workspaces: HashMap<String, WorkspaceRecord> = state
+        .store
+        .list_workspaces()?
+        .into_iter()
+        .filter(|ws| ws.status != WorkspaceStatus::Archived)
+        .map(|ws| (ws.id.clone(), ws))
+        .collect();
+
+    let mut marks = lock(&state.lease_tracker.refresh);
+    for (key, json) in state.store.list_daemon_state(DAEMON_NS_RELEASED_FILES)? {
+        let mark = key.split_once('\n').and_then(|(workspace_id, rel)| {
+            let ws = workspaces.get(workspace_id)?;
+            let released: Revision = serde_json::from_str(&json).ok()?;
+            (released == revision(&workspace_root(state, ws).join(rel)))
+                .then(|| ((ws.id.clone(), rel.to_string()), released))
+        });
+        match mark {
+            Some((file, released)) => {
+                marks.insert(file, released);
+            }
+            None => delete_mark(state, &key),
+        }
+    }
+    Ok(())
+}
+
+/// The file's modification time in nanoseconds, the full precision of NTFS and ext4.
+fn revision(path: &Path) -> Revision {
+    let modified = modified_at(path)?;
+    let since_epoch = modified.duration_since(SystemTime::UNIX_EPOCH);
+    Some(since_epoch.map_or(0, |d| d.as_nanos() as u64))
 }
 
 pub(crate) fn modified_at(path: &Path) -> Option<SystemTime> {
@@ -676,11 +737,17 @@ fn loaded_alert_log(state: &DaemonState) -> Result<MutexGuard<'_, AlertLog>> {
 pub struct AlertMessageIds {
     /// Every generated alert, whoever it was for.
     pub generated: HashSet<String>,
-    /// Those delivered to the queried agent whose lease is still held.
-    pub active_for_agent: HashSet<String>,
+    /// Those delivered to the editing agent about the edited file whose lease is still held.
+    pub active_for_edit: HashSet<String>,
 }
 
-pub fn alert_message_ids(state: &DaemonState, agent_id: &str) -> Result<AlertMessageIds> {
+/// Sort the generated alerts by whether they matter for `agent_id` editing `file_path`: it is
+/// either the coupled file or the leased one.
+pub fn alert_message_ids(
+    state: &DaemonState,
+    agent_id: &str,
+    file_path: &str,
+) -> Result<AlertMessageIds> {
     let held: HashSet<String> = state
         .soft_leases
         .list_leases()?
@@ -690,12 +757,13 @@ pub fn alert_message_ids(state: &DaemonState, agent_id: &str) -> Result<AlertMes
     let log = loaded_alert_log(state)?;
     let mut ids = AlertMessageIds {
         generated: HashSet::with_capacity(log.by_key.len()),
-        active_for_agent: HashSet::new(),
+        active_for_edit: HashSet::new(),
     };
     for alert in log.by_key.values() {
         ids.generated.insert(alert.id.clone());
-        if alert.target_agent_id == agent_id && held.contains(&alert.lease_id) {
-            ids.active_for_agent.insert(alert.id.clone());
+        let about_file = alert.target_file == file_path || alert.lease_file_path == file_path;
+        if alert.target_agent_id == agent_id && about_file && held.contains(&alert.lease_id) {
+            ids.active_for_edit.insert(alert.id.clone());
         }
     }
     Ok(ids)
@@ -734,6 +802,7 @@ pub fn check_prospective_edit(
     );
     Ok(Some(EditCheck {
         target_agent_id,
+        file_path: rel,
         collisions,
     }))
 }

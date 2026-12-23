@@ -6,7 +6,7 @@ use std::time::Duration;
 use rly_core::{
     format_handoff_system_prompt, new_ulid, now_ms, AdapterMode, AgentAdapter, AgentMessage,
     AgentStatus, ComputeEvent, GitPlumbing, HandoffOutcome, HandoffRequest, Result, RlyError,
-    RuntimeAgentInfo, SpawnConfig, StateNode, StateStore, StreamEvent, TokenUsage,
+    RuntimeAgentInfo, SpawnConfig, StateNode, StateStore, StreamEvent,
     VerificationState, CHANNEL_HANDOFFS,
 };
 use tokio::sync::{broadcast, Mutex, RwLock};
@@ -14,8 +14,8 @@ use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::adapters::{
-    adapter_for_cli, fold_system_prompt, materialize_ephemeral_configs, session_usage_to_turn,
-    GenericPtyAdapter, PtySession,
+    adapter_for_cli, carry_extra_args, fold_system_prompt, materialize_ephemeral_configs,
+    GenericPtyAdapter, PtySession, StreamDecoder,
 };
 use crate::handoff::{compile_handoff_brief, validate_handoff_brief};
 use crate::process::{ChildStdinWriter, ManagedChild};
@@ -252,14 +252,10 @@ impl RuntimeManager {
                     adapter_for_cli(&cli_name)
                 };
 
-                let is_agy = parser.cli_name() == "agy";
-                let mut session_totals = TokenUsage::default();
+                let mut decoder = StreamDecoder::new(parser);
 
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(mut event) = parser.parse_stream_line(&line) {
-                        if is_agy {
-                            session_usage_to_turn(&line, &mut event, &mut session_totals);
-                        }
+                    for event in decoder.decode(&line) {
                         {
                             let mut guard = agents_ref.write().await;
                             if let Some(entry) = guard.get_mut(&agent_id_clone) {
@@ -689,7 +685,9 @@ impl RuntimeManager {
             cli_binary_override: carried_override,
             extra_args: prev_spawn_config
                 .as_ref()
-                .map(|c| c.extra_args.clone())
+                .map(|c| {
+                    carry_extra_args(&c.extra_args, &previous_compute.cli, &new_compute.cli)
+                })
                 .unwrap_or_default(),
         };
 
@@ -794,13 +792,14 @@ mod tests {
         (store, git, ws)
     }
 
+    /// The dump is renamed into place, so that it is complete as soon as it exists.
     fn write_mock_stream_script(dir: &Path, name: &str, session_id: &str, dump_prompt_file: Option<&Path>) -> PathBuf {
         #[cfg(windows)]
         {
             let path = dir.join(format!("{name}.cmd"));
             let dump_line = match dump_prompt_file {
                 Some(p) => format!(
-                    "powershell -NoProfile -Command \"[Environment]::GetEnvironmentVariable('RLY_HANDOFF_SYSTEM_PROMPT') | Set-Content -LiteralPath '{}'\"\r\n",
+                    "powershell -NoProfile -Command \"[Environment]::GetEnvironmentVariable('RLY_HANDOFF_SYSTEM_PROMPT') | Set-Content -LiteralPath '{0}.tmp'; Move-Item -LiteralPath '{0}.tmp' '{0}'\"\r\n",
                     p.display()
                 ),
                 None => String::new(),
@@ -824,7 +823,7 @@ mod tests {
             let path = dir.join(format!("{name}.sh"));
             let dump_line = match dump_prompt_file {
                 Some(p) => format!(
-                    "printf '%s' \"$RLY_HANDOFF_SYSTEM_PROMPT\" > '{}'\n",
+                    "printf '%s' \"$RLY_HANDOFF_SYSTEM_PROMPT\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n",
                     p.display()
                 ),
                 None => String::new(),
@@ -1105,7 +1104,7 @@ mod tests {
                     agy_mode: None,
                     env: BTreeMap::new(),
                     cli_binary_override: Some(claude_mock),
-                    extra_args: Vec::new(),
+                    extra_args: vec!["--permission-mode".into(), "acceptEdits".into()],
                 },
                 false,
             )
@@ -1197,6 +1196,11 @@ mod tests {
         assert_eq!(
             updated_ws.head_state_id.as_deref(),
             Some(outcome.anchored_state_node.id.as_str())
+        );
+        // The chosen permission mode survives in the new CLI's own spelling.
+        assert_eq!(
+            mgr.agents.read().await["worker-backend"].spawn_config.extra_args,
+            ["--mode", "accept-edits"]
         );
         assert_eq!(updated_ws.compute, target_compute);
 

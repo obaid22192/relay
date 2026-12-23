@@ -161,11 +161,29 @@ fn has_pub_visibility(node: Node<'_>, source: &str) -> bool {
     for child in node.children(&mut cursor) {
         if child.kind() == "visibility_modifier" {
             if let Some(vis) = node_text(child, source) {
-                return vis.trim_start().starts_with("pub");
+                return is_exported_visibility(vis);
             }
         }
     }
     false
+}
+
+/// Bare `pub`, `pub(crate)`, `pub(super)`, and `pub(in crate::...)` are visible outside the
+/// current module; `pub(self)` and `pub(in self)` are strictly module-private.
+fn is_exported_visibility(vis: &str) -> bool {
+    let trimmed = vis.trim();
+    let Some(rest) = trimmed.strip_prefix("pub") else {
+        return false;
+    };
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return true;
+    }
+    if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let tokens: Vec<&str> = inner.split_whitespace().collect();
+        return !matches!(tokens.as_slice(), ["self"] | ["in", "self"]);
+    }
+    true
 }
 
 fn field_name_text<'a>(node: Node<'_>, field: &str, source: &'a str) -> Option<&'a str> {

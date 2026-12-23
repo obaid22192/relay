@@ -5,6 +5,29 @@ use tree_sitter::Node;
 
 use super::{make_symbol, node_text, unquote_string};
 
+/// Re-export edge extracted from a TypeScript / JavaScript barrel file (`export ... from '...'`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TsReexport {
+    pub specifier: String,
+    pub kind: TsReexportKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TsReexportKind {
+    /// `export * from './x'`
+    Star,
+    /// `export * as ns from './x'`
+    Namespace(String),
+    /// `export { A, B as C, default as D } from './x'` as `(original_name, exported_alias)` pairs.
+    Named(Vec<(String, String)>),
+}
+
+struct DeferredAlias<'a> {
+    local_name: String,
+    exported_alias: String,
+    stmt_node: Node<'a>,
+}
+
 pub(super) fn extract(
     root: Node<'_>,
     source: &str,
@@ -13,6 +36,8 @@ pub(super) fn extract(
     let mut symbols = Vec::new();
     let mut imports = Vec::new();
     let mut deferred_exports: HashSet<String> = HashSet::new();
+    let mut deferred_aliases: Vec<DeferredAlias<'_>> = Vec::new();
+    let mut private_methods: HashSet<String> = HashSet::new();
 
     visit_top_level(
         root,
@@ -21,6 +46,8 @@ pub(super) fn extract(
         &mut symbols,
         &mut imports,
         &mut deferred_exports,
+        &mut deferred_aliases,
+        &mut private_methods,
     );
 
     if !deferred_exports.is_empty() {
@@ -28,23 +55,133 @@ pub(super) fn extract(
             if deferred_exports.contains(&sym.name) {
                 sym.exported = true;
             } else if let Some((owner, method)) = sym.name.split_once('.') {
-                if deferred_exports.contains(owner) && !method.starts_with('#') {
+                if deferred_exports.contains(owner)
+                    && !method.starts_with('#')
+                    && !private_methods.contains(&sym.name)
+                {
                     sym.exported = true;
                 }
             }
         }
     }
 
+    // Emit exported alias symbols for local `export { local as Alias }` statements so consumers
+    // importing `{ Alias }` match leases when `local` or the export clause changes.
+    for alias in deferred_aliases {
+        if alias.exported_alias == alias.local_name || alias.exported_alias == "default" {
+            continue;
+        }
+        if symbols
+            .iter()
+            .any(|s| s.name == alias.exported_alias && s.exported)
+        {
+            continue;
+        }
+        let target_sym = symbols.iter().find(|s| s.name == alias.local_name);
+        let kind = target_sym.map_or(SymbolKind::Variable, |s| s.kind);
+        let hash_source = match target_sym {
+            Some(sym) => format!(
+                "{} export {} as {}",
+                sym.content_hash, alias.local_name, alias.exported_alias
+            ),
+            None => format!("export {} as {}", alias.local_name, alias.exported_alias),
+        };
+        symbols.push(make_symbol(
+            alias.exported_alias,
+            kind,
+            file_path,
+            alias.stmt_node,
+            source,
+            true,
+            &hash_source,
+        ));
+    }
+
     (symbols, imports)
 }
 
-fn visit_top_level(
-    parent: Node<'_>,
+/// Extract all `export ... from '...'` re-export directives from a parsed TS/JS module.
+pub(super) fn extract_reexports(root: Node<'_>, source: &str) -> Vec<TsReexport> {
+    let mut out = Vec::new();
+    collect_reexports(root, source, &mut out);
+    out
+}
+
+fn collect_reexports(parent: Node<'_>, source: &str, out: &mut Vec<TsReexport>) {
+    let mut cursor = parent.walk();
+    for child in parent.children(&mut cursor) {
+        if child.is_missing() {
+            continue;
+        }
+        match child.kind() {
+            "export_statement" => {
+                if let Some(reexp) = parse_reexport_statement(child, source) {
+                    out.push(reexp);
+                }
+            }
+            "ERROR" => collect_reexports(child, source, out),
+            _ => {}
+        }
+    }
+}
+
+fn parse_reexport_statement(node: Node<'_>, source: &str) -> Option<TsReexport> {
+    let src_node = node.child_by_field_name("source")?;
+    let specifier = unquote_string(node_text(src_node, source)?).to_string();
+    if specifier.is_empty() {
+        return None;
+    }
+
+    let pairs = extract_export_clause_pairs(node, source);
+    if !pairs.is_empty() {
+        return Some(TsReexport {
+            specifier,
+            kind: TsReexportKind::Named(pairs),
+        });
+    }
+
+    // Distinguish `export * as ns from './x'` from `export * from './x'`.
+    if let Some(ns_name) = extract_namespace_export_name(node, source) {
+        return Some(TsReexport {
+            specifier,
+            kind: TsReexportKind::Namespace(ns_name),
+        });
+    }
+
+    Some(TsReexport {
+        specifier,
+        kind: TsReexportKind::Star,
+    })
+}
+
+fn extract_namespace_export_name(export_stmt: Node<'_>, source: &str) -> Option<String> {
+    let mut cursor = export_stmt.walk();
+    for child in export_stmt.children(&mut cursor) {
+        if child.kind() == "namespace_export" {
+            let mut inner = child.walk();
+            for part in child.named_children(&mut inner) {
+                if let Some(raw) = node_text(part, source) {
+                    let name = unquote_string(raw).trim();
+                    if !name.is_empty() {
+                        return Some(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_top_level<'a>(
+    parent: Node<'a>,
     source: &str,
     file_path: &str,
     symbols: &mut Vec<SymbolDef>,
     imports: &mut Vec<ImportEdge>,
     deferred_exports: &mut HashSet<String>,
+    deferred_aliases: &mut Vec<DeferredAlias<'a>>,
+    private_methods: &mut HashSet<String>,
 ) {
     let mut cursor = parent.walk();
     for child in parent.children(&mut cursor) {
@@ -60,6 +197,8 @@ fn visit_top_level(
                     symbols,
                     imports,
                     deferred_exports,
+                    deferred_aliases,
+                    private_methods,
                 );
             }
             "import_statement" => {
@@ -76,29 +215,47 @@ fn visit_top_level(
                     symbols,
                     imports,
                     deferred_exports,
+                    deferred_aliases,
+                    private_methods,
                 );
             }
             _ => {
-                extract_declaration(child, child, false, source, file_path, symbols, imports);
+                extract_declaration(
+                    child,
+                    child,
+                    false,
+                    source,
+                    file_path,
+                    symbols,
+                    imports,
+                    private_methods,
+                );
             }
         }
     }
 }
 
-fn extract_export_statement(
-    node: Node<'_>,
+#[allow(clippy::too_many_arguments)]
+fn extract_export_statement<'a>(
+    node: Node<'a>,
     source: &str,
     file_path: &str,
     symbols: &mut Vec<SymbolDef>,
     imports: &mut Vec<ImportEdge>,
     deferred_exports: &mut HashSet<String>,
+    deferred_aliases: &mut Vec<DeferredAlias<'a>>,
+    private_methods: &mut HashSet<String>,
 ) {
-    // Re-export with `from '...'`: `export { A, B as C } from './x'`, `export * from './x'`.
+    // Re-export with `from '...'`: `export { A, B as C } from './x'`, `export * from './x'`,
+    // `export * as ns from './x'`.
     if let Some(src_node) = node.child_by_field_name("source") {
         if let Some(raw) = node_text(src_node, source) {
             let specifier = unquote_string(raw).to_string();
             if !specifier.is_empty() {
-                let imported_names = extract_export_clause_names(node, source);
+                let imported_names = extract_export_clause_pairs(node, source)
+                    .into_iter()
+                    .map(|(orig, _)| orig)
+                    .collect();
                 imports.push(ImportEdge {
                     from_file: file_path.to_string(),
                     specifier,
@@ -113,7 +270,16 @@ fn extract_export_statement(
 
     // Exported declaration: `export function ...`, `export default class ...`, `export const ...`.
     if let Some(decl) = node.child_by_field_name("declaration") {
-        extract_declaration(decl, node, true, source, file_path, symbols, imports);
+        extract_declaration(
+            decl,
+            node,
+            true,
+            source,
+            file_path,
+            symbols,
+            imports,
+            private_methods,
+        );
         return;
     }
 
@@ -164,7 +330,15 @@ fn extract_export_statement(
                         true,
                         text,
                     ));
-                    extract_class_methods(unwrapped, name, true, source, file_path, symbols);
+                    extract_class_methods(
+                        unwrapped,
+                        name,
+                        true,
+                        source,
+                        file_path,
+                        symbols,
+                        private_methods,
+                    );
                 }
             }
             _ => {}
@@ -173,34 +347,52 @@ fn extract_export_statement(
     }
 
     // Local export list without `from`: `export { Foo, Bar as Baz };`
-    for name in extract_export_clause_names(node, source) {
-        deferred_exports.insert(name);
+    for (local_name, exported_alias) in extract_export_clause_pairs(node, source) {
+        deferred_exports.insert(local_name.clone());
+        if exported_alias != local_name {
+            deferred_aliases.push(DeferredAlias {
+                local_name,
+                exported_alias,
+                stmt_node: node,
+            });
+        }
     }
 }
 
-fn extract_export_clause_names(export_stmt: Node<'_>, source: &str) -> Vec<String> {
-    let mut names = Vec::new();
+/// Extract `(original_name, exported_alias)` pairs from `export_clause` specifiers.
+fn extract_export_clause_pairs(export_stmt: Node<'_>, source: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
     let mut cursor = export_stmt.walk();
     for child in export_stmt.children(&mut cursor) {
         if child.kind() == "export_clause" {
             let mut inner = child.walk();
             for spec in child.children(&mut inner) {
                 if spec.kind() == "export_specifier" {
-                    if let Some(name_node) = spec.child_by_field_name("name") {
-                        if let Some(raw) = node_text(name_node, source) {
-                            let name = unquote_string(raw).trim();
-                            if !name.is_empty() {
-                                names.push(name.to_string());
-                            }
-                        }
+                    let Some(name_node) = spec.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let Some(raw) = node_text(name_node, source) else {
+                        continue;
+                    };
+                    let name = unquote_string(raw).trim();
+                    if name.is_empty() {
+                        continue;
                     }
+                    let alias = spec
+                        .child_by_field_name("alias")
+                        .and_then(|a| node_text(a, source))
+                        .map(|raw_alias| unquote_string(raw_alias).trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(name);
+                    pairs.push((name.to_string(), alias.to_string()));
                 }
             }
         }
     }
-    names
+    pairs
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_declaration(
     node: Node<'_>,
     outer_node: Node<'_>,
@@ -209,12 +401,22 @@ fn extract_declaration(
     file_path: &str,
     symbols: &mut Vec<SymbolDef>,
     imports: &mut Vec<ImportEdge>,
+    private_methods: &mut HashSet<String>,
 ) {
     match node.kind() {
         "ambient_declaration" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                extract_declaration(child, outer_node, exported, source, file_path, symbols, imports);
+                extract_declaration(
+                    child,
+                    outer_node,
+                    exported,
+                    source,
+                    file_path,
+                    symbols,
+                    imports,
+                    private_methods,
+                );
             }
         }
         "function_declaration" | "generator_function_declaration" | "function_signature" => {
@@ -255,7 +457,15 @@ fn extract_declaration(
                     exported,
                     text,
                 ));
-                extract_class_methods(node, &name, exported, source, file_path, symbols);
+                extract_class_methods(
+                    node,
+                    &name,
+                    exported,
+                    source,
+                    file_path,
+                    symbols,
+                    private_methods,
+                );
             }
         }
         "interface_declaration" => {
@@ -319,6 +529,7 @@ fn extract_declaration(
                 file_path,
                 symbols,
                 imports,
+                private_methods,
             );
         }
         _ => {}
@@ -364,6 +575,7 @@ fn extract_class_methods(
     source: &str,
     file_path: &str,
     symbols: &mut Vec<SymbolDef>,
+    private_methods: &mut HashSet<String>,
 ) {
     let Some(body) = class_node.child_by_field_name("body") else {
         return;
@@ -384,10 +596,14 @@ fn extract_class_methods(
                 let Some(text) = node_text(member, source) else {
                     continue;
                 };
+                let full_name = format!("{class_name}.{method_name}");
                 let is_private =
                     method_name.starts_with('#') || has_private_modifier(member, source);
+                if is_private {
+                    private_methods.insert(full_name.clone());
+                }
                 symbols.push(make_symbol(
-                    format!("{class_name}.{method_name}"),
+                    full_name,
                     SymbolKind::Method,
                     file_path,
                     member,
@@ -420,10 +636,14 @@ fn extract_class_methods(
                 let Some(text) = node_text(member, source) else {
                     continue;
                 };
+                let full_name = format!("{class_name}.{method_name}");
                 let is_private =
                     method_name.starts_with('#') || has_private_modifier(member, source);
+                if is_private {
+                    private_methods.insert(full_name.clone());
+                }
                 symbols.push(make_symbol(
-                    format!("{class_name}.{method_name}"),
+                    full_name,
                     SymbolKind::Method,
                     file_path,
                     member,
@@ -456,6 +676,7 @@ fn extract_variable_declaration(
     file_path: &str,
     symbols: &mut Vec<SymbolDef>,
     imports: &mut Vec<ImportEdge>,
+    private_methods: &mut HashSet<String>,
 ) {
     let decl_kind_kw = decl_node
         .child_by_field_name("kind")
@@ -544,7 +765,15 @@ fn extract_variable_declaration(
 
         if let Some(val) = unwrapped_val {
             if val.kind() == "class" {
-                extract_class_methods(val, name, exported, source, file_path, symbols);
+                extract_class_methods(
+                    val,
+                    name,
+                    exported,
+                    source,
+                    file_path,
+                    symbols,
+                    private_methods,
+                );
             }
         }
     }

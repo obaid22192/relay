@@ -81,17 +81,14 @@ pub struct TokenUsage {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
-    #[serde(default = "default_context_window")]
+    /// Window reported by the CLI; `0` (the default) = not reported.
+    #[serde(default)]
     pub context_window: u64,
     #[serde(default)]
     pub cost_usd: f64,
     /// Context-window occupancy gauge as of the latest model call (`0` = not reported).
     #[serde(default)]
     pub context_used: u64,
-}
-
-fn default_context_window() -> u64 {
-    DEFAULT_CONTEXT_WINDOW
 }
 
 impl Default for TokenUsage {
@@ -101,7 +98,7 @@ impl Default for TokenUsage {
             output_tokens: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
-            context_window: DEFAULT_CONTEXT_WINDOW,
+            context_window: 0,
             cost_usd: 0.0,
             context_used: 0,
         }
@@ -519,8 +516,11 @@ mod tests {
             output_tokens: 50,
             cache_read_tokens: 25,
             cache_write_tokens: 25,
+            context_window: DEFAULT_CONTEXT_WINDOW,
             ..TokenUsage::default()
         };
+        assert_eq!(TokenUsage::default().context_window, 0);
+        assert_eq!(TokenUsage::default().utilization(), 0.0);
         assert_eq!(usage.context_tokens(), 200);
         assert!((usage.utilization() - 0.001).abs() < 1e-9);
     }

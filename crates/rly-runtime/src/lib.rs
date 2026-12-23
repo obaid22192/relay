@@ -4,8 +4,8 @@ pub mod manager;
 pub mod process;
 
 pub use adapters::{
-    adapter_for_cli, materialize_ephemeral_configs, AntigravityAdapter, ClaudeAdapter,
-    EphemeralConfigFiles, GenericPtyAdapter, PtySession,
+    adapter_for_cli, materialize_ephemeral_configs, permission_mode_args, AntigravityAdapter,
+    ClaudeAdapter, EphemeralConfigFiles, GenericPtyAdapter, PtySession,
 };
 pub use handoff::{compile_handoff_brief, validate_handoff_brief};
 pub use manager::RuntimeManager;

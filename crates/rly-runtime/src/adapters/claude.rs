@@ -30,6 +30,8 @@ impl AgentAdapter for ClaudeAdapter {
             "stream-json".to_string(),
             "--output-format".to_string(),
             "stream-json".to_string(),
+            // Without it `claude -p` refuses `--output-format stream-json` and exits 1.
+            "--verbose".to_string(),
         ];
 
         let model = config.compute.model.trim();

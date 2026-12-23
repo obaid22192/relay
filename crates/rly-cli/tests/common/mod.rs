@@ -680,10 +680,474 @@ pub enum MockTurnMode {
     WaitForFile(PathBuf),
 }
 
+/// One model call inside a simulated multi-call agent turn (used by Wave 4 telemetry mocks).
+#[derive(Debug, Clone)]
+pub struct MockModelCall {
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    /// Tool name to emit for intermediate calls (None -> assistant text).
+    pub tool_name: Option<String>,
+}
+
+/// One scripted user turn for [`create_scripted_usage_mock_cli`].
+#[derive(Debug, Clone)]
+pub struct MockUsageTurn {
+    /// Sequence of model calls made within this single turn (each resending context).
+    pub calls: Vec<MockModelCall>,
+    /// Context window reported by the CLI (`None` or `Some(0)` -> CLI reports no window).
+    pub context_window: Option<u64>,
+    /// Optional gate file: after emitting all mid-turn calls, wait until this file exists
+    /// before emitting the closing `result` (`TurnComplete`) line.
+    pub hold_before_result_file: Option<PathBuf>,
+    /// Optional gate file: wait until this file exists before emitting the *final* call and
+    /// closing `result` (useful for testing mid-turn telemetry before the turn ends).
+    pub hold_after_first_call_file: Option<PathBuf>,
+}
+
+/// Running totals of one mock CLI process. Both CLIs report some counters for the whole session:
+/// `agy` its token usage, Claude `total_cost_usd` and `modelUsage`.
+#[derive(Debug, Clone, Default)]
+pub struct MockSessionTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// Render per-call + closing NDJSON lines for one Claude or `agy` turn.
+pub fn render_mock_turn_ndjson(
+    cli: &str,
+    session_id: &str,
+    model: &str,
+    turn_idx: usize,
+    turn: &MockUsageTurn,
+    session: &mut MockSessionTotals,
+) -> (Vec<String>, Vec<String>, String) {
+    let is_agy = cli.eq_ignore_ascii_case("agy") || cli.eq_ignore_ascii_case("antigravity");
+    let mut before_hold = Vec::new();
+    let mut after_hold = Vec::new();
+
+    let mut sum_in = 0u64;
+    let mut sum_out = 0u64;
+    let mut sum_cr = 0u64;
+    let mut sum_cw = 0u64;
+    let mut sum_cost = 0.0f64;
+
+    for (call_idx, call) in turn.calls.iter().enumerate() {
+        sum_in = sum_in.saturating_add(call.input_tokens);
+        sum_out = sum_out.saturating_add(call.output_tokens);
+        sum_cr = sum_cr.saturating_add(call.cache_read_tokens);
+        sum_cw = sum_cw.saturating_add(call.cache_write_tokens);
+        sum_cost += call.cost_usd;
+
+        let target = if turn.hold_after_first_call_file.is_some() && call_idx > 0 {
+            &mut after_hold
+        } else {
+            &mut before_hold
+        };
+
+        if is_agy {
+            let step_index = (turn_idx * 10 + call_idx * 2 + 1) as u64;
+            target.push(
+                serde_json::json!({
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": session_id,
+                        "step_type": "agent_response",
+                        "step_index": step_index,
+                        "state": "DONE",
+                        "text_delta": format!("turn {turn_idx} call {call_idx} ok"),
+                        "usage": {
+                            "input_tokens": call.input_tokens,
+                            "output_tokens": call.output_tokens,
+                            "cache_read_tokens": call.cache_read_tokens,
+                            "cache_write_tokens": call.cache_write_tokens
+                        }
+                    }
+                })
+                .to_string(),
+            );
+            if let Some(tool) = &call.tool_name {
+                for state in ["ACTIVE", "DONE"] {
+                    target.push(
+                        serde_json::json!({
+                            "event": "step_update",
+                            "step_update": {
+                                "conversation_id": session_id,
+                                "step_type": "tool",
+                                "step_index": step_index + 1,
+                                "state": state,
+                                "tool_name": tool,
+                                "tool_info": { "parameters": { "Path": "src/lib.rs" } }
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        } else {
+            let msg_id = format!("msg_t{turn_idx}_c{call_idx}");
+            let content = if let Some(tool) = &call.tool_name {
+                serde_json::json!([{
+                    "type": "tool_use",
+                    "id": format!("tu_t{turn_idx}_c{call_idx}"),
+                    "name": tool,
+                    "input": { "file_path": "src/lib.rs" }
+                }])
+            } else {
+                serde_json::json!([{
+                    "type": "text",
+                    "text": format!("turn {turn_idx} call {call_idx} ok")
+                }])
+            };
+            let usage_obj = serde_json::json!({
+                "input_tokens": call.input_tokens,
+                "output_tokens": call.output_tokens,
+                "cache_read_input_tokens": call.cache_read_tokens,
+                "cache_creation_input_tokens": call.cache_write_tokens
+            });
+            target.push(
+                serde_json::json!({
+                    "type": "assistant",
+                    "parent_tool_use_id": serde_json::Value::Null,
+                    "session_id": session_id,
+                    "message": {
+                        "id": msg_id,
+                        "model": model,
+                        "role": "assistant",
+                        "content": content,
+                        "usage": usage_obj
+                    }
+                })
+                .to_string(),
+            );
+            if call.tool_name.is_some() {
+                target.push(
+                    serde_json::json!({
+                        "type": "user",
+                        "message": {
+                            "role": "user",
+                            "content": [{
+                                "type": "tool_result",
+                                "tool_use_id": format!("tu_t{turn_idx}_c{call_idx}"),
+                                "content": "ok"
+                            }]
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+
+    session.input_tokens = session.input_tokens.saturating_add(sum_in);
+    session.output_tokens = session.output_tokens.saturating_add(sum_out);
+    session.cache_read_tokens = session.cache_read_tokens.saturating_add(sum_cr);
+    session.cache_write_tokens = session.cache_write_tokens.saturating_add(sum_cw);
+    session.cost_usd += sum_cost;
+
+    let result_line = if is_agy {
+        let mut usage_obj = serde_json::json!({
+            "input_tokens": session.input_tokens,
+            "output_tokens": session.output_tokens,
+            "cache_read_tokens": session.cache_read_tokens,
+            "cache_write_tokens": session.cache_write_tokens
+        });
+        if let Some(win) = turn.context_window.filter(|&w| w > 0) {
+            usage_obj["context_window"] = serde_json::json!(win);
+        }
+        serde_json::json!({
+            "event": "result",
+            "result": {
+                "conversation_id": session_id,
+                "status": "SUCCESS",
+                "response": format!("turn {turn_idx} complete"),
+                "usage": usage_obj
+            }
+        })
+        .to_string()
+    } else {
+        let mut obj = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "session_id": session_id,
+            "result": format!("turn {turn_idx} complete"),
+            "is_error": false,
+            "total_cost_usd": session.cost_usd,
+            "usage": {
+                "input_tokens": sum_in,
+                "output_tokens": sum_out,
+                "cache_read_input_tokens": sum_cr,
+                "cache_creation_input_tokens": sum_cw,
+                "iterations": turn.calls.last().map(|call| serde_json::json!([{
+                    "type": "message",
+                    "input_tokens": call.input_tokens,
+                    "output_tokens": call.output_tokens,
+                    "cache_read_input_tokens": call.cache_read_tokens,
+                    "cache_creation_input_tokens": call.cache_write_tokens
+                }]))
+            }
+        });
+        if let Some(win) = turn.context_window.filter(|&w| w > 0) {
+            obj["modelUsage"] = serde_json::json!({
+                model: {
+                    "inputTokens": session.input_tokens,
+                    "outputTokens": session.output_tokens,
+                    "cacheReadInputTokens": session.cache_read_tokens,
+                    "cacheCreationInputTokens": session.cache_write_tokens,
+                    "costUSD": session.cost_usd,
+                    "contextWindow": win
+                }
+            });
+        }
+        obj.to_string()
+    };
+
+    (before_hold, after_hold, result_line)
+}
+
+/// Unix body of [`create_scripted_usage_mock_cli`]. A raw string: Python needs its indentation,
+/// which `\` line continuations would strip.
+#[cfg(not(windows))]
+const SCRIPTED_MOCK_PY: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+with open(__ARGS_LOG__, 'a') as f:
+    for a in sys.argv[1:]:
+        f.write(a + '\n')
+with open(__SCRIPT__) as f:
+    cfg = json.load(f)
+spawn_num = 1
+if os.path.exists(__COUNTER__):
+    with open(__COUNTER__) as f:
+        spawn_num = int(f.read().strip()) + 1
+with open(__COUNTER__, 'w') as f:
+    f.write(str(spawn_num))
+print(cfg['init_line'], flush=True)
+turn_idx = 0
+# readline, not `for line in sys.stdin`: a turn must be handled as soon as its line arrives.
+for line in iter(sys.stdin.readline, ''):
+    line = line.rstrip('\r\n')
+    if __USER_TAG__ not in line:
+        continue
+    with open(__STDIN_LOG__, 'a') as f:
+        f.write(line + '\n')
+    if spawn_num == 1 and turn_idx < len(cfg['turns']):
+        t = cfg['turns'][turn_idx]
+        turn_idx += 1
+        for ev in t['before_hold']:
+            print(ev, flush=True)
+        gate = t.get('hold_after_first_call_file')
+        while gate and not os.path.exists(gate):
+            time.sleep(0.02)
+        for ev in t['after_hold']:
+            print(ev, flush=True)
+        gate = t.get('hold_before_result_file')
+        while gate and not os.path.exists(gate):
+            time.sleep(0.02)
+        print(t['result_line'], flush=True)
+    else:
+        for ev in cfg['fallback_before']:
+            print(ev, flush=True)
+        print(cfg['fallback_result'], flush=True)
+"#;
+
+/// Create a mock stream-json CLI (`claude` or `agy`) that emits scripted multi-call turns
+/// (one turn per stdin user turn; if a handoff respawns the CLI, a counter file lets the
+/// respawned instance know it is a fresh process and emit small fresh-session usage).
+pub fn create_scripted_usage_mock_cli(
+    dir: &Path,
+    name: &str,
+    cli: &str,
+    model: &str,
+    args_log: &Path,
+    stdin_log: &Path,
+    turns: &[MockUsageTurn],
+) -> PathBuf {
+    let is_agy = cli.eq_ignore_ascii_case("agy") || cli.eq_ignore_ascii_case("antigravity");
+    let session_id = if is_agy {
+        format!("conv_w4_{name}")
+    } else {
+        format!("sess_w4_{name}")
+    };
+    let expected_tag = if is_agy {
+        r#""event":"user""#
+    } else {
+        r#""type":"user""#
+    };
+    let init_line = if is_agy {
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": session_id,
+            "init": { "model": model }
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": session_id,
+            "model": model
+        })
+        .to_string()
+    };
+
+    // Track spawns across respawns so the first spawn runs `turns` and a respawned process
+    // emits small fresh-context usage (instead of re-triggering handoff immediately).
+    let spawn_counter = dir.join(format!("mock_{name}_spawns.count"));
+    let script_file = dir.join(format!("mock_{name}_turns.json"));
+
+    let mut session_totals = MockSessionTotals::default();
+    let mut rendered_turns = Vec::with_capacity(turns.len());
+    for (idx, turn) in turns.iter().enumerate() {
+        let (before_hold, after_hold, result_line) = render_mock_turn_ndjson(
+            cli,
+            &session_id,
+            model,
+            idx + 1,
+            turn,
+            &mut session_totals,
+        );
+        rendered_turns.push(serde_json::json!({
+            "before_hold": before_hold,
+            "after_hold": after_hold,
+            "result_line": result_line,
+            "hold_after_first_call_file": turn.hold_after_first_call_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "hold_before_result_file": turn.hold_before_result_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        }));
+    }
+
+    let fallback_turn = MockUsageTurn {
+        calls: vec![MockModelCall {
+            input_tokens: 120,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 30,
+            cost_usd: 0.001,
+            tool_name: None,
+        }],
+        context_window: turns.last().and_then(|t| t.context_window),
+        hold_before_result_file: None,
+        hold_after_first_call_file: None,
+    };
+    let mut fresh_totals = MockSessionTotals::default();
+    let (fb_before, _, fb_result) = render_mock_turn_ndjson(
+        cli,
+        &format!("{session_id}_respawn"),
+        model,
+        99,
+        &fallback_turn,
+        &mut fresh_totals,
+    );
+
+    let payload = serde_json::json!({
+        "init_line": init_line,
+        "turns": rendered_turns,
+        "fallback_before": fb_before,
+        "fallback_result": fb_result,
+    });
+    fs::write(
+        &script_file,
+        serde_json::to_string_pretty(&payload).expect("serialize mock turns"),
+    )
+    .expect("write mock turns json");
+
+    #[cfg(windows)]
+    {
+        let ps1_path = dir.join(format!("mock_{name}.ps1"));
+        let stdin_escaped = stdin_log.to_string_lossy().replace('\'', "''");
+        let script_escaped = script_file.to_string_lossy().replace('\'', "''");
+        let counter_escaped = spawn_counter.to_string_lossy().replace('\'', "''");
+
+        let ps1 = format!(
+            "$stdinLog = '{stdin_escaped}'\r\n\
+             $cfg = Get-Content -LiteralPath '{script_escaped}' -Raw | ConvertFrom-Json\r\n\
+             $spawnNum = 1\r\n\
+             if (Test-Path -LiteralPath '{counter_escaped}') {{\r\n\
+                 $spawnNum = ([int](Get-Content -LiteralPath '{counter_escaped}' -Raw).Trim()) + 1\r\n\
+             }}\r\n\
+             [System.IO.File]::WriteAllText('{counter_escaped}', $spawnNum.ToString())\r\n\
+             [Console]::Out.WriteLine($cfg.init_line)\r\n\
+             [Console]::Out.Flush()\r\n\
+             $turnIdx = 0\r\n\
+             while ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n\
+                 if ($line.Contains('{expected_tag}')) {{\r\n\
+                     [System.IO.File]::AppendAllText($stdinLog, $line + \"`n\")\r\n\
+                     if ($spawnNum -eq 1 -and $turnIdx -lt $cfg.turns.Count) {{\r\n\
+                         $t = $cfg.turns[$turnIdx]\r\n\
+                         $turnIdx++\r\n\
+                         foreach ($ev in $t.before_hold) {{ [Console]::Out.WriteLine($ev) }}\r\n\
+                         [Console]::Out.Flush()\r\n\
+                         if ($null -ne $t.hold_after_first_call_file -and $t.hold_after_first_call_file -ne '') {{\r\n\
+                             while (-not (Test-Path -LiteralPath $t.hold_after_first_call_file)) {{ Start-Sleep -Milliseconds 20 }}\r\n\
+                         }}\r\n\
+                         foreach ($ev in $t.after_hold) {{ [Console]::Out.WriteLine($ev) }}\r\n\
+                         [Console]::Out.Flush()\r\n\
+                         if ($null -ne $t.hold_before_result_file -and $t.hold_before_result_file -ne '') {{\r\n\
+                             while (-not (Test-Path -LiteralPath $t.hold_before_result_file)) {{ Start-Sleep -Milliseconds 20 }}\r\n\
+                         }}\r\n\
+                         [Console]::Out.WriteLine($t.result_line)\r\n\
+                     }} else {{\r\n\
+                         foreach ($ev in $cfg.fallback_before) {{ [Console]::Out.WriteLine($ev) }}\r\n\
+                         [Console]::Out.WriteLine($cfg.fallback_result)\r\n\
+                     }}\r\n\
+                 }}\r\n\
+                 [Console]::Out.Flush()\r\n\
+             }}\r\n"
+        );
+        fs::write(&ps1_path, ps1).expect("write scripted mock .ps1");
+
+        let cmd_path = dir.join(format!("mock_{name}.cmd"));
+        let args_str = args_log.to_string_lossy();
+        let ps1_str = ps1_path.to_string_lossy();
+        let cmd = format!(
+            "@echo off\r\n\
+             :argloop\r\n\
+             if \"%~1\"==\"\" goto argdone\r\n\
+             >> \"{args_str}\" echo.%~1\r\n\
+             shift\r\n\
+             goto argloop\r\n\
+             :argdone\r\n\
+             powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{ps1_str}\"\r\n"
+        );
+        fs::write(&cmd_path, cmd).expect("write scripted mock .cmd");
+        cmd_path
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let py_path = dir.join(format!("mock_{name}.py"));
+        let stdin_str = stdin_log.to_string_lossy();
+        let script_str = script_file.to_string_lossy();
+        let counter_str = spawn_counter.to_string_lossy();
+        let args_str = args_log.to_string_lossy();
+
+        // `{:?}` of a path is also a valid Python string literal.
+        let py = SCRIPTED_MOCK_PY
+            .replace("__ARGS_LOG__", &format!("{args_str:?}"))
+            .replace("__SCRIPT__", &format!("{script_str:?}"))
+            .replace("__COUNTER__", &format!("{counter_str:?}"))
+            .replace("__STDIN_LOG__", &format!("{stdin_str:?}"))
+            .replace("__USER_TAG__", &format!("{expected_tag:?}"));
+        fs::write(&py_path, py).expect("write scripted mock .py");
+        let mut perms = fs::metadata(&py_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&py_path, perms).expect("chmod +x");
+        py_path
+    }
+}
+
 /// Create a mock stream-json CLI executable that:
 /// 1. Records every CLI argument (one per line) to `args_log`.
 /// 2. Emits valid NDJSON events on stdout (`agy` speaks the real `agy 1.6.3` `event`-tagged
-///    protocol: `init`, `step_update`, `result`; `claude` speaks `type`-tagged stream-json).
+///    protocol: `init`, `step_update`, `result`; `claude` speaks `type`-tagged stream-json)
+///    with realistic multi-call usage (two small calls per turn so existing tests' thresholds
+///    stay untouched while exercising multi-call usage parsing).
 /// 3. Reads lines continuously from stdin, validating the vendor user-turn envelope
 ///    (`"event":"user"` for `agy`, `"type":"user"` for `claude`) and appending each received line
 ///    to `stdin_log`.
@@ -718,18 +1182,20 @@ pub fn create_mock_cli_with_turn_control(
         "sonnet"
     };
 
-    let (init_line, ready_step, ready_result, ack_step, ack_result, expected_tag) = if is_agy {
+    let (init_line, ready_call1, ready_step, ready_result, ack_call1, ack_step, ack_result, expected_tag) = if is_agy {
         (
             format!(
                 r#"{{"event":"init","conversation_id":"{session_id}","init":{{"model":"{model}"}}}}"#
             ),
-            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Mock agy ready"}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":1,"state":"DONE","tool_name":"read_file","tool_info":{"output":"ok"},"usage":{"input_tokens":60,"output_tokens":10}}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":2,"text_delta":"Mock agy ready","usage":{"input_tokens":40,"cache_read_tokens":70,"output_tokens":10}}}"#.to_string(),
             format!(
-                r#"{{"event":"result","result":{{"conversation_id":"{session_id}","status":"SUCCESS","response":"Mock agy ready","usage":{{"input_tokens":100,"output_tokens":20}}}}}}"#
+                r#"{{"event":"result","result":{{"conversation_id":"{session_id}","status":"SUCCESS","response":"Mock agy ready","usage":{{"input_tokens":100,"cache_read_tokens":70,"output_tokens":20}}}}}}"#
             ),
-            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Mock agy received prompt"}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"state":"DONE","tool_name":"read_file","tool_info":{"output":"ok"},"usage":{"input_tokens":30,"cache_read_tokens":120,"output_tokens":15}}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":4,"text_delta":"Mock agy received prompt","usage":{"input_tokens":20,"cache_read_tokens":165,"output_tokens":15}}}"#.to_string(),
             format!(
-                r#"{{"event":"result","result":{{"conversation_id":"{session_id}","status":"SUCCESS","response":"ack","usage":{{"input_tokens":150,"output_tokens":30}}}}}}"#
+                r#"{{"event":"result","result":{{"conversation_id":"{session_id}","status":"SUCCESS","response":"ack","usage":{{"input_tokens":150,"cache_read_tokens":355,"output_tokens":50}}}}}}"#
             ),
             r#""event":"user""#,
         )
@@ -738,13 +1204,23 @@ pub fn create_mock_cli_with_turn_control(
             format!(
                 r#"{{"type":"system","subtype":"init","session_id":"{session_id}","model":"{model}"}}"#
             ),
-            format!(r#"{{"type":"assistant","text":"Mock {cli} ready"}}"#),
             format!(
-                r#"{{"type":"result","session_id":"{session_id}","result":"Mock {cli} ready","is_error":false,"total_cost_usd":0.01,"usage":{{"input_tokens":100,"output_tokens":20}}}}"#
+                r#"{{"type":"assistant","message":{{"id":"msg_init_1","model":"{model}","role":"assistant","content":[{{"type":"tool_use","id":"tu_init_1","name":"Read","input":{{"file_path":"src/lib.rs"}}}}],"usage":{{"input_tokens":60,"output_tokens":10}}}}}}"#
             ),
-            format!(r#"{{"type":"assistant","text":"Mock {cli} received prompt"}}"#),
             format!(
-                r#"{{"type":"result","session_id":"{session_id}","result":"ack","is_error":false,"total_cost_usd":0.01,"usage":{{"input_tokens":50,"output_tokens":10}}}}"#
+                r#"{{"type":"assistant","message":{{"id":"msg_init_2","model":"{model}","role":"assistant","content":[{{"type":"text","text":"Mock {cli} ready"}}],"usage":{{"input_tokens":40,"cache_read_input_tokens":70,"output_tokens":10}}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"result","session_id":"{session_id}","result":"Mock {cli} ready","is_error":false,"total_cost_usd":0.01,"usage":{{"input_tokens":100,"cache_read_input_tokens":70,"output_tokens":20}}}}"#
+            ),
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"msg_ack_1","model":"{model}","role":"assistant","content":[{{"type":"tool_use","id":"tu_ack_1","name":"Read","input":{{"file_path":"src/lib.rs"}}}}],"usage":{{"input_tokens":30,"cache_read_input_tokens":120,"output_tokens":5}}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"msg_ack_2","model":"{model}","role":"assistant","content":[{{"type":"text","text":"Mock {cli} received prompt"}}],"usage":{{"input_tokens":20,"cache_read_input_tokens":155,"output_tokens":5}}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"result","session_id":"{session_id}","result":"ack","is_error":false,"total_cost_usd":0.01,"usage":{{"input_tokens":50,"cache_read_input_tokens":275,"output_tokens":10}}}}"#
             ),
             r#""type":"user""#,
         )
@@ -773,12 +1249,14 @@ pub fn create_mock_cli_with_turn_control(
         let ps1 = format!(
             "$stdinLog = '{stdin_escaped}'\r\n\
              [Console]::Out.WriteLine('{init_line}')\r\n\
+             [Console]::Out.WriteLine('{ready_call1}')\r\n\
              [Console]::Out.WriteLine('{ready_step}')\r\n\
              [Console]::Out.WriteLine('{ready_result}')\r\n\
              [Console]::Out.Flush()\r\n\
              while ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n\
                  if ($line.Contains('{expected_tag}')) {{\r\n\
                      [System.IO.File]::AppendAllText($stdinLog, $line + \"`n\")\r\n\
+                     [Console]::Out.WriteLine('{ack_call1}')\r\n\
                      [Console]::Out.WriteLine('{ack_step}')\r\n\
              {turn_completion_block}\
                  }} else {{\r\n\
@@ -831,12 +1309,14 @@ pub fn create_mock_cli_with_turn_control(
             "#!/usr/bin/env sh\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{args_str}\"; done\n\
              printf '%s\\n' '{init_line}'\n\
+             printf '%s\\n' '{ready_call1}'\n\
              printf '%s\\n' '{ready_step}'\n\
              printf '%s\\n' '{ready_result}'\n\
              while IFS= read -r line; do\n\
                case \"$line\" in\n\
                  *'{expected_tag}'*)\n\
                    printf '%s\\n' \"$line\" >> \"{stdin_str}\"\n\
+                   printf '%s\\n' '{ack_call1}'\n\
                    printf '%s\\n' '{ack_step}'\n\
              {turn_completion_block}\
                    ;;\n\

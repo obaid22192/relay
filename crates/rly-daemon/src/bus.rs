@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rly_core::{
@@ -88,8 +89,8 @@ pub async fn pre_edit_hook(
 }
 
 /// Check the prospective edit against other agents' soft leases and render the injectable context
-/// block: `SEMANTIC ALERT` lines for its collisions, then pinned `#team-decisions` and other
-/// recent `#ast-alerts`.
+/// block: `SEMANTIC ALERT` lines for its collisions, then pinned `#team-decisions` and those
+/// recent `#ast-alerts` that the collisions do not already say.
 fn handle_pre_edit_hook(
     state: &DaemonState,
     req: &HookPreEditRequest,
@@ -105,14 +106,19 @@ fn handle_pre_edit_hook(
     let mut alerts = state.store.list_messages(Some(CHANNEL_AST_ALERTS))?;
     let mut context_alerts = None;
     if let Some(edit) = &edit {
-        let ids = leases::alert_message_ids(state, &edit.target_agent_id)?;
-        alerts.retain(|m| !ids.generated.contains(&m.id) || ids.active_for_agent.contains(&m.id));
-        // Leases that matter for this edit are rendered from `collisions`; repeating the agent's
-        // alerts about other files would only be noise.
-        let mut posted = alerts.clone();
-        posted.retain(|m| !ids.generated.contains(&m.id));
-        keep_most_recent(&mut posted);
-        context_alerts = Some(posted);
+        // The agent's alerts about other files would only be noise.
+        let ids = leases::alert_message_ids(state, &edit.target_agent_id, &edit.file_path)?;
+        alerts.retain(|m| !ids.generated.contains(&m.id) || ids.active_for_edit.contains(&m.id));
+        // Collisions are rendered on their own. The holder of a lease has none when it edits the
+        // leased file: only its alert tells it about the other agent's coupled change.
+        let mut said: HashSet<&str> = edit.collisions.iter().map(|c| c.message.as_str()).collect();
+        let mut unsaid: Vec<AgentMessage> = alerts
+            .iter()
+            .filter(|m| !ids.generated.contains(&m.id) || said.insert(&m.body))
+            .cloned()
+            .collect();
+        keep_most_recent(&mut unsaid);
+        context_alerts = Some(unsaid);
     }
     keep_most_recent(&mut alerts);
 

@@ -1425,6 +1425,7 @@ name = "rly-gate"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libc",
  "rly-core",
  "serde",
  "serde_json",
@@ -1437,6 +1438,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "ulid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

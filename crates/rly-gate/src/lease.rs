@@ -124,7 +124,8 @@ impl SoftLeaseEngine {
             .list_semantic_leases()?
             .into_iter()
             .filter(|l| {
-                l.workspace_id == workspace.id && normalize_rel_path(&l.file_path) == norm_path
+                l.workspace_id == workspace.id
+                    && same_rel_path(&normalize_rel_path(&l.file_path), &norm_path)
             })
             .map(|l| (l.symbol_name, (l.id, l.acquired_at_ms)))
             .collect();
@@ -194,7 +195,9 @@ impl SoftLeaseEngine {
         rel_path: &str,
         symbols: &[String],
     ) -> Result<Vec<LeaseCollision>> {
-        let target_file = normalize_rel_path(rel_path);
+        let raw_target = normalize_rel_path(rel_path);
+        let target_file =
+            crate::indexer::canonicalize_existing_rel(editor_root, &raw_target).unwrap_or(raw_target);
         let all_leases = self.store.list_semantic_leases()?;
         let other_leases: Vec<SemanticLease> = all_leases
             .into_iter()
@@ -213,7 +216,7 @@ impl SoftLeaseEngine {
         if !symbol_set.is_empty() {
             for lease in &other_leases {
                 let lease_file = normalize_rel_path(&lease.file_path);
-                if lease_file == target_file
+                if same_rel_path(&lease_file, &target_file)
                     && lease.symbol_name != FILE_LEASE_SYMBOL
                     && symbol_set.contains(lease.symbol_name.as_str())
                     && seen_lease_ids.insert(lease.id.clone())
@@ -232,7 +235,7 @@ impl SoftLeaseEngine {
         // 2. SameFile collisions on `target_file`.
         for lease in &other_leases {
             let lease_file = normalize_rel_path(&lease.file_path);
-            if lease_file == target_file && seen_lease_ids.insert(lease.id.clone()) {
+            if same_rel_path(&lease_file, &target_file) && seen_lease_ids.insert(lease.id.clone()) {
                 collisions.push(build_collision(
                     LeaseCollisionKind::SameFile,
                     lease,
@@ -260,7 +263,7 @@ impl SoftLeaseEngine {
                         continue;
                     }
                     let lease_file = normalize_rel_path(&lease.file_path);
-                    if resolved_norm.iter().any(|rf| rf == &lease_file)
+                    if resolved_norm.iter().any(|rf| same_rel_path(rf, &lease_file))
                         && import_edge_matches_lease(edge, lease)
                         && seen_lease_ids.insert(lease.id.clone())
                     {
@@ -297,7 +300,8 @@ impl SoftLeaseEngine {
         let holder_leases: Vec<&SemanticLease> = all_leases
             .iter()
             .filter(|l| {
-                l.workspace_id == workspace.id && normalize_rel_path(&l.file_path) == norm_path
+                l.workspace_id == workspace.id
+                    && same_rel_path(&normalize_rel_path(&l.file_path), &norm_path)
             })
             .collect();
 
@@ -332,7 +336,7 @@ impl SoftLeaseEngine {
             let mut fallback_rel_idx: Option<Option<FileIndex>> = None;
 
             for (other_file, other_file_leases) in &other_by_file {
-                if other_file == &norm_path {
+                if same_rel_path(other_file, &norm_path) {
                     for h_lease in &holder_leases {
                         results.push((
                             other_ws.clone(),
@@ -356,7 +360,7 @@ impl SoftLeaseEngine {
                         if !edge
                             .resolved_files
                             .iter()
-                            .any(|rf| normalize_rel_path(rf) == norm_path)
+                            .any(|rf| same_rel_path(&normalize_rel_path(rf), &norm_path))
                         {
                             continue;
                         }
@@ -395,7 +399,7 @@ impl SoftLeaseEngine {
                     let matching_edge = rel_idx.imports.iter().find(|edge| {
                         edge.resolved_files
                             .iter()
-                            .any(|rf| normalize_rel_path(rf) == *other_file)
+                            .any(|rf| same_rel_path(&normalize_rel_path(rf), other_file))
                             && other_file_leases
                                 .iter()
                                 .any(|ol| import_edge_matches_lease(edge, ol))
@@ -431,6 +435,14 @@ impl SoftLeaseEngine {
     /// Release every lease held by `workspace_id` (e.g. after `VERIFIED_INTEGRATED`).
     pub fn release_workspace(&self, workspace_id: &str) -> Result<usize> {
         self.store.delete_semantic_leases(workspace_id, None)
+    }
+}
+
+fn same_rel_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
     }
 }
 

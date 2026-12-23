@@ -2,14 +2,20 @@
 //!
 //! Vendor differences (checked live against Claude Code 2.1.357 and `agy` 1.6.3):
 //!
-//! * **Claude Code** takes hooks and an `env` block from the `--settings` file. Hook commands run
-//!   in `sh`, or Git Bash on Windows (PowerShell when Git Bash is missing).
+//! * **Claude Code** takes hooks, permissions and an `env` block from the `--settings` file, and MCP
+//!   servers from `--mcp-config`. A hook with `args` is spawned directly; one without runs in `sh`,
+//!   or on Windows in Git Bash, or in PowerShell when Git Bash is missing.
 //! * **Antigravity** aborts at startup on unknown `--settings` keys (`unknown setting "hooks"`),
-//!   and `hooks`, `mcpServers`, `env` and `relay` are all unknown. It loads hooks only from
-//!   `<workspace folder>/.agents/hooks.json`, so they are written to
-//!   `.relay/runtime/<agent>/.agents/hooks.json`, and `AntigravityAdapter` passes
-//!   `--add-dir .relay/runtime/<agent>` to load it. Hook commands run through `cmd /c` on Windows and
-//!   `sh -c` elsewhere.
+//!   and `hooks`, `mcpServers`, `env` and `relay` are all unknown. `AntigravityAdapter` therefore
+//!   passes `--add-dir .relay/runtime/<agent>`, which makes `agy` load two things from there for
+//!   this session only:
+//!   * `.agents/hooks.json`. Hook commands run through `cmd /c` on Windows and `sh -c` elsewhere.
+//!   * `.agents/plugins/relay/`, a plugin whose `mcp_config.json` starts the Relay MCP bridge. `agy`
+//!     starts it outside its command sandbox, so it reaches `rlyd` on `127.0.0.1`.
+//!
+//! Headless sessions of both CLIs deny MCP tools without an allow rule, so `--settings` grants
+//! Relay's own and nothing else. `agy` keeps the user's `deny` and `ask` rules then, but replaces
+//! their `allow` rules, which are therefore repeated.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -17,12 +23,19 @@ use std::path::{Path, PathBuf};
 
 use rly_core::{runtime_dir, Result, SpawnConfig};
 use serde_json::{json, Value};
+use tracing::warn;
 
 /// Claude Code tools that modify files.
 const CLAUDE_EDIT_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit";
 /// Antigravity tools that modify files (current names first, then those of older releases).
 const AGY_EDIT_MATCHER: &str =
     "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content";
+/// Directory name of the ephemeral Antigravity plugin, and name of the MCP server inside it.
+const RELAY_PLUGIN: &str = "relay";
+/// Permission rule for every tool of the `relay` MCP server.
+const CLAUDE_RELAY_TOOLS: &str = "mcp__relay__*";
+/// The same for `agy`, which names a plugin's server `<plugin>_<server>`.
+const AGY_RELAY_TOOLS: &str = "mcp(relay_relay/*)";
 /// Seconds before the CLI abandons a hook; `rly hook` itself gives up on the daemon after ~2s.
 const HOOK_TIMEOUT_SECS: u64 = 10;
 
@@ -56,8 +69,8 @@ fn sanitize_agent_segment(agent_id: &str) -> String {
 }
 
 /// Write ephemeral per-agent `mcp-config.json`, `settings.json` and (Antigravity only)
-/// `.agents/hooks.json` under
-/// `<repo_root>/.relay/runtime/<agent_id>/` without ever mutating global user config.
+/// `.agents/` (hooks and the MCP plugin) under `<repo_root>/.relay/runtime/<agent_id>/` without
+/// ever mutating global user config.
 pub fn materialize_ephemeral_configs(
     repo_root: &Path,
     config: &SpawnConfig,
@@ -96,15 +109,25 @@ pub fn materialize_ephemeral_configs(
     });
 
     let settings_json = if is_antigravity(&config.compute.cli) {
-        let hooks_dir = dir.join(".agents");
-        fs::create_dir_all(&hooks_dir)?;
+        let agents_dir = dir.join(".agents");
+        let plugin_dir = agents_dir.join("plugins").join(RELAY_PLUGIN);
+        fs::create_dir_all(&plugin_dir)?;
         let shell = if cfg!(windows) { Shell::Cmd } else { Shell::Posix };
         let hooks = agy_hooks_json(shell, &rly, repo_root, config);
         fs::write(
-            hooks_dir.join("hooks.json"),
+            agents_dir.join("hooks.json"),
             serde_json::to_string_pretty(&hooks)?,
         )?;
-        json!({})
+        let manifest = json!({ "name": RELAY_PLUGIN, "version": env!("CARGO_PKG_VERSION") });
+        fs::write(
+            plugin_dir.join("plugin.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+        fs::write(
+            plugin_dir.join("mcp_config.json"),
+            serde_json::to_string_pretty(&mcp_json)?,
+        )?;
+        agy_settings_json(read_agy_user_settings().as_deref())
     } else {
         claude_settings_json(&rly, repo_root, config)
     };
@@ -126,15 +149,37 @@ fn is_antigravity(cli: &str) -> bool {
     )
 }
 
+/// The user's own `agy` settings, only ever read.
+fn read_agy_user_settings() -> Option<String> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    let path = Path::new(&home).join(".gemini/antigravity-cli/settings.json");
+    fs::read_to_string(path).ok()
+}
+
+/// Session settings allowing Relay's MCP tools on top of the user's `allow` rules.
+fn agy_settings_json(user_settings: Option<&str>) -> Value {
+    let mut allow = vec![json!(AGY_RELAY_TOOLS)];
+    if let Some(text) = user_settings {
+        match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+            Ok(user) => {
+                if let Some(rules) = user["permissions"]["allow"].as_array() {
+                    allow.extend(rules.iter().cloned());
+                }
+            }
+            Err(err) => warn!(
+                %err,
+                "agy settings.json is unreadable; its allow rules do not apply to Relay agents"
+            ),
+        }
+    }
+    json!({ "permissions": { "allow": allow } })
+}
+
 fn claude_settings_json(rly: &Path, repo_root: &Path, config: &SpawnConfig) -> Value {
     let hook = |event: &str| {
         json!([{
             "matcher": CLAUDE_EDIT_MATCHER,
-            "hooks": [{
-                "type": "command",
-                "command": hook_command(Shell::Posix, rly, event, "claude", config),
-                "timeout": HOOK_TIMEOUT_SECS,
-            }]
+            "hooks": [claude_hook(rly, event, config)]
         }])
     };
     json!({
@@ -143,6 +188,7 @@ fn claude_settings_json(rly: &Path, repo_root: &Path, config: &SpawnConfig) -> V
             "RLY_AGENT_ID": config.agent_id,
             "RLY_WORKSPACE_ID": config.workspace_id,
         },
+        "permissions": { "allow": [CLAUDE_RELAY_TOOLS] },
         "hooks": {
             "PreToolUse": hook("pre-edit"),
             "PostToolUse": hook("post-edit"),
@@ -171,6 +217,36 @@ fn claude_settings_json(rly: &Path, repo_root: &Path, config: &SpawnConfig) -> V
             "model": config.compute.model,
             "effort": config.compute.effort.to_string(),
         }
+    })
+}
+
+/// One Claude Code hook. Unquoted words mean the same to `sh`, Git Bash and PowerShell; no quoting
+/// does, so anything else is passed as an argument vector and never sees a shell.
+fn claude_hook(rly: &Path, event: &str, config: &SpawnConfig) -> Value {
+    let args = [
+        "hook",
+        event,
+        "--agent",
+        &config.agent_id,
+        "--workspace",
+        &config.workspace_id,
+        "--format",
+        "claude",
+    ];
+    let program = shell_program(Shell::Posix, rly);
+    let words = || std::iter::once(program.as_str()).chain(args);
+    if words().all(|word| Shell::Posix.is_plain(word)) {
+        return json!({
+            "type": "command",
+            "command": words().collect::<Vec<_>>().join(" "),
+            "timeout": HOOK_TIMEOUT_SECS,
+        });
+    }
+    json!({
+        "type": "command",
+        "command": plain_path(rly),
+        "args": args,
+        "timeout": HOOK_TIMEOUT_SECS,
     })
 }
 
@@ -210,14 +286,19 @@ enum Shell {
 }
 
 impl Shell {
+    /// Whether `arg` needs no quoting.
+    fn is_plain(self, arg: &str) -> bool {
+        !arg.is_empty()
+            && arg.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || "_-./:".contains(c)
+                    || (self == Shell::Cmd && c == '\\')
+            })
+    }
+
     /// Quote one argument, leaving plain words bare. `None` when it cannot be passed safely.
     fn quote(self, arg: &str) -> Option<String> {
-        let plain = |c: char| {
-            c.is_ascii_alphanumeric()
-                || "_-./:".contains(c)
-                || (self == Shell::Cmd && c == '\\')
-        };
-        if !arg.is_empty() && arg.chars().all(plain) {
+        if self.is_plain(arg) {
             return Some(arg.to_string());
         }
         match self {
@@ -265,10 +346,9 @@ fn repo_root_prefix(shell: Shell, repo_root: &Path) -> String {
     }
 }
 
-/// Render the `rly` program for `shell`, quoting only its directory (`'C:/My Tools'/rly`) and
-/// dropping a Windows `.exe` suffix, which every shell resolves by itself. A path without special
-/// characters stays unquoted and therefore also runs under PowerShell.
-fn render_program(shell: Shell, rly: &Path) -> String {
+/// The `rly` program in `shell`'s path style, without the `.exe` suffix that every shell adds
+/// by itself.
+fn shell_program(shell: Shell, rly: &Path) -> String {
     let mut path = plain_path(rly);
     if cfg!(windows) {
         if path.to_ascii_lowercase().ends_with(".exe") {
@@ -279,6 +359,12 @@ fn render_program(shell: Shell, rly: &Path) -> String {
             Shell::Cmd => path.replace('/', "\\"),
         };
     }
+    path
+}
+
+/// Render the `rly` program for `shell`, quoting only its directory (`'/my tools'/rly`).
+fn render_program(shell: Shell, rly: &Path) -> String {
+    let path = shell_program(shell, rly);
     let split = path.rfind(['/', '\\']).map_or(0, |idx| idx + 1);
     let (dir, name) = path.split_at(split);
     let quote = |part: &str| shell.quote(part).unwrap_or_else(|| part.to_string());
@@ -386,6 +472,7 @@ mod tests {
                 "{command}"
             );
         }
+        assert_eq!(settings["permissions"], json!({ "allow": ["mcp__relay__*"] }));
         assert_eq!(settings["env"]["RLY_REPO_ROOT"], plain_path(repo.path()));
         assert_eq!(settings["env"]["RLY_AGENT_ID"], "worker-auth");
         assert!(!files.dir.join(".agents").exists());
@@ -399,7 +486,16 @@ mod tests {
                 materialize_ephemeral_configs(repo.path(), &spawn_config(cli, "worker-auth"))
                     .unwrap();
             // Any key agy does not know makes it exit before the session starts.
-            assert_eq!(read_json(&files.settings_path), json!({}));
+            let settings = read_json(&files.settings_path);
+            assert_eq!(settings.as_object().unwrap().len(), 1);
+            assert_eq!(settings["permissions"]["allow"][0], AGY_RELAY_TOOLS);
+
+            let plugin = files.dir.join(".agents").join("plugins").join("relay");
+            assert_eq!(read_json(&plugin.join("plugin.json"))["name"], "relay");
+            assert_eq!(
+                read_json(&plugin.join("mcp_config.json")),
+                read_json(&files.mcp_config_path)
+            );
 
             let hooks = read_json(&files.dir.join(".agents").join("hooks.json"));
             let commands = |event: &str| -> Vec<String> {
@@ -424,12 +520,78 @@ mod tests {
     }
 
     #[test]
+    fn agy_session_rules_keep_the_users_allow_rules() {
+        let allow = |user: Option<&str>| agy_settings_json(user)["permissions"]["allow"].clone();
+        assert_eq!(allow(None), json!([AGY_RELAY_TOOLS]));
+        // With a BOM, as Windows editors write it. `deny` survives in agy itself.
+        let user = "\u{feff}{\"model\":\"x\",\"permissions\":{\"allow\":[\"command(ls)\"],\"deny\":[\"command(rm)\"]}}";
+        assert_eq!(allow(Some(user)), json!([AGY_RELAY_TOOLS, "command(ls)"]));
+        assert_eq!(allow(Some("{ // comment")), json!([AGY_RELAY_TOOLS]));
+    }
+
+    #[test]
+    fn claude_hooks_use_a_shell_only_for_plain_words() {
+        let plain = spawn_config("claude", "worker-auth");
+        let hook = claude_hook(Path::new("/opt/rly"), "pre-edit", &plain);
+        assert_eq!(
+            hook["command"],
+            "/opt/rly hook pre-edit --agent worker-auth --workspace ws-auth --format claude"
+        );
+        assert!(hook.get("args").is_none());
+
+        let hostile = "a'; rm -rf $HOME #";
+        for (rly, agent) in [("/my tools/rly", "worker-auth"), ("/opt/rly", hostile)] {
+            let hook = claude_hook(Path::new(rly), "post-edit", &spawn_config("claude", agent));
+            assert_eq!(hook["command"], rly);
+            assert_eq!(
+                hook["args"],
+                json!([
+                    "hook", "post-edit", "--agent", agent, "--workspace", "ws-auth", "--format",
+                    "claude"
+                ])
+            );
+        }
+    }
+
+    /// Runs the hook the way Claude Code does on a Windows machine without Git Bash.
+    #[cfg(windows)]
+    #[test]
+    fn claude_hooks_run_without_git_bash() {
+        use std::process::Command;
+
+        let root = tempdir().unwrap();
+        for dir in ["plain", "with space"] {
+            let dir = root.path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            let rly = dir.join("rly.cmd");
+            fs::write(&rly, "@echo %*\r\n").unwrap();
+            let hook = claude_hook(&rly, "pre-edit", &spawn_config("claude", "worker-auth"));
+            let command = hook["command"].as_str().unwrap();
+            let output = match hook["args"].as_array() {
+                Some(args) => Command::new(command)
+                    .args(args.iter().map(|arg| arg.as_str().unwrap()))
+                    .output(),
+                None => Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", command])
+                    .output(),
+            }
+            .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "hook pre-edit --agent worker-auth --workspace ws-auth --format claude",
+                "{hook}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
     fn hook_commands_quote_hostile_ids() {
         let rly = Path::new("rly");
-        let hostile = spawn_config("claude", "a'; rm -rf $HOME #");
+        let hostile = spawn_config("agy", "a'; rm -rf $HOME #");
         assert_eq!(
-            hook_command(Shell::Posix, rly, "pre-edit", "claude", &hostile),
-            r"rly hook pre-edit --agent 'a'\''; rm -rf $HOME #' --workspace ws-auth --format claude"
+            hook_command(Shell::Posix, rly, "pre-edit", "agy", &hostile),
+            r"rly hook pre-edit --agent 'a'\''; rm -rf $HOME #' --workspace ws-auth --format agy"
         );
         let ampersand = spawn_config("agy", "a & calc");
         assert_eq!(

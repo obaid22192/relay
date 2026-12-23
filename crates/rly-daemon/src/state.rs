@@ -8,11 +8,11 @@ use rly_core::{
     ApiHandoffRequest, ApprovalKind, CheckpointApiRequest, ComputeProfile, ContextPolicy,
     DaemonEvent, DaemonLockInfo, DaemonStatusResponse, EffortLevel, ForkApiRequest, GateRunOutcome,
     GateStatus, GitPlumbing, GovernanceMode, HandoffOutcome, HandoffRequest, HandoffTrigger,
-    PendingApproval, RelayConfig, ResolveApprovalResponse, Result, RewindApiRequest,
-    RewindApiResponse, RlyError, RuntimeAgentInfo, SelfHealStatus, ShadowGate, SpawnAgentRequest,
-    SpawnConfig, StateNode, StateStore, StreamEvent, TeamBlueprint, TeamControlRequest,
-    TeamControlResponse, TeamUpRequest, TeamUpResponse, TokenUsage, VerificationState,
-    WorkspaceRecord, WorkspaceStatus, NODES_REF_PREFIX,
+    PendingApproval, PromoteApiRequest, PromoteCompiler, PromoteRequest, PromoteResult,
+    RelayConfig, ResolveApprovalResponse, Result, RewindApiRequest, RewindApiResponse, RlyError,
+    RuntimeAgentInfo, SelfHealStatus, ShadowGate, SpawnAgentRequest, SpawnConfig, StateNode,
+    StateStore, StreamEvent, TeamBlueprint, TeamControlRequest, TeamControlResponse, TeamUpRequest,
+    TeamUpResponse, VerificationState, WorkspaceRecord, WorkspaceStatus, NODES_REF_PREFIX,
 };
 use rly_gate::{ShadowGateEngine, SoftLeaseEngine};
 use rly_runtime::RuntimeManager;
@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
 
 use crate::leases::LeaseTracker;
 use crate::selfheal::{self, OpenPrompt};
+use crate::telemetry::{self, SessionWindow};
 
 /// Deferred action attached to a `PendingApproval` so resolving with `approve = true`
 /// executes the exact pending handoff, compute escalation, or worker spawn.
@@ -157,6 +158,8 @@ pub struct DaemonState {
     pub active_team: RwLock<Option<String>>,
     pub governance_mode: RwLock<GovernanceMode>,
     pub telemetry: RwLock<BTreeMap<String, AgentTelemetry>>,
+    /// Context-window facts behind `telemetry`, keyed by agent id.
+    pub session_windows: std::sync::Mutex<BTreeMap<String, SessionWindow>>,
     pub agent_policies: RwLock<BTreeMap<String, AgentPolicyRecord>>,
     pub approvals: RwLock<BTreeMap<String, (PendingApproval, Option<DeferredApprovalAction>)>>,
     pub handoff_in_flight: RwLock<HashSet<String>>,
@@ -166,7 +169,8 @@ pub struct DaemonState {
     pub gate_trigger: Notify,
     /// Held for a whole gate run including its post-processing.
     pub gate_run_lock: Mutex<()>,
-    /// Closed-loop self-heal state keyed by workspace id.
+    /// Closed-loop self-heal state keyed by workspace id. Change it through `selfheal` only, which
+    /// also writes it to the store (same for `open_prompts`).
     pub self_heal: RwLock<BTreeMap<String, SelfHealStatus>>,
     /// Self-heal prompts still waiting for a fix, keyed by workspace id.
     pub open_prompts: RwLock<BTreeMap<String, OpenPrompt>>,
@@ -201,6 +205,7 @@ impl DaemonState {
             active_team: RwLock::new(None),
             governance_mode: RwLock::new(GovernanceMode::Autonomous),
             telemetry: RwLock::new(BTreeMap::new()),
+            session_windows: std::sync::Mutex::new(BTreeMap::new()),
             agent_policies: RwLock::new(BTreeMap::new()),
             approvals: RwLock::new(BTreeMap::new()),
             handoff_in_flight: RwLock::new(HashSet::new()),
@@ -235,6 +240,8 @@ impl DaemonState {
             pid: self.lock_info.pid,
         });
         let _ = self.shutdown_tx.send(true);
+        // Kills a running verification; its candidate stays queued for the next start.
+        self.gate.cancel();
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -243,7 +250,8 @@ impl DaemonState {
 
     pub async fn status(&self) -> Result<DaemonStatusResponse> {
         let agents = self.runtime.list_agents().await;
-        let telemetry: Vec<AgentTelemetry> = self.telemetry.read().await.values().cloned().collect();
+        let telemetry: Vec<AgentTelemetry> =
+            self.telemetry.read().await.values().cloned().collect();
         let pending_approvals: Vec<PendingApproval> = self
             .approvals
             .read()
@@ -582,34 +590,17 @@ impl DaemonState {
 
         let updated_tel = {
             let mut map = self.telemetry.write().await;
-            let entry = map
-                .entry(agent_id.clone())
-                .or_insert_with(|| AgentTelemetry {
-                    agent_id: agent_id.clone(),
-                    workspace_id: workspace_id.clone(),
-                    compute: outcome.new_compute.clone(),
-                    status: AgentStatus::Running,
-                    session_id: outcome.respawned_session_id.clone(),
-                    pid: outcome.respawned_pid,
-                    usage: TokenUsage::default(),
-                    utilization: 0.0,
-                    consecutive_gate_failures: 0,
-                    handoff_count: 0,
-                    warn_triggered: false,
-                    compact_triggered: false,
-                    updated_at_ms: now_ms(),
-                });
+            let entry = map.entry(agent_id.clone()).or_insert_with(|| {
+                self.new_telemetry(&agent_id, workspace_id, outcome.new_compute.clone())
+            });
             entry.compute = outcome.new_compute.clone();
             entry.status = AgentStatus::Running;
             entry.pid = outcome.respawned_pid;
             entry.session_id = outcome.respawned_session_id.clone();
-            entry.usage = TokenUsage::default();
-            entry.utilization = 0.0;
             entry.consecutive_gate_failures = 0;
             entry.handoff_count = entry.handoff_count.saturating_add(1);
-            entry.warn_triggered = false;
-            entry.compact_triggered = false;
             entry.updated_at_ms = now_ms();
+            telemetry::begin_session(self, entry, outcome.respawned_pid);
             entry.clone()
         };
 
@@ -889,6 +880,39 @@ impl DaemonState {
         selfheal::run_gate(self).await
     }
 
+    /// Compile verified states into a Git commit on the target branch.
+    pub async fn promote(self: &Arc<Self>, req: PromoteApiRequest) -> Result<PromoteResult> {
+        let workspace_id = match req.workspace {
+            Some(name) => match self.store.get_workspace(name.trim())? {
+                Some(ws) => Some(ws.id),
+                None => return Err(RlyError::WorkspaceNotFound(name)),
+            },
+            None => None,
+        };
+        let promote = PromoteRequest {
+            target_branch: req.target_branch,
+            team_blueprint: req.team_blueprint,
+            commit_message: req.commit_message,
+            workspace_id,
+        };
+
+        // Detached from the caller: a client that disconnects must not leave the branch updated
+        // without the promoted states on record.
+        let state = Arc::clone(self);
+        let work = tokio::spawn(async move {
+            // A gate run moves shadow-main and the integrated set, but not at the same instant.
+            let _serial = state.gate_run_lock.lock().await;
+            if state.is_shutting_down() {
+                return Err(RlyError::Daemon("rlyd is shutting down".to_string()));
+            }
+            state
+                .blocking(move |state| state.gate.promote(&promote))
+                .await
+        });
+        work.await
+            .map_err(|err| RlyError::Daemon(format!("promote task failed: {err}")))?
+    }
+
     pub async fn gate_status(&self) -> Result<GateStatus> {
         let gate = Arc::clone(&self.gate);
         tokio::task::spawn_blocking(move || gate.status())
@@ -1008,26 +1032,50 @@ impl DaemonState {
     }
 
     pub async fn register_telemetry_from_info(&self, info: &RuntimeAgentInfo) {
-        let tel = AgentTelemetry {
-            agent_id: info.agent_id.clone(),
-            workspace_id: info.workspace_id.clone(),
-            compute: info.compute.clone(),
+        let mut tel = AgentTelemetry {
             status: info.status,
             session_id: info.session_id.clone(),
             pid: info.pid,
-            usage: TokenUsage::default(),
+            handoff_count: info.handoff_count,
+            ..self.new_telemetry(
+                &info.agent_id,
+                info.workspace_id.clone(),
+                info.compute.clone(),
+            )
+        };
+        {
+            let mut map = self.telemetry.write().await;
+            if let Some(previous) = map.get(&info.agent_id) {
+                tel.usage = previous.usage.clone();
+            }
+            telemetry::begin_session(self, &mut tel, info.pid);
+            map.insert(info.agent_id.clone(), tel.clone());
+        }
+        self.broadcast(DaemonEvent::TelemetryUpdate { telemetry: tel });
+    }
+
+    /// Telemetry of an agent about which nothing has been reported yet.
+    pub(crate) fn new_telemetry(
+        &self,
+        agent_id: &str,
+        workspace_id: String,
+        compute: ComputeProfile,
+    ) -> AgentTelemetry {
+        AgentTelemetry {
+            agent_id: agent_id.to_string(),
+            workspace_id,
+            usage: telemetry::fresh_usage(self, agent_id, &compute),
+            compute,
+            status: AgentStatus::Running,
+            session_id: None,
+            pid: None,
             utilization: 0.0,
             consecutive_gate_failures: 0,
-            handoff_count: info.handoff_count,
+            handoff_count: 0,
             warn_triggered: false,
             compact_triggered: false,
             updated_at_ms: now_ms(),
-        };
-        self.telemetry
-            .write()
-            .await
-            .insert(info.agent_id.clone(), tel.clone());
-        self.broadcast(DaemonEvent::TelemetryUpdate { telemetry: tel });
+        }
     }
 
     async fn resolve_agent_workspace(&self, agent_id: &str) -> Result<String> {

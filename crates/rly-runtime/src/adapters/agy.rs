@@ -1,5 +1,5 @@
 use rly_core::{
-    AdapterMode, AgentAdapter, CommandSpec, Result, SpawnConfig, StreamEvent, TokenUsage,
+    AdapterMode, AgentAdapter, CommandSpec, Result, SpawnConfig, StreamEvent,
 };
 use serde_json::{json, Value};
 
@@ -175,7 +175,7 @@ fn parse_agy_event(event: &str, val: &Value) -> Option<StreamEvent> {
     }
 }
 
-/// Per-step `usage` is skipped because the closing `result` already includes it.
+/// Per-step `usage` is left to `StreamDecoder`.
 fn parse_agy_step(step: &Value) -> Option<StreamEvent> {
     match first_str(step, &["step_type"])? {
         "agent_response" => {
@@ -220,42 +220,6 @@ fn error_text(error: &Value) -> String {
     first_str(error, &["message"])
         .map(ToString::to_string)
         .unwrap_or_else(|| extract_content_text(error))
-}
-
-/// Native `result` events report usage for the whole session, while `TurnComplete` consumers add
-/// each turn up. Rewrite `event` to this turn's share, tracking the session in `session_totals`.
-pub(crate) fn session_usage_to_turn(
-    line: &str,
-    event: &mut StreamEvent,
-    session_totals: &mut TokenUsage,
-) {
-    let StreamEvent::TurnComplete {
-        usage: Some(usage), ..
-    } = event
-    else {
-        return;
-    };
-    let is_native = serde_json::from_str::<Value>(line.trim())
-        .is_ok_and(|val| val.get("event").and_then(Value::as_str) == Some("result"));
-    if !is_native {
-        return;
-    }
-    // Keep the highest total seen, so a failed turn reporting zeros does not reset the baseline.
-    let to_turn = |value: &mut u64, total: &mut u64| {
-        let previous = *total;
-        *total = previous.max(*value);
-        *value = value.saturating_sub(previous);
-    };
-    to_turn(&mut usage.input_tokens, &mut session_totals.input_tokens);
-    to_turn(&mut usage.output_tokens, &mut session_totals.output_tokens);
-    to_turn(
-        &mut usage.cache_read_tokens,
-        &mut session_totals.cache_read_tokens,
-    );
-    to_turn(
-        &mut usage.cache_write_tokens,
-        &mut session_totals.cache_write_tokens,
-    );
 }
 
 fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {

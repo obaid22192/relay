@@ -4,7 +4,8 @@
 //!
 //! * **Claude Code** reads `hookSpecificOutput` JSON from a `PreToolUse` hook's stdout. Only
 //!   `additionalContext` (next to the tool result) and the reason of a `deny` reach the model; the
-//!   reason of an `allow` does not. `permissionDecision: "allow"` also skips the permission prompt.
+//!   reason of an `allow` does not. `permissionDecision: "allow"` also skips the permission prompt,
+//!   so Relay never sends it: a warning must not grant a permission.
 //! * **Antigravity** (`hooks.json`) sends camelCase JSON (`toolCall.name`, `toolCall.args.Path`,
 //!   `hookEventName`) and strictly parses `{"decision", "reason"}` from `PreToolUse`. It has no
 //!   `additionalContext`: the model sees the reason of a `deny`, never that of an `allow`. Its
@@ -229,17 +230,6 @@ fn deny_reason(context: &str) -> String {
     }
 }
 
-/// An explicit `allow` makes both CLIs skip their own permission prompt. Only emit one when the
-/// daemon matched the file to the agent's own workspace (a collision); context that merely carries
-/// pinned decisions must not auto-approve an edit to an arbitrary path.
-fn explicit_decision(resp: &HookPreEditResponse) -> Option<&'static str> {
-    match (resp.allow, resp.collisions.is_empty()) {
-        (false, _) => Some("deny"),
-        (true, false) => Some("allow"),
-        (true, true) => None,
-    }
-}
-
 fn collision_reason(resp: &HookPreEditResponse) -> String {
     let messages: Vec<&str> = resp.collisions.iter().map(|c| c.message.as_str()).collect();
     messages.join("\n")
@@ -256,6 +246,8 @@ fn model_context(resp: &HookPreEditResponse) -> String {
 }
 
 /// Render the Claude Code `PreToolUse` hook output. `None` when there is nothing to report.
+///
+/// A warning is only `additionalContext`; whether the edit may happen stays with Claude Code.
 pub fn claude_pre_edit_output(resp: &HookPreEditResponse) -> Option<Value> {
     let context = model_context(resp);
     if resp.allow && context.is_empty() {
@@ -263,23 +255,21 @@ pub fn claude_pre_edit_output(resp: &HookPreEditResponse) -> Option<Value> {
     }
     let mut output = Map::new();
     output.insert("hookEventName".to_string(), json!("PreToolUse"));
-    if let Some(decision) = explicit_decision(resp) {
-        let reason = if resp.allow {
-            collision_reason(resp)
-        } else {
-            deny_reason(&context)
-        };
-        output.insert("permissionDecision".to_string(), json!(decision));
-        output.insert("permissionDecisionReason".to_string(), json!(reason));
-    }
     if resp.allow {
         output.insert("additionalContext".to_string(), json!(context));
+    } else {
+        output.insert("permissionDecision".to_string(), json!("deny"));
+        output.insert(
+            "permissionDecisionReason".to_string(),
+            json!(deny_reason(&context)),
+        );
     }
     Some(json!({ "hookSpecificOutput": output }))
 }
 
 /// Render the Antigravity hook output for the event named in `payload` (`PreToolUse` when absent).
-/// `None` when there is nothing to report.
+/// `None` when there is nothing to report, which before an edit is everything but a block: the
+/// `PostToolUse` run delivers the warning.
 pub fn agy_pre_edit_output(
     resp: &HookPreEditResponse,
     payload: &HookStdinPayload,
@@ -293,10 +283,7 @@ pub fn agy_pre_edit_output(
         }
         return Some(json!({ "overwriteResult": format!("{original}\n\n{context}") }));
     }
-    match explicit_decision(resp)? {
-        "deny" => Some(json!({ "decision": "deny", "reason": deny_reason(&context) })),
-        decision => Some(json!({ "decision": decision, "reason": collision_reason(resp) })),
-    }
+    (!resp.allow).then(|| json!({ "decision": "deny", "reason": deny_reason(&context) }))
 }
 
 #[cfg(test)]
@@ -465,8 +452,8 @@ mod tests {
         let warned = claude_pre_edit_output(&collision_response(true)).unwrap();
         let out = &warned["hookSpecificOutput"];
         assert_eq!(out["hookEventName"], "PreToolUse");
-        assert_eq!(out["permissionDecision"], "allow");
-        assert_eq!(out["permissionDecisionReason"], ALERT);
+        assert!(out.get("permissionDecision").is_none());
+        assert!(out.get("permissionDecisionReason").is_none());
         assert_eq!(
             out["additionalContext"],
             format!("{ALERT}\nPinned #team-decisions")
@@ -522,10 +509,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(agy_pre_edit_output(&safe_allow_response(), &pre), None);
-        assert_eq!(
-            agy_pre_edit_output(&collision_response(true), &pre),
-            Some(json!({ "decision": "allow", "reason": ALERT }))
-        );
+        // A warning grants nothing; the `PostToolUse` run below delivers it.
+        assert_eq!(agy_pre_edit_output(&collision_response(true), &pre), None);
         let denied = agy_pre_edit_output(&collision_response(false), &pre).unwrap();
         assert_eq!(denied["decision"], "deny");
         assert!(denied["reason"].as_str().unwrap().contains(ALERT));

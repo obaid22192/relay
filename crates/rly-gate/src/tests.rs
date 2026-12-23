@@ -790,12 +790,17 @@ fn ensure_shadow_workspace_rejects_parent_traversal_in_config() {
     let store = Arc::new(MockStateStore::new());
     let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
 
-    let mut config = RelayConfig::default();
-    config.workspace.copy_ignored = vec!["../outside.env".to_string()];
+    for bad in ["../outside.env", r"..\outside.env", "/etc/secret", r"C:\outside.env"] {
+        let mut config = RelayConfig::default();
+        config.workspace.copy_ignored = vec![bad.to_string()];
 
-    let engine = ShadowGateEngine::new(&repo_root, store, git, config);
-    let err = engine.ensure_shadow_workspace().unwrap_err();
-    assert!(matches!(err, RlyError::Config(_)), "unexpected error: {err:?}");
+        let engine = ShadowGateEngine::new(&repo_root, store.clone(), git.clone(), config);
+        let err = engine.ensure_shadow_workspace().unwrap_err();
+        assert!(
+            matches!(err, RlyError::Config(_)),
+            "expected Config error for `{bad}`, got: {err:?}"
+        );
+    }
 }
 
 #[test]
@@ -1868,4 +1873,1352 @@ fn run_queue_returns_partial_outcome_on_mid_queue_error_and_errs_when_nothing_pr
         .collect();
     assert_eq!(follow_up_ids, vec!["S_mid_err", "S_tail"]);
     assert!(store.list_ready_queue().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Tests: Deliverable (4) Wave 4 Cancellable Verification & Process-Tree Reaping
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut exit_code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &raw mut exit_code) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    ok != 0 && exit_code == STILL_ACTIVE as u32
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(raw, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Verification command that spawns a grandchild sleeping process, atomically writes
+/// `<child_pid> <grandchild_pid>` to `pid_file`, and then sleeps for 60s.
+#[cfg(windows)]
+fn spawn_tree_sleeper_command(pid_file: &Path) -> String {
+    let tmp_file = pid_file.with_extension("tmp");
+    let pid_str = pid_file.to_string_lossy().replace('\'', "''");
+    let tmp_str = tmp_file.to_string_lossy().replace('\'', "''");
+    format!(
+        "powershell.exe -NoProfile -NonInteractive -Command \"$gc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') -WindowStyle Hidden -PassThru; Set-Content -LiteralPath '{tmp_str}' -Value (\\\"$PID $($gc.Id)\\\") -NoNewline; Move-Item -Force -LiteralPath '{tmp_str}' -Destination '{pid_str}'; Start-Sleep -Seconds 60\""
+    )
+}
+
+#[cfg(unix)]
+fn spawn_tree_sleeper_command(pid_file: &Path) -> String {
+    let tmp_file = pid_file.with_extension("tmp");
+    format!(
+        "sleep 60 & echo \"$$ $!\" > '{}' && mv '{}' '{}' && wait",
+        tmp_file.display(),
+        tmp_file.display(),
+        pid_file.display(),
+    )
+}
+
+fn wait_for_pid_pair(pid_file: &Path, timeout: Duration) -> (u32, u32) {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(pid_file) {
+            let nums: Vec<u32> = text
+                .split_whitespace()
+                .filter_map(|part| part.parse::<u32>().ok())
+                .collect();
+            if nums.len() >= 2 {
+                return (nums[0], nums[1]);
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "timed out waiting for verifier pid file `{}` to appear",
+        pid_file.display()
+    );
+}
+
+#[test]
+fn cancel_in_flight_verification_reaps_process_tree_and_leaves_candidate_queued() {
+    use std::time::Instant;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+    let pid_file = repo_root.join("verifier-pids.txt");
+
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
+    git.set_tree_file("tree_head_0", "state.txt", "green-base\n");
+    git.set_tree_file("tree_merged_slow", "state.txt", "candidate-unverified\n");
+    git.add_merge_rule(
+        "tree_head_0",
+        "tree_head_0",
+        "tree_slow",
+        MergeTreeOutcome::Clean {
+            tree_sha: "tree_merged_slow".to_string(),
+        },
+    );
+
+    store
+        .insert_workspace(&make_workspace("ws-slow", "ws-slow", "tree_head_0"))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S_slow",
+            "ws-slow",
+            "agent-slow",
+            "claude",
+            "tree_slow",
+            vec![],
+            100,
+            true,
+            VerificationState::Queued,
+        ))
+        .unwrap();
+
+    let mut config = RelayConfig::default();
+    config.verification.command = spawn_tree_sleeper_command(&pid_file);
+    config.verification.timeout_secs = 60;
+
+    let engine = Arc::new(ShadowGateEngine::new(
+        &repo_root,
+        store.clone(),
+        git.clone(),
+        config,
+    ));
+
+    let runner_engine = Arc::clone(&engine);
+    let handle = thread::spawn(move || runner_engine.run_queue());
+
+    // Wait until both the verifier child and its grandchild process are spawned and alive.
+    let (child_pid, grandchild_pid) = wait_for_pid_pair(&pid_file, Duration::from_secs(15));
+    assert!(is_pid_alive(child_pid), "verifier child {child_pid} should be alive");
+    assert!(
+        is_pid_alive(grandchild_pid),
+        "verifier grandchild {grandchild_pid} should be alive"
+    );
+
+    let cancel_start = Instant::now();
+    engine.cancel();
+    assert!(engine.is_cancelled());
+
+    let outcome = handle
+        .join()
+        .expect("gate thread should not panic")
+        .expect("cancelled gate run should return Ok");
+    let elapsed = cancel_start.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "cancelled verification must return promptly, took {elapsed:?}"
+    );
+    assert!(
+        outcome.processed.is_empty(),
+        "cancelled candidate must not be reported as processed"
+    );
+    assert_eq!(outcome.shadow_main_tree_sha, "tree_head_0");
+
+    // Process tree (both child and grandchild) must be dead once run_queue returns.
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < reap_deadline
+        && (is_pid_alive(child_pid) || is_pid_alive(grandchild_pid))
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !is_pid_alive(child_pid),
+        "verifier child {child_pid} was not reaped on cancel"
+    );
+    assert!(
+        !is_pid_alive(grandchild_pid),
+        "verifier grandchild {grandchild_pid} was not reaped on cancel"
+    );
+
+    // Candidate stays Queued; no failure/conflict recorded, no #gate-events posted, shadow-main untouched.
+    assert_eq!(
+        store.get_state_node("S_slow").unwrap().unwrap().verification,
+        VerificationState::Queued
+    );
+    assert_eq!(store.list_ready_queue().unwrap().len(), 1);
+    assert!(store.list_verification_runs(None).unwrap().is_empty());
+    assert!(store
+        .list_messages(Some(GATE_EVENTS_CHANNEL))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        git.resolve_ref(SHADOW_MAIN_REF).unwrap().as_deref(),
+        Some("tree_head_0")
+    );
+
+    // `.relay/shadow/` was restored to the last green `shadow_main` tree.
+    assert_eq!(
+        fs::read_to_string(repo_root.join(".relay/shadow/state.txt")).unwrap(),
+        "green-base\n"
+    );
+    let mats: Vec<String> = git
+        .materialize_calls()
+        .into_iter()
+        .map(|m| m.tree_sha)
+        .collect();
+    assert_eq!(
+        mats,
+        vec!["tree_head_0", "tree_merged_slow", "tree_head_0"]
+    );
+
+    // Calling `run_queue()` while still cancelled returns immediately without starting work.
+    let skipped = engine.run_queue().unwrap();
+    assert!(skipped.processed.is_empty());
+    assert_eq!(
+        git.materialize_calls().len(),
+        3,
+        "already-cancelled run_queue must not rematerialize shadow workspace"
+    );
+}
+
+#[test]
+fn run_queue_with_cancel_preserves_completed_candidates_and_leaves_remaining_queued() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+    let pid_file = repo_root.join("second-pids.txt");
+
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
+
+    // First candidate finishes fast (marker file exists); second candidate sleeps until cancelled.
+    git.set_tree_file("tree_head_0", "mode.txt", "base\n");
+    git.set_tree_file("tree_m1", "mode.txt", "FAST\n");
+    git.set_tree_file("tree_m2", "mode.txt", "SLOW\n");
+    git.set_tree_file("tree_m3", "mode.txt", "FAST\n");
+
+    git.add_merge_rule(
+        "tree_head_0",
+        "tree_head_0",
+        "tree_1",
+        MergeTreeOutcome::Clean {
+            tree_sha: "tree_m1".to_string(),
+        },
+    );
+    git.add_merge_rule(
+        "tree_head_0",
+        "tree_m1",
+        "tree_2",
+        MergeTreeOutcome::Clean {
+            tree_sha: "tree_m2".to_string(),
+        },
+    );
+    git.add_merge_rule(
+        "tree_head_0",
+        "tree_m1",
+        "tree_3",
+        MergeTreeOutcome::Clean {
+            tree_sha: "tree_m3".to_string(),
+        },
+    );
+
+    for ws in ["ws-1", "ws-2", "ws-3"] {
+        store
+            .insert_workspace(&make_workspace(ws, ws, "tree_head_0"))
+            .unwrap();
+    }
+    store
+        .insert_state_node(&make_node(
+            "S1",
+            "ws-1",
+            "agent-1",
+            "claude",
+            "tree_1",
+            vec![],
+            100,
+            true,
+            VerificationState::Unverified,
+        ))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S2",
+            "ws-2",
+            "agent-2",
+            "claude",
+            "tree_2",
+            vec![],
+            200,
+            true,
+            VerificationState::Unverified,
+        ))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S3",
+            "ws-3",
+            "agent-3",
+            "agy",
+            "tree_3",
+            vec![],
+            300,
+            true,
+            VerificationState::Queued,
+        ))
+        .unwrap();
+
+    let slow_cmd = spawn_tree_sleeper_command(&pid_file);
+    #[cfg(windows)]
+    let cmd = format!("findstr /C:\"FAST\" mode.txt >NUL || {slow_cmd}");
+    #[cfg(unix)]
+    let cmd = format!("grep -q FAST mode.txt || ({slow_cmd})");
+
+    let mut config = RelayConfig::default();
+    config.verification.command = cmd;
+    config.verification.timeout_secs = 60;
+
+    let engine = Arc::new(ShadowGateEngine::new(
+        &repo_root,
+        store.clone(),
+        git.clone(),
+        config,
+    ));
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let runner_engine = Arc::clone(&engine);
+    let runner_cancel = Arc::clone(&cancel);
+    let handle = thread::spawn(move || runner_engine.run_queue_with_cancel(&runner_cancel));
+
+    // Wait until S1 has passed and S2's slow verification is in flight.
+    let (child_pid, grandchild_pid) = wait_for_pid_pair(&pid_file, Duration::from_secs(15));
+    cancel.store(true, Ordering::SeqCst);
+
+    let outcome = handle.join().unwrap().unwrap();
+    assert_eq!(outcome.processed.len(), 1);
+    assert_eq!(outcome.processed[0].state_node_id, "S1");
+    assert!(outcome.processed[0].state.is_integrated());
+    assert_eq!(outcome.shadow_main_tree_sha, "tree_m1");
+
+    // External cancel flag does NOT set the engine's persistent cancel flag.
+    assert!(!engine.is_cancelled());
+
+    let reap_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < reap_deadline
+        && (is_pid_alive(child_pid) || is_pid_alive(grandchild_pid))
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!is_pid_alive(child_pid));
+    assert!(!is_pid_alive(grandchild_pid));
+
+    // S2 was started then cancelled -> stays Queued; S3 was never started -> stays Queued.
+    assert_eq!(
+        store.get_state_node("S2").unwrap().unwrap().verification,
+        VerificationState::Queued
+    );
+    assert_eq!(
+        store.get_state_node("S3").unwrap().unwrap().verification,
+        VerificationState::Queued
+    );
+    assert_eq!(store.list_ready_queue().unwrap().len(), 2);
+    assert_eq!(
+        fs::read_to_string(repo_root.join(".relay/shadow/mode.txt")).unwrap(),
+        "FAST\n"
+    );
+
+    // After resetting cancel (and updating S2's merged tree to FAST), a follow-up run drains both.
+    git.set_tree_file("tree_m2", "mode.txt", "FAST\n");
+    git.add_merge_rule(
+        "tree_head_0",
+        "tree_m2",
+        "tree_3",
+        MergeTreeOutcome::Clean {
+            tree_sha: "tree_m3".to_string(),
+        },
+    );
+    let resumed = engine.run_queue().unwrap();
+    let resumed_ids: Vec<&str> = resumed
+        .processed
+        .iter()
+        .map(|r| r.state_node_id.as_str())
+        .collect();
+    assert_eq!(resumed_ids, vec!["S2", "S3"]);
+    assert!(store.list_ready_queue().unwrap().is_empty());
+}
+
+#[test]
+fn timeout_verification_reaps_process_tree_and_marks_failed_124() {
+    use std::time::Instant;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+    let pid_file = repo_root.join("timeout-pids.txt");
+
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
+    git.set_tree_file("tree_head_0", "x.txt", "ok\n");
+    git.add_merge_rule(
+        "tree_head_0",
+        "tree_head_0",
+        "tree_hang",
+        MergeTreeOutcome::Clean {
+            tree_sha: "tree_merged_hang".to_string(),
+        },
+    );
+
+    store
+        .insert_workspace(&make_workspace("ws-hang", "ws-hang", "tree_head_0"))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S_hang",
+            "ws-hang",
+            "agent-hang",
+            "claude",
+            "tree_hang",
+            vec![],
+            100,
+            true,
+            VerificationState::Queued,
+        ))
+        .unwrap();
+
+    let mut config = RelayConfig::default();
+    config.verification.command = spawn_tree_sleeper_command(&pid_file);
+    config.verification.timeout_secs = 4;
+
+    let engine = Arc::new(ShadowGateEngine::new(
+        &repo_root,
+        store.clone(),
+        git.clone(),
+        config,
+    ));
+
+    let runner_engine = Arc::clone(&engine);
+    let handle = thread::spawn(move || runner_engine.run_queue());
+
+    // Confirm both child and grandchild actually started before the 4s timeout hits.
+    let (child_pid, grandchild_pid) = wait_for_pid_pair(&pid_file, Duration::from_secs(10));
+
+    let outcome = handle.join().unwrap().unwrap();
+    assert_eq!(outcome.processed.len(), 1);
+    match &outcome.processed[0].state {
+        VerificationState::Failed(report) => {
+            assert_eq!(report.exit_code, 124);
+            assert!(
+                report.stderr.contains("timed out after 4s"),
+                "expected timeout message in stderr, got: {:?}",
+                report.stderr
+            );
+        }
+        other => panic!("expected Failed(124) on timeout, got {other:?}"),
+    }
+
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < reap_deadline
+        && (is_pid_alive(child_pid) || is_pid_alive(grandchild_pid))
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !is_pid_alive(child_pid),
+        "timed-out child {child_pid} was not reaped"
+    );
+    assert!(
+        !is_pid_alive(grandchild_pid),
+        "timed-out grandchild {grandchild_pid} was not reaped"
+    );
+}
+
+#[test]
+fn reset_cancel_allows_subsequent_run_queue_to_proceed() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
+    store
+        .insert_workspace(&make_workspace("ws-1", "ws-1", "tree_head_0"))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S1",
+            "ws-1",
+            "agent-1",
+            "claude",
+            "tree_1",
+            vec![],
+            100,
+            true,
+            VerificationState::Queued,
+        ))
+        .unwrap();
+
+    let engine = ShadowGateEngine::new(
+        &repo_root,
+        store.clone(),
+        git,
+        RelayConfig::default(),
+    );
+
+    let flag = engine.cancel_flag();
+    flag.store(true, Ordering::SeqCst);
+    assert!(engine.is_cancelled());
+    let skipped = engine.run_queue().unwrap();
+    assert!(skipped.processed.is_empty());
+    assert_eq!(
+        store.get_state_node("S1").unwrap().unwrap().verification,
+        VerificationState::Queued
+    );
+
+    engine.reset_cancel();
+    assert!(!engine.is_cancelled());
+    let outcome = engine.run_queue().unwrap();
+    assert_eq!(outcome.processed.len(), 1);
+    assert!(outcome.processed[0].state.is_integrated());
+}
+
+// ---------------------------------------------------------------------------
+// Tests: Deliverable (5) Wave 4 PromoteConflict & Non-HEAD Shadow Base
+// ---------------------------------------------------------------------------
+
+#[test]
+fn selective_promote_returns_promote_conflict_on_merge_conflict_and_excluded_dependencies() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
+    git.update_ref(SHADOW_MAIN_REF, "tree_shadow_all").unwrap();
+
+    // 1. Direct merge conflict between selective workspace delta and target branch tree.
+    store
+        .insert_workspace(&make_workspace("ws-conflict", "ws-conflict", "tree_head_0"))
+        .unwrap();
+    store
+        .insert_workspace(&make_workspace("ws-other", "ws-other", "tree_head_0"))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S_conf",
+            "ws-conflict",
+            "worker-1",
+            "claude",
+            "tree_ws_conf",
+            vec![],
+            100,
+            true,
+            VerificationState::Integrated(ok_report("")),
+        ))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S_other",
+            "ws-other",
+            "worker-2",
+            "agy",
+            "tree_ws_other",
+            vec![],
+            150,
+            true,
+            VerificationState::Integrated(ok_report("")),
+        ))
+        .unwrap();
+
+    // Upstream advances HEAD so selective promote must 3-way merge against new HEAD.
+    git.set_head("commit_upstream", "tree_upstream");
+    git.add_merge_rule(
+        "tree_head_0",
+        "tree_upstream",
+        "tree_ws_conf",
+        MergeTreeOutcome::Conflict {
+            conflicts: vec![ConflictDetail {
+                file_path: "notes.txt".to_string(),
+                message: "CONFLICT (content): Merge conflict in notes.txt".to_string(),
+                conflict_markers: None,
+            }],
+            raw_output: "CONFLICT in notes.txt".to_string(),
+        },
+    );
+
+    let engine = ShadowGateEngine::new(
+        &repo_root,
+        store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+
+    let err = engine
+        .promote(&PromoteRequest {
+            workspace_id: Some("ws-conflict".to_string()),
+            target_branch: Some("release".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, RlyError::PromoteConflict(ref msg) if msg.contains("notes.txt")),
+        "expected PromoteConflict naming notes.txt, got: {err:?}"
+    );
+
+    // 2. Forked workspace depending on an excluded unpromoted state via DAG parent -> PromoteConflict.
+    store
+        .insert_workspace(&make_workspace("ws-fork", "ws-fork", "tree_ws_other"))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S_fork",
+            "ws-fork",
+            "worker-3",
+            "claude",
+            "tree_ws_fork",
+            vec!["S_other"],
+            200,
+            true,
+            VerificationState::Integrated(ok_report("")),
+        ))
+        .unwrap();
+
+    let dep_err = engine
+        .promote(&PromoteRequest {
+            workspace_id: Some("ws-fork".to_string()),
+            target_branch: Some("release".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(dep_err, RlyError::PromoteConflict(ref msg) if msg.contains("S_other")),
+        "expected PromoteConflict naming excluded dependency S_other, got: {dep_err:?}"
+    );
+
+    // 3. Tree-only dependency without parent link -> PromoteConflict.
+    store
+        .insert_workspace(&make_workspace("ws-tree-dep", "ws-tree-dep", "tree_ws_other"))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S_tree_dep",
+            "ws-tree-dep",
+            "worker-4",
+            "claude",
+            "tree_ws_tree_dep",
+            vec![],
+            250,
+            true,
+            VerificationState::Integrated(ok_report("")),
+        ))
+        .unwrap();
+
+    let tree_dep_err = engine
+        .promote(&PromoteRequest {
+            workspace_id: Some("ws-tree-dep".to_string()),
+            target_branch: Some("release".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(tree_dep_err, RlyError::PromoteConflict(ref msg) if msg.contains("S_other")),
+        "expected PromoteConflict naming base-tree dependency S_other, got: {tree_dep_err:?}"
+    );
+
+    // Once `ws-other` (S_other) is promoted first, `ws-fork` no longer depends on an excluded
+    // unpromoted state and can be selectively promoted cleanly.
+    let res_other = engine
+        .promote(&PromoteRequest {
+            workspace_id: Some("ws-other".to_string()),
+            target_branch: Some("release".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap();
+    assert_eq!(res_other.promoted_state_ids, vec!["S_other"]);
+
+    let res_fork = engine
+        .promote(&PromoteRequest {
+            workspace_id: Some("ws-fork".to_string()),
+            target_branch: Some("release".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap();
+    assert_eq!(res_fork.promoted_state_ids, vec!["S_fork"]);
+}
+
+fn run_git_cmd(repo: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("git command should execute");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: stdout={} stderr={}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_real_git_repo(repo: &Path, initial_check_txt: &str) {
+    run_git_cmd(repo, &["init", "-b", "main"]);
+    run_git_cmd(repo, &["config", "user.name", "Relay Test"]);
+    run_git_cmd(repo, &["config", "user.email", "relay@test.local"]);
+    fs::write(repo.join("check.txt"), initial_check_txt).unwrap();
+    run_git_cmd(repo, &["add", "check.txt"]);
+    run_git_cmd(repo, &["commit", "-m", "initial commit"]);
+}
+
+#[test]
+fn promote_to_non_checked_out_branch_preserves_shadow_base_on_followup_same_line_edit() {
+    use rly_core::{GitCliPlumbing, SqliteStateStore};
+
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+    init_real_git_repo(&repo_root, "GREEN 1\n");
+
+    let git = Arc::new(GitCliPlumbing::new(&repo_root).unwrap());
+    let store = Arc::new(SqliteStateStore::open_in_memory().unwrap());
+    let base_tree = git.head_tree_sha().unwrap();
+    let head_before = git.head_commit_sha().unwrap();
+
+    let ws_path = repo_root.join(".relay/workspaces/ws-1");
+    git.materialize_tree("ws-1", &ws_path, &base_tree).unwrap();
+    let mut ws = make_workspace("ws-1", "ws-1", &base_tree);
+    ws.path = ws_path.clone();
+    store.insert_workspace(&ws).unwrap();
+
+    let engine = ShadowGateEngine::new(
+        &repo_root,
+        store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+
+    // 1. Edit check.txt, checkpoint ready, integrate through the gate.
+    fs::write(ws_path.join("check.txt"), "GREEN 2\n").unwrap();
+    let tree_1 = git.checkpoint_tree("ws-1", &ws_path, "S1").unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S1",
+            "ws-1",
+            "agent-1",
+            "claude",
+            &tree_1,
+            vec![],
+            100,
+            true,
+            VerificationState::Queued,
+        ))
+        .unwrap();
+    let run1 = engine.run_queue().unwrap();
+    assert_eq!(run1.processed.len(), 1);
+    assert!(run1.processed[0].state.is_integrated());
+
+    // 2. Promote to non-checked-out branch `release` while `main` stays checked out at `GREEN 1`.
+    let prom1 = engine
+        .promote(&PromoteRequest {
+            target_branch: Some("release".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap();
+    assert_eq!(prom1.branch, "release");
+    assert_eq!(prom1.promoted_state_ids, vec!["S1"]);
+    assert_eq!(git.current_branch().unwrap(), "main");
+    assert_eq!(git.head_commit_sha().unwrap(), head_before);
+    assert_eq!(
+        fs::read_to_string(repo_root.join("check.txt")).unwrap(),
+        "GREEN 1\n"
+    );
+
+    // 3. Edit the EXACT SAME LINE of check.txt in the same workspace, checkpoint ready, run gate.
+    //    Regression: previously `ensure_shadow_workspace_inner` reset shadow-main back to HEAD
+    //    (`GREEN 1`), turning this follow-up edit into a 3-way CONFLICT (`GREEN 2` -> `GREEN 1`
+    //    vs `GREEN 2` -> `GREEN 3`).
+    fs::write(ws_path.join("check.txt"), "GREEN 3\n").unwrap();
+    let tree_2 = git.checkpoint_tree("ws-1", &ws_path, "S2").unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S2",
+            "ws-1",
+            "agent-1",
+            "claude",
+            &tree_2,
+            vec!["S1"],
+            200,
+            true,
+            VerificationState::Queued,
+        ))
+        .unwrap();
+
+    let run2 = engine.run_queue().unwrap();
+    assert_eq!(run2.processed.len(), 1);
+    assert!(
+        run2.processed[0].state.is_integrated(),
+        "follow-up same-line edit after non-HEAD promote must integrate cleanly, got: {:?}",
+        run2.processed[0].state
+    );
+    assert_eq!(
+        fs::read_to_string(repo_root.join(".relay/shadow/check.txt")).unwrap(),
+        "GREEN 3\n"
+    );
+
+    // 4. Promote S2 onto `release` -> chains onto prom1 and contains `GREEN 3`.
+    let prom2 = engine
+        .promote(&PromoteRequest {
+            target_branch: Some("release".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap();
+    assert_eq!(prom2.branch, "release");
+    assert_eq!(prom2.promoted_state_ids, vec!["S2"]);
+    let release_content = run_git_cmd(&repo_root, &["show", "refs/heads/release:check.txt"]);
+    assert_eq!(release_content, "GREEN 3");
+    let parent_of_prom2 = run_git_cmd(&repo_root, &["rev-parse", "refs/heads/release^"]);
+    assert_eq!(parent_of_prom2, prom1.commit_sha);
+
+    // 5. Once `release` is merged into `main` (HEAD moves) and another commit lands on `main`,
+    //    an idle shadow-main picks up the new `main` HEAD cleanly.
+    run_git_cmd(&repo_root, &["merge", "--ff-only", "release"]);
+    fs::write(repo_root.join("extra.txt"), "from main\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "extra.txt"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "user commit on main"]);
+
+    let shadow_path = engine.ensure_shadow_workspace().unwrap();
+    assert_eq!(
+        fs::read_to_string(shadow_path.join("extra.txt")).unwrap(),
+        "from main\n"
+    );
+    assert_eq!(
+        fs::read_to_string(shadow_path.join("check.txt")).unwrap(),
+        "GREEN 3\n"
+    );
+}
+
+#[test]
+fn promote_to_checked_out_branch_syncs_head_and_picks_up_subsequent_commits() {
+    use rly_core::{GitCliPlumbing, SqliteStateStore};
+
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+    init_real_git_repo(&repo_root, "GREEN 1\n");
+
+    let git = Arc::new(GitCliPlumbing::new(&repo_root).unwrap());
+    let store = Arc::new(SqliteStateStore::open_in_memory().unwrap());
+    let base_tree = git.head_tree_sha().unwrap();
+
+    let ws_path = repo_root.join(".relay/workspaces/ws-1");
+    git.materialize_tree("ws-1", &ws_path, &base_tree).unwrap();
+    let mut ws = make_workspace("ws-1", "ws-1", &base_tree);
+    ws.path = ws_path.clone();
+    store.insert_workspace(&ws).unwrap();
+
+    let engine = ShadowGateEngine::new(
+        &repo_root,
+        store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+
+    // 1. Integrate S1 (`GREEN 2`) and promote directly onto checked-out branch `main`.
+    fs::write(ws_path.join("check.txt"), "GREEN 2\n").unwrap();
+    let tree_1 = git.checkpoint_tree("ws-1", &ws_path, "S1").unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S1",
+            "ws-1",
+            "agent-1",
+            "claude",
+            &tree_1,
+            vec![],
+            100,
+            true,
+            VerificationState::Queued,
+        ))
+        .unwrap();
+    assert!(engine.run_queue().unwrap().processed[0].state.is_integrated());
+
+    let prom1 = engine.promote(&PromoteRequest::default()).unwrap();
+    assert_eq!(prom1.branch, "main");
+    assert_eq!(
+        fs::read_to_string(repo_root.join("check.txt")).unwrap(),
+        "GREEN 2\n"
+    );
+
+    // 2. User makes a canonical commit on `main` touching another file (`docs.txt`).
+    fs::write(repo_root.join("docs.txt"), "canonical docs\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "docs.txt"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "docs on main"]);
+
+    // 3. Same workspace edits the same line of `check.txt` -> `GREEN 3`; gate MUST pick up
+    //    `docs.txt` from `main` AND merge `GREEN 2 -> GREEN 3` cleanly!
+    fs::write(ws_path.join("check.txt"), "GREEN 3\n").unwrap();
+    let tree_2 = git.checkpoint_tree("ws-1", &ws_path, "S2").unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S2",
+            "ws-1",
+            "agent-1",
+            "claude",
+            &tree_2,
+            vec!["S1"],
+            200,
+            true,
+            VerificationState::Queued,
+        ))
+        .unwrap();
+
+    let run2 = engine.run_queue().unwrap();
+    assert_eq!(run2.processed.len(), 1);
+    assert!(
+        run2.processed[0].state.is_integrated(),
+        "expected clean integration on top of updated main, got: {:?}",
+        run2.processed[0].state
+    );
+    assert_eq!(
+        fs::read_to_string(repo_root.join(".relay/shadow/check.txt")).unwrap(),
+        "GREEN 3\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_root.join(".relay/shadow/docs.txt")).unwrap(),
+        "canonical docs\n"
+    );
+}
+
+#[test]
+fn consecutive_selective_promotes_to_non_checked_out_branch_preserve_prior_promoted_files() {
+    use rly_core::{GitCliPlumbing, SqliteStateStore};
+
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+    init_real_git_repo(&repo_root, "GREEN 1\n");
+
+    let git = Arc::new(GitCliPlumbing::new(&repo_root).unwrap());
+    let store = Arc::new(SqliteStateStore::open_in_memory().unwrap());
+    let base_tree = git.head_tree_sha().unwrap();
+
+    for (ws_id, file, body, state_id, ts) in [
+        ("ws-1", "a.txt", "from ws-1\n", "S1", 100),
+        ("ws-2", "b.txt", "from ws-2\n", "S2", 200),
+        ("ws-3", "c.txt", "from ws-3\n", "S3", 300),
+    ] {
+        let ws_path = repo_root.join(".relay/workspaces").join(ws_id);
+        git.materialize_tree(ws_id, &ws_path, &base_tree).unwrap();
+        let mut ws = make_workspace(ws_id, ws_id, &base_tree);
+        ws.path = ws_path.clone();
+        store.insert_workspace(&ws).unwrap();
+
+        fs::write(ws_path.join(file), body).unwrap();
+        let tree = git.checkpoint_tree(ws_id, &ws_path, state_id).unwrap();
+        store
+            .insert_state_node(&make_node(
+                state_id,
+                ws_id,
+                ws_id,
+                "claude",
+                &tree,
+                vec![],
+                ts,
+                true,
+                VerificationState::Queued,
+            ))
+            .unwrap();
+    }
+
+    let engine = ShadowGateEngine::new(
+        &repo_root,
+        store,
+        git,
+        RelayConfig::default(),
+    );
+    let run = engine.run_queue().unwrap();
+    assert_eq!(run.processed.len(), 3);
+
+    // Selective promote 1: ws-1 -> release
+    let p1 = engine
+        .promote(&PromoteRequest {
+            workspace_id: Some("ws-1".to_string()),
+            target_branch: Some("release".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap();
+    assert_eq!(p1.promoted_state_ids, vec!["S1"]);
+
+    // Selective promote 2: ws-2 -> release (while ws-3 is still unpromoted!).
+    // Must merge onto release's promoted tree (preserving a.txt) rather than overwriting from main.
+    let p2 = engine
+        .promote(&PromoteRequest {
+            workspace_id: Some("ws-2".to_string()),
+            target_branch: Some("release".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap();
+    assert_eq!(p2.promoted_state_ids, vec!["S2"]);
+    assert_eq!(
+        run_git_cmd(&repo_root, &["show", "refs/heads/release:a.txt"]),
+        "from ws-1"
+    );
+    assert_eq!(
+        run_git_cmd(&repo_root, &["show", "refs/heads/release:b.txt"]),
+        "from ws-2"
+    );
+}
+
+/// Real repo + SQLite store with `check.txt` = `GREEN 1` committed on `main`.
+struct RealRepo {
+    _tmp: TempDir,
+    root: PathBuf,
+    git: Arc<rly_core::GitCliPlumbing>,
+    store: Arc<rly_core::SqliteStateStore>,
+    engine: ShadowGateEngine,
+}
+
+impl RealRepo {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        init_real_git_repo(&root, "GREEN 1\n");
+        let git = Arc::new(rly_core::GitCliPlumbing::new(&root).unwrap());
+        let store = Arc::new(rly_core::SqliteStateStore::open_in_memory().unwrap());
+        let engine =
+            ShadowGateEngine::new(&root, store.clone(), git.clone(), RelayConfig::default());
+        Self {
+            _tmp: tmp,
+            root,
+            git,
+            store,
+            engine,
+        }
+    }
+
+    /// Write `file` in workspace `ws` (created from the current HEAD on first use), checkpoint
+    /// it ready for the gate, run the gate and return the resulting verification state.
+    fn integrate(&self, ws: &str, state: &str, file: &str, content: &str) -> VerificationState {
+        let ws_path = self.root.join(".relay/workspaces").join(ws);
+        let mut parents = Vec::new();
+        let existing = self.store.get_workspace(ws).unwrap();
+        if existing.is_none() {
+            let base = self.git.head_tree_sha().unwrap();
+            self.git.materialize_tree(ws, &ws_path, &base).unwrap();
+            let mut record = make_workspace(ws, ws, &base);
+            record.path = ws_path.clone();
+            self.store.insert_workspace(&record).unwrap();
+        }
+        let previous = self.store.list_state_nodes(Some(ws)).unwrap();
+        if let Some(last) = previous.iter().max_by_key(|n| n.timestamp_ms) {
+            parents.push(last.id.as_str());
+        }
+        let ts = self.store.list_state_nodes(None).unwrap().len() as u64 * 100 + 100;
+
+        fs::write(ws_path.join(file), content).unwrap();
+        let tree = self.git.checkpoint_tree(ws, &ws_path, state).unwrap();
+        self.store
+            .insert_state_node(&make_node(
+                state,
+                ws,
+                ws,
+                "claude",
+                &tree,
+                parents,
+                ts as _,
+                true,
+                VerificationState::Queued,
+            ))
+            .unwrap();
+        self.engine.run_queue().unwrap();
+        self.store.get_state_node(state).unwrap().unwrap().verification
+    }
+
+    fn promote(&self, ws: Option<&str>, branch: &str) -> Result<rly_core::PromoteResult> {
+        self.engine.promote(&PromoteRequest {
+            workspace_id: ws.map(str::to_string),
+            target_branch: Some(branch.to_string()),
+            ..PromoteRequest::default()
+        })
+    }
+
+    fn commit_on_current_branch(&self, file: &str, content: &str) {
+        fs::write(self.root.join(file), content).unwrap();
+        run_git_cmd(&self.root, &["add", file]);
+        run_git_cmd(&self.root, &["commit", "-m", "user commit"]);
+    }
+
+    fn shadow(&self, file: &str) -> Option<String> {
+        fs::read_to_string(self.root.join(".relay/shadow").join(file)).ok()
+    }
+
+    fn show(&self, spec: &str) -> String {
+        run_git_cmd(&self.root, &["show", spec])
+    }
+
+    fn has_path(&self, branch: &str, file: &str) -> bool {
+        !run_git_cmd(&self.root, &["ls-tree", "--name-only", branch, "--", file]).is_empty()
+    }
+}
+
+#[test]
+fn promoted_branch_work_survives_new_commits_on_the_checked_out_branch() {
+    let repo = RealRepo::new();
+    assert!(repo.integrate("ws-1", "S1", "check.txt", "GREEN 2\n").is_integrated());
+    repo.promote(None, "release").unwrap();
+
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+
+    let state = repo.integrate("ws-1", "S2", "check.txt", "GREEN 3\n");
+    assert!(state.is_integrated(), "got: {state:?}");
+    assert_eq!(repo.shadow("check.txt").as_deref(), Some("GREEN 3\n"));
+    assert_eq!(repo.shadow("docs.txt").as_deref(), Some("docs\n"));
+}
+
+#[test]
+fn later_promote_to_checked_out_branch_neither_leaks_nor_forgets_release_work() {
+    let repo = RealRepo::new();
+    assert!(repo.integrate("ws-1", "S1", "check.txt", "GREEN 2\n").is_integrated());
+    repo.promote(None, "release").unwrap();
+
+    assert!(repo.integrate("ws-2", "S2", "b.txt", "from ws-2\n").is_integrated());
+    repo.promote(None, "main").unwrap();
+    assert_eq!(repo.show("main:b.txt"), "from ws-2");
+    assert_eq!(repo.show("main:check.txt"), "GREEN 1");
+    assert_eq!(
+        fs::read_to_string(repo.root.join("check.txt")).unwrap(),
+        "GREEN 1\n"
+    );
+
+    let state = repo.integrate("ws-1", "S3", "check.txt", "GREEN 3\n");
+    assert!(state.is_integrated(), "got: {state:?}");
+    assert_eq!(repo.shadow("b.txt").as_deref(), Some("from ws-2\n"));
+
+    // S3 builds on work `main` does not have, so it cannot go there on its own.
+    let err = repo.promote(None, "main").unwrap_err();
+    assert!(matches!(err, RlyError::PromoteConflict(_)), "got: {err:?}");
+    repo.promote(None, "release").unwrap();
+    assert_eq!(repo.show("release:check.txt"), "GREEN 3");
+}
+
+#[test]
+fn full_promote_after_selective_promote_to_release_leaves_that_work_off_main() {
+    let repo = RealRepo::new();
+    assert!(repo.integrate("ws-1", "S1", "a.txt", "from ws-1\n").is_integrated());
+    assert!(repo.integrate("ws-2", "S2", "b.txt", "from ws-2\n").is_integrated());
+    repo.promote(Some("ws-1"), "release").unwrap();
+    repo.promote(None, "main").unwrap();
+
+    assert_eq!(repo.show("main:b.txt"), "from ws-2");
+    assert!(!repo.has_path("main", "a.txt"));
+}
+
+#[test]
+fn full_promote_keeps_commits_made_after_the_gate_run() {
+    let repo = RealRepo::new();
+    assert!(repo.integrate("ws-1", "S1", "check.txt", "GREEN 2\n").is_integrated());
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+    repo.promote(None, "main").unwrap();
+
+    assert_eq!(repo.show("main:check.txt"), "GREEN 2");
+    assert_eq!(repo.show("main:docs.txt"), "docs");
+}
+
+#[test]
+fn reverted_release_merge_is_not_resurrected_in_shadow_main() {
+    let repo = RealRepo::new();
+    assert!(repo.integrate("ws-1", "S1", "new.txt", "promoted\n").is_integrated());
+    repo.promote(None, "release").unwrap();
+    run_git_cmd(&repo.root, &["merge", "--no-ff", "-m", "merge release", "release"]);
+    run_git_cmd(&repo.root, &["revert", "-m", "1", "--no-edit", "HEAD"]);
+
+    repo.engine.ensure_shadow_workspace().unwrap();
+    assert!(!repo.has_path("main", "new.txt"));
+    assert_eq!(repo.shadow("new.txt"), None);
+}
+
+#[test]
+fn abandoned_release_branch_is_dropped_from_shadow_main() {
+    let repo = RealRepo::new();
+    assert!(repo.integrate("ws-1", "S1", "new.txt", "promoted\n").is_integrated());
+    repo.promote(None, "release").unwrap();
+    repo.engine.ensure_shadow_workspace().unwrap();
+    assert_eq!(repo.shadow("new.txt").as_deref(), Some("promoted\n"));
+
+    run_git_cmd(&repo.root, &["branch", "-f", "release", "main"]);
+    repo.engine.ensure_shadow_workspace().unwrap();
+    assert_eq!(repo.shadow("new.txt"), None);
+}
+
+#[test]
+fn work_promoted_to_two_branches_stays_separate_and_both_remain_in_shadow_main() {
+    let repo = RealRepo::new();
+    assert!(repo.integrate("ws-1", "S1", "a.txt", "a1\n").is_integrated());
+    repo.promote(None, "release-a").unwrap();
+    assert!(repo.integrate("ws-2", "S2", "b.txt", "b1\n").is_integrated());
+    repo.promote(None, "release-b").unwrap();
+    assert!(!repo.has_path("release-b", "a.txt"));
+
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+
+    assert!(repo.integrate("ws-1", "S3", "a.txt", "a2\n").is_integrated());
+    assert!(repo.integrate("ws-2", "S4", "b.txt", "b2\n").is_integrated());
+    assert_eq!(repo.shadow("a.txt").as_deref(), Some("a2\n"));
+    assert_eq!(repo.shadow("b.txt").as_deref(), Some("b2\n"));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: background children that keep the verification output pipes open
+// ---------------------------------------------------------------------------
+
+/// Command whose shell starts a ~60s child that inherits stdout/stderr, records its PID in
+/// `pid_file`, prints `shell-done`, then runs `tail`.
+#[cfg(windows)]
+fn pipe_holder_command(pid_file: &Path, tail: &str) -> String {
+    let pid_str = pid_file.to_string_lossy().replace('\'', "''");
+    let tail = match tail {
+        "wait" => "Start-Sleep -Seconds 60",
+        other => other,
+    };
+    format!(
+        "powershell.exe -NoProfile -NonInteractive -Command \"$si = New-Object Diagnostics.ProcessStartInfo 'ping.exe','-n 60 127.0.0.1'; $si.UseShellExecute = $false; $p = [Diagnostics.Process]::Start($si); [Console]::Out.WriteLine('shell-done'); Set-Content -LiteralPath '{pid_str}' -Value ($p.Id.ToString() + '.') -NoNewline; {tail}\""
+    )
+}
+
+#[cfg(unix)]
+fn pipe_holder_command(pid_file: &Path, tail: &str) -> String {
+    format!(
+        "sleep 60 & echo shell-done; echo \"$!.\" > '{}'; {tail}",
+        pid_file.display()
+    )
+}
+
+/// Wait for the `<pid>.` marker; the trailing dot proves the number was written completely.
+fn wait_for_pid(pid_file: &Path) -> u32 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(pid_file) {
+            if let Some(Ok(pid)) = text.trim().strip_suffix('.').map(str::parse) {
+                return pid;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for `{}`", pid_file.display());
+}
+
+fn assert_reaped(pid: u32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && is_pid_alive(pid) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!is_pid_alive(pid), "background child {pid} was not reaped");
+}
+
+#[test]
+fn background_child_is_reaped_when_shell_exits_and_cannot_outlast_timeout() {
+    for code in [0, 3] {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("holder.txt");
+        let start = std::time::Instant::now();
+
+        let exec = crate::runner::run_verification_command(
+            tmp.path(),
+            &pipe_holder_command(&pid_file, &format!("exit {code}")),
+            30,
+            &Default::default(),
+            || false,
+        )
+        .unwrap();
+
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
+        assert_eq!(exec.exit_code, code);
+        assert!(!exec.timed_out && !exec.cancelled);
+        assert!(exec.stdout.contains("shell-done"), "got: {:?}", exec.stdout);
+        assert_reaped(wait_for_pid(&pid_file));
+    }
+}
+
+#[test]
+fn timeout_with_background_child_holding_output_returns_124() {
+    let tmp = TempDir::new().unwrap();
+    let pid_file = tmp.path().join("holder.txt");
+    let start = std::time::Instant::now();
+
+    let exec = crate::runner::run_verification_command(
+        tmp.path(),
+        &pipe_holder_command(&pid_file, "wait"),
+        8,
+        &Default::default(),
+        || false,
+    )
+    .unwrap();
+
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
+    assert_eq!(exec.exit_code, 124);
+    assert!(exec.timed_out);
+    assert!(exec.stdout.contains("shell-done"), "got: {:?}", exec.stdout);
+    assert_reaped(wait_for_pid(&pid_file));
+}
+
+#[test]
+fn cancel_with_background_child_holding_output_returns_promptly() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let pid_file = tmp.path().join("holder.txt");
+    let command = pipe_holder_command(&pid_file, "wait");
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let runner_cancel = Arc::clone(&cancel);
+    let dir = tmp.path().to_path_buf();
+    let handle = thread::spawn(move || {
+        crate::runner::run_verification_command(&dir, &command, 60, &Default::default(), || {
+            runner_cancel.load(Ordering::SeqCst)
+        })
+    });
+
+    let pid = wait_for_pid(&pid_file);
+    assert!(is_pid_alive(pid));
+    let cancel_start = std::time::Instant::now();
+    cancel.store(true, Ordering::SeqCst);
+    let exec = handle.join().unwrap().unwrap();
+
+    let elapsed = cancel_start.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    assert!(exec.cancelled);
+    assert_reaped(pid);
+}
+
+#[cfg(windows)]
+#[test]
+fn start_b_background_child_does_not_hold_the_run_open() {
+    let tmp = TempDir::new().unwrap();
+    let start = std::time::Instant::now();
+
+    let exec = crate::runner::run_verification_command(
+        tmp.path(),
+        "start /b ping -n 25 127.0.0.1 & exit /b 0",
+        5,
+        &Default::default(),
+        || false,
+    )
+    .unwrap();
+
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    assert_eq!(exec.exit_code, 0);
+    assert!(!exec.timed_out);
 }

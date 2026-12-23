@@ -49,6 +49,11 @@ pub enum RlyError {
     #[error("Verification failed: {0}")]
     Verification(String),
 
+    /// A selective promote cannot be compiled because the chosen states conflict with, or
+    /// depend on, states left out of the promote.
+    #[error("Promote conflict: {0}")]
+    PromoteConflict(String),
+
     #[error("Nothing to promote: {0}")]
     NothingToPromote(String),
 
