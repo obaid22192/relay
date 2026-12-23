@@ -1,9 +1,13 @@
+use std::sync::Arc;
+
 use rly_core::{
     new_ulid, now_ms, AgentMessage, BusMessagesQuery, BusSendRequest, DaemonEvent,
-    HookPreEditRequest, HookPreEditResponse, Result, RlyError, CHANNEL_AST_ALERTS,
+    HookPreEditRequest, HookPreEditResponse, LeaseCollision, Result, RlyError, CHANNEL_AST_ALERTS,
     CHANNEL_TEAM_DECISIONS,
 };
+use tracing::warn;
 
+use crate::leases;
 use crate::state::DaemonState;
 
 const MAX_RECENT_AST_ALERTS: usize = 20;
@@ -39,11 +43,15 @@ pub fn post_message(state: &DaemonState, req: BusSendRequest) -> Result<AgentMes
         timestamp_ms: now_ms(),
     };
 
-    state.store.insert_message(&msg)?;
-    state.broadcast(DaemonEvent::BusMessage {
-        message: msg.clone(),
-    });
+    publish(state, msg.clone())?;
     Ok(msg)
+}
+
+/// Persist an already-built message and broadcast it to WebSocket subscribers.
+pub(crate) fn publish(state: &DaemonState, message: AgentMessage) -> Result<()> {
+    state.store.insert_message(&message)?;
+    state.broadcast(DaemonEvent::BusMessage { message });
+    Ok(())
 }
 
 /// Read persisted `rly-bus` messages, optionally filtered by channel and/or `since_id`.
@@ -62,28 +70,85 @@ pub fn read_messages(state: &DaemonState, query: &BusMessagesQuery) -> Result<Ve
     state.store.list_messages_since(channel, since_id)
 }
 
-/// Handle `POST /api/v1/hook/pre-edit`: return pinned `#team-decisions` and recent `#ast-alerts`
-/// formatted into an injectable context block for ephemeral CLI hooks.
-pub fn handle_pre_edit_hook(
+/// Handle `POST /api/v1/hook/pre-edit` / `hook.pre_edit`.
+pub async fn pre_edit_hook(
+    state: &Arc<DaemonState>,
+    req: HookPreEditRequest,
+) -> Result<HookPreEditResponse> {
+    // An agent can be spawned into a workspace registered under another agent id; only the live
+    // runtime knows that mapping.
+    let hint = state
+        .runtime
+        .get_agent(req.agent_id.trim())
+        .await
+        .map(|info| info.workspace_id);
+    state
+        .blocking(move |state| handle_pre_edit_hook(state, &req, hint.as_deref()))
+        .await
+}
+
+/// Check the prospective edit against other agents' soft leases and render the injectable context
+/// block: `SEMANTIC ALERT` lines for its collisions, then pinned `#team-decisions` and other
+/// recent `#ast-alerts`.
+fn handle_pre_edit_hook(
     state: &DaemonState,
     req: &HookPreEditRequest,
+    workspace_hint: Option<&str>,
 ) -> Result<HookPreEditResponse> {
+    // Leases are advisory: a failing index must never fail the agent's edit.
+    let edit = leases::check_prospective_edit(state, req, workspace_hint).unwrap_or_else(|err| {
+        warn!(agent_id = %req.agent_id, error = %err, "pre-edit lease check failed");
+        None
+    });
+
     let team_decisions = state.store.list_pinned_decisions()?;
     let mut alerts = state.store.list_messages(Some(CHANNEL_AST_ALERTS))?;
-    if alerts.len() > MAX_RECENT_AST_ALERTS {
-        let start = alerts.len() - MAX_RECENT_AST_ALERTS;
-        alerts = alerts.split_off(start);
+    let mut context_alerts = None;
+    if let Some(edit) = &edit {
+        let ids = leases::alert_message_ids(state, &edit.target_agent_id)?;
+        alerts.retain(|m| !ids.generated.contains(&m.id) || ids.active_for_agent.contains(&m.id));
+        // Leases that matter for this edit are rendered from `collisions`; repeating the agent's
+        // alerts about other files would only be noise.
+        let mut posted = alerts.clone();
+        posted.retain(|m| !ids.generated.contains(&m.id));
+        keep_most_recent(&mut posted);
+        context_alerts = Some(posted);
     }
+    keep_most_recent(&mut alerts);
 
-    let injected_context = format_pre_edit_context(req, &team_decisions, &alerts);
+    let context = format_pre_edit_context(
+        req,
+        &team_decisions,
+        context_alerts.as_deref().unwrap_or(&alerts),
+    );
+    let collisions = edit.map(|e| e.collisions).unwrap_or_default();
 
     Ok(HookPreEditResponse {
-        allow: true,
+        allow: !state.config.semantic.block_on_collision || collisions.is_empty(),
         alerts,
         team_decisions,
-        injected_context,
-        collisions: Vec::new(),
+        injected_context: prepend_collisions(&collisions, context),
+        collisions,
     })
+}
+
+fn keep_most_recent(alerts: &mut Vec<AgentMessage>) {
+    let excess = alerts.len().saturating_sub(MAX_RECENT_AST_ALERTS);
+    alerts.drain(..excess);
+}
+
+fn prepend_collisions(collisions: &[LeaseCollision], context: String) -> String {
+    let mut lines: Vec<&str> = Vec::with_capacity(collisions.len());
+    for collision in collisions {
+        if !lines.contains(&collision.message.as_str()) {
+            lines.push(&collision.message);
+        }
+    }
+    match (lines.is_empty(), context.is_empty()) {
+        (true, _) => context,
+        (false, true) => lines.join("\n"),
+        (false, false) => format!("{}\n\n{context}", lines.join("\n")),
+    }
 }
 
 fn format_pre_edit_context(

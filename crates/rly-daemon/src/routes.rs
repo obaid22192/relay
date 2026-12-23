@@ -7,18 +7,22 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 use rly_core::{
-    ApiComputeRequest, ApiErrorBody, ApiHandoffRequest, BusMessagesQuery, BusSendRequest,
-    CheckpointApiRequest, CheckpointApiResponse, ForkApiRequest, HealthResponse,
-    HookPreEditRequest, JsonRpcRequest, JsonRpcResponse, PromptAgentRequest,
-    ResolveApprovalRequest, RewindApiRequest, RlyError, SpawnAgentRequest, TeamControlRequest,
-    TeamUpRequest, TelemetryIngestRequest,
+    AlertsQuery, ApiComputeRequest, ApiErrorBody, ApiHandoffRequest, BusMessagesQuery,
+    BusSendRequest, CheckpointApiRequest, CheckpointApiResponse, ForkApiRequest, HealthResponse,
+    HookPreEditRequest, JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseTouchRequest,
+    LeasesQuery, PromptAgentRequest, ResolveApprovalRequest, RewindApiRequest, RlyError,
+    SpawnAgentRequest, TeamControlRequest, TeamUpRequest, TelemetryIngestRequest, RPC_ALERTS_LIST,
+    RPC_GATE_HEAL, RPC_LEASES_LIST, RPC_LEASES_RELEASE, RPC_LEASES_TOUCH,
 };
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth::{extract_bearer_header, is_valid_token, unauthorized_response};
 use crate::bus;
+use crate::leases;
+use crate::selfheal;
 use crate::state::DaemonState;
 use crate::telemetry;
 
@@ -263,8 +267,57 @@ pub async fn hook_pre_edit(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<HookPreEditRequest>,
 ) -> ApiResult<rly_core::HookPreEditResponse> {
-    let resp = bus::handle_pre_edit_hook(&state, &req)?;
+    let resp = bus::pre_edit_hook(&state, req).await?;
     Ok(Json(resp))
+}
+
+/// `GET /api/v1/leases`
+pub async fn list_leases(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<LeasesQuery>,
+) -> ApiResult<rly_core::LeasesResponse> {
+    let resp = state
+        .blocking(move |state| leases::list(state, &query))
+        .await?;
+    Ok(Json(resp))
+}
+
+/// `POST /api/v1/leases/touch`
+pub async fn touch_lease(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<LeaseTouchRequest>,
+) -> ApiResult<rly_core::LeaseTouchResponse> {
+    let resp = state
+        .blocking(move |state| leases::touch(state, &req))
+        .await?;
+    Ok(Json(resp))
+}
+
+/// `POST /api/v1/leases/release`
+pub async fn release_leases(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<LeaseReleaseRequest>,
+) -> ApiResult<rly_core::LeaseReleaseResponse> {
+    let resp = state
+        .blocking(move |state| leases::release(state, &req))
+        .await?;
+    Ok(Json(resp))
+}
+
+/// `GET /api/v1/alerts`
+pub async fn list_alerts(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<AlertsQuery>,
+) -> ApiResult<Vec<rly_core::SemanticAlert>> {
+    let resp = state
+        .blocking(move |state| leases::alerts(state, &query))
+        .await?;
+    Ok(Json(resp))
+}
+
+/// `GET /api/v1/gate/heal`
+pub async fn gate_heal(State(state): State<Arc<DaemonState>>) -> Json<rly_core::SelfHealResponse> {
+    Json(selfheal::status(&state).await)
 }
 
 /// `POST /api/v1/team/control`
@@ -290,6 +343,28 @@ struct RpcComputeParams {
     request: ApiComputeRequest,
 }
 
+type RpcResult = std::result::Result<Value, (i32, String)>;
+
+/// Parse `params` (omitted/null params mean `{}`) and run a synchronous service call.
+async fn rpc_blocking<P, T>(
+    state: &Arc<DaemonState>,
+    method: &str,
+    params: Value,
+    call: fn(&DaemonState, &P) -> rly_core::Result<T>,
+) -> RpcResult
+where
+    P: DeserializeOwned + Send + 'static,
+    T: Serialize + Send + 'static,
+{
+    let params = if params.is_null() { json!({}) } else { params };
+    let params: P = serde_json::from_value(params)
+        .map_err(|e| (-32602, format!("invalid params for {method}: {e}")))?;
+    state
+        .blocking(move |state| Ok(serde_json::to_value(call(state, &params)?)?))
+        .await
+        .map_err(|e| (-32000, e.to_string()))
+}
+
 /// `POST /rpc` — JSON-RPC 2.0 dispatcher.
 pub async fn rpc_dispatch(
     State(state): State<Arc<DaemonState>>,
@@ -304,7 +379,7 @@ pub async fn rpc_dispatch(
     }
 
     let id = req.id.clone();
-    let result: std::result::Result<Value, (i32, String)> = match req.method.as_str() {
+    let result: RpcResult = match req.method.as_str() {
         "status" => state
             .status()
             .await
@@ -399,11 +474,25 @@ pub async fn rpc_dispatch(
         },
 
         "hook.pre_edit" => match serde_json::from_value::<HookPreEditRequest>(req.params) {
-            Ok(params) => bus::handle_pre_edit_hook(&state, &params)
+            Ok(params) => bus::pre_edit_hook(&state, params)
+                .await
                 .and_then(|v| Ok(serde_json::to_value(v)?))
                 .map_err(|e| (-32000, e.to_string())),
             Err(e) => Err((-32602, format!("invalid params for hook.pre_edit: {e}"))),
         },
+
+        RPC_LEASES_LIST => rpc_blocking(&state, RPC_LEASES_LIST, req.params, leases::list).await,
+
+        RPC_LEASES_TOUCH => rpc_blocking(&state, RPC_LEASES_TOUCH, req.params, leases::touch).await,
+
+        RPC_LEASES_RELEASE => {
+            rpc_blocking(&state, RPC_LEASES_RELEASE, req.params, leases::release).await
+        }
+
+        RPC_ALERTS_LIST => rpc_blocking(&state, RPC_ALERTS_LIST, req.params, leases::alerts).await,
+
+        RPC_GATE_HEAL => serde_json::to_value(selfheal::status(&state).await)
+            .map_err(|e| (-32000, e.to_string())),
 
         other => Err((-32601, format!("method not found: `{other}`"))),
     };

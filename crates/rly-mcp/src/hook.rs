@@ -1,9 +1,52 @@
+//! CLI hook shim shared by `rly hook pre-edit` and `rly hook post-edit`.
+//!
+//! Vendor contracts (checked against Claude Code 2.1.357 and `agy` 1.6.3):
+//!
+//! * **Claude Code** reads `hookSpecificOutput` JSON from a `PreToolUse` hook's stdout. Only
+//!   `additionalContext` (next to the tool result) and the reason of a `deny` reach the model; the
+//!   reason of an `allow` does not. `permissionDecision: "allow"` also skips the permission prompt.
+//! * **Antigravity** (`hooks.json`) sends camelCase JSON (`toolCall.name`, `toolCall.args.Path`,
+//!   `hookEventName`) and strictly parses `{"decision", "reason"}` from `PreToolUse`. It has no
+//!   `additionalContext`: the model sees the reason of a `deny`, never that of an `allow`. Its
+//!   `PostToolUse` event may return `overwriteResult`, so non-blocking alerts are delivered by also
+//!   running `rly hook pre-edit --format agy` there, appending the context to the tool result.
+//!
+//! Every path fails open: no daemon, a stale lock, a timeout, or a daemon error allows the edit.
+
 use std::path::Path;
+use std::time::Duration;
 
-use rly_core::{daemon_lock_path, HookPreEditRequest, HookPreEditResponse, Result};
-use serde_json::Value;
+use rly_core::{
+    HookPreEditRequest, HookPreEditResponse, LeaseTouchRequest, Result, WORKSPACES_SUBDIR,
+};
+use serde_json::{json, Map, Value};
 
-use crate::client::DaemonHttpClient;
+use crate::client::{read_daemon_lock, DaemonHttpClient};
+
+/// Upper bound for one hook round-trip; past it the hook fails open.
+pub const HOOK_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+
+const FILE_KEYS: &[&str] = &[
+    "file_path",
+    "filePath",
+    "notebook_path",
+    "notebookPath",
+    "path",
+    "target_file",
+    "targetFile",
+    // Antigravity tool arguments are PascalCase.
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+];
+const TOOL_INPUT_KEYS: &[&str] = &[
+    "tool_input",
+    "toolInput",
+    "input",
+    "arguments",
+    "args",
+    "params",
+];
 
 /// Extracted fields from optional Claude Code / Antigravity hook JSON piped on stdin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -11,6 +54,10 @@ pub struct HookStdinPayload {
     pub agent_id: Option<String>,
     pub tool_name: Option<String>,
     pub file_path: Option<String>,
+    /// `PreToolUse` / `PostToolUse`, when the CLI reports it.
+    pub event_name: Option<String>,
+    /// Original tool result (Antigravity `PostToolUse` only).
+    pub tool_result: Option<String>,
 }
 
 /// Safe fallback response returned when `rlyd` is not running so CLI hooks never break user sessions.
@@ -35,31 +82,26 @@ pub fn parse_hook_stdin_json(raw: &str) -> HookStdinPayload {
         return HookStdinPayload::default();
     };
 
-    let agent_id = first_string(&val, &["agent_id", "agentId"]);
-    let tool_name = first_string(&val, &["tool_name", "toolName", "tool"]);
-
-    let file_path = first_string(
-        &val,
-        &["file_path", "filePath", "path", "target_file", "targetFile"],
-    )
-    .or_else(|| {
-        for container_key in ["tool_input", "toolInput", "input", "arguments", "params"] {
-            if let Some(obj) = val.get(container_key) {
-                if let Some(found) = first_string(
-                    obj,
-                    &["file_path", "filePath", "path", "target_file", "targetFile"],
-                ) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    });
+    let tool_call = val.get("toolCall").or_else(|| val.get("tool_call"));
+    let scopes = || std::iter::once(&val).chain(tool_call);
 
     HookStdinPayload {
-        agent_id,
-        tool_name,
-        file_path,
+        agent_id: first_string(&val, &["agent_id", "agentId"]),
+        tool_name: first_string(&val, &["tool_name", "toolName", "tool"])
+            .or_else(|| tool_call.and_then(|call| first_string(call, &["name"]))),
+        file_path: first_string(&val, FILE_KEYS).or_else(|| {
+            scopes().find_map(|scope| {
+                TOOL_INPUT_KEYS
+                    .iter()
+                    .filter_map(|key| scope.get(*key))
+                    .find_map(|input| first_string(input, FILE_KEYS))
+            })
+        }),
+        event_name: first_string(&val, &["hook_event_name", "hookEventName"]),
+        tool_result: val
+            .get("result")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
     }
 }
 
@@ -77,27 +119,184 @@ fn first_string(val: &Value, keys: &[&str]) -> Option<String> {
 
 /// Execute the ephemeral `rly hook pre-edit` check against `rlyd`.
 ///
-/// If no `.relay/daemon.json` lock exists, returns a safe `allow = true` empty response so
-/// hooks never break user sessions outside an active Relay daemon.
+/// Fails open: without a live, responsive daemon this returns [`safe_allow_response`] so hooks
+/// never break user sessions.
 pub async fn run_hook_pre_edit(
     repo_root: &Path,
     agent_id: &str,
     file_path: Option<&str>,
     tool_name: Option<&str>,
 ) -> Result<HookPreEditResponse> {
-    if !daemon_lock_path(repo_root).is_file() {
-        return Ok(safe_allow_response());
-    }
+    Ok(run_hook_pre_edit_request(
+        repo_root,
+        &HookPreEditRequest {
+            agent_id: agent_id.to_string(),
+            file_path: file_path.map(ToString::to_string),
+            tool_name: tool_name.map(ToString::to_string),
+            workspace: None,
+            symbols: Vec::new(),
+        },
+    )
+    .await)
+}
 
-    let client = DaemonHttpClient::from_repo_root(repo_root)?;
-    let req = HookPreEditRequest {
-        agent_id: agent_id.to_string(),
-        file_path: file_path.map(ToString::to_string),
-        tool_name: tool_name.map(ToString::to_string),
-        workspace: None,
-        symbols: Vec::new(),
+/// [`run_hook_pre_edit`] with a full request (explicit workspace / symbols). Never fails.
+pub async fn run_hook_pre_edit_request(
+    repo_root: &Path,
+    req: &HookPreEditRequest,
+) -> HookPreEditResponse {
+    let result = match hook_client(repo_root) {
+        Ok(client) => client.hook_pre_edit(req).await,
+        Err(err) => Err(err),
     };
-    client.hook_pre_edit(&req).await
+    result.unwrap_or_else(|err| {
+        tracing::debug!(%err, "pre-edit hook failed open");
+        safe_allow_response()
+    })
+}
+
+/// Execute `rly hook post-edit`: refresh soft leases for a file that was just edited.
+/// Best effort; returns whether the daemon recorded the touch.
+pub async fn run_hook_post_edit(repo_root: &Path, workspace: &str, file_path: &str) -> bool {
+    let result = match hook_client(repo_root) {
+        Ok(client) => {
+            client
+                .lease_touch(&LeaseTouchRequest {
+                    workspace: workspace.to_string(),
+                    file_path: file_path.to_string(),
+                })
+                .await
+        }
+        Err(err) => Err(err),
+    };
+    match result {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::debug!(%err, "post-edit hook skipped");
+            false
+        }
+    }
+}
+
+fn hook_client(repo_root: &Path) -> Result<DaemonHttpClient> {
+    let lock = read_daemon_lock(repo_root)?;
+    Ok(DaemonHttpClient::from_lock_with_timeout(
+        lock,
+        HOOK_HTTP_TIMEOUT,
+    ))
+}
+
+/// Workspace directory name of a file located under `.relay/workspaces/<name>/`.
+pub fn workspace_from_file_path(file_path: &str) -> Option<String> {
+    let normalized = file_path.replace('\\', "/");
+    let marker = format!("/.relay/{WORKSPACES_SUBDIR}/");
+    let (_, rest) = normalized.split_once(&marker)?;
+    let (name, file) = rest.split_once('/')?;
+    (!name.is_empty() && !file.is_empty()).then(|| name.to_string())
+}
+
+/// Human-readable text: the daemon's `injected_context`, or an equivalent rendering of the
+/// structured fields when it is empty.
+pub fn hook_context_text(resp: &HookPreEditResponse) -> String {
+    let injected = resp.injected_context.trim();
+    if !injected.is_empty() {
+        return injected.to_string();
+    }
+    let mut lines: Vec<String> = resp.collisions.iter().map(|c| c.message.clone()).collect();
+    for (title, messages) in [
+        ("#ast-alerts:", &resp.alerts),
+        ("#team-decisions:", &resp.team_decisions),
+    ] {
+        if !messages.is_empty() {
+            lines.push(title.to_string());
+            lines.extend(
+                messages
+                    .iter()
+                    .map(|m| format!("- [{}] {}", m.from_agent, m.body)),
+            );
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn deny_reason(context: &str) -> String {
+    let notice = "Edit blocked by Relay: another agent holds a soft lease on this code \
+                  ([semantic] block_on_collision = true).";
+    if context.is_empty() {
+        notice.to_string()
+    } else {
+        format!("{notice}\n{context}")
+    }
+}
+
+/// An explicit `allow` makes both CLIs skip their own permission prompt. Only emit one when the
+/// daemon matched the file to the agent's own workspace (a collision); context that merely carries
+/// pinned decisions must not auto-approve an edit to an arbitrary path.
+fn explicit_decision(resp: &HookPreEditResponse) -> Option<&'static str> {
+    match (resp.allow, resp.collisions.is_empty()) {
+        (false, _) => Some("deny"),
+        (true, false) => Some("allow"),
+        (true, true) => None,
+    }
+}
+
+fn collision_reason(resp: &HookPreEditResponse) -> String {
+    let messages: Vec<&str> = resp.collisions.iter().map(|c| c.message.as_str()).collect();
+    messages.join("\n")
+}
+
+/// Text pushed into the model's context: exactly what the daemon chose to inject for this edit,
+/// or at least the collisions. Alert history alone (`alerts`) is not worth repeating to the model
+/// on every edit.
+fn model_context(resp: &HookPreEditResponse) -> String {
+    match resp.injected_context.trim() {
+        "" => collision_reason(resp),
+        injected => injected.to_string(),
+    }
+}
+
+/// Render the Claude Code `PreToolUse` hook output. `None` when there is nothing to report.
+pub fn claude_pre_edit_output(resp: &HookPreEditResponse) -> Option<Value> {
+    let context = model_context(resp);
+    if resp.allow && context.is_empty() {
+        return None;
+    }
+    let mut output = Map::new();
+    output.insert("hookEventName".to_string(), json!("PreToolUse"));
+    if let Some(decision) = explicit_decision(resp) {
+        let reason = if resp.allow {
+            collision_reason(resp)
+        } else {
+            deny_reason(&context)
+        };
+        output.insert("permissionDecision".to_string(), json!(decision));
+        output.insert("permissionDecisionReason".to_string(), json!(reason));
+    }
+    if resp.allow {
+        output.insert("additionalContext".to_string(), json!(context));
+    }
+    Some(json!({ "hookSpecificOutput": output }))
+}
+
+/// Render the Antigravity hook output for the event named in `payload` (`PreToolUse` when absent).
+/// `None` when there is nothing to report.
+pub fn agy_pre_edit_output(
+    resp: &HookPreEditResponse,
+    payload: &HookStdinPayload,
+) -> Option<Value> {
+    let context = model_context(resp);
+    if payload.event_name.as_deref() == Some("PostToolUse") {
+        // `overwriteResult` replaces the result, so only use it when the original is known.
+        let original = payload.tool_result.as_deref()?;
+        if context.is_empty() {
+            return None;
+        }
+        return Some(json!({ "overwriteResult": format!("{original}\n\n{context}") }));
+    }
+    match explicit_decision(resp)? {
+        "deny" => Some(json!({ "decision": "deny", "reason": deny_reason(&context) })),
+        decision => Some(json!({ "decision": decision, "reason": collision_reason(resp) })),
+    }
 }
 
 #[cfg(test)]
@@ -106,7 +305,10 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use rly_core::{AgentMessage, DaemonLockInfo};
+    use rly_core::{
+        daemon_lock_path, AgentMessage, DaemonLockInfo, LeaseCollision, LeaseCollisionKind,
+        SemanticLease,
+    };
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -206,5 +408,201 @@ mod tests {
         // Invalid or empty stdin never panics.
         assert_eq!(parse_hook_stdin_json(""), HookStdinPayload::default());
         assert_eq!(parse_hook_stdin_json("not json"), HookStdinPayload::default());
+    }
+
+    #[test]
+    fn parses_notebook_and_agy_tool_call_payloads() {
+        let notebook = r#"{"hook_event_name":"PreToolUse","tool_name":"NotebookEdit","tool_input":{"notebook_path":"/w/a.ipynb"}}"#;
+        let parsed = parse_hook_stdin_json(notebook);
+        assert_eq!(parsed.file_path.as_deref(), Some("/w/a.ipynb"));
+        assert_eq!(parsed.event_name.as_deref(), Some("PreToolUse"));
+
+        // Captured from agy 1.6.3 (trimmed).
+        let agy = r#"{"cwd":"C:\\w","error":"","hookEventName":"PostToolUse","result":"Created file.","stepIdx":2,"toolCall":{"args":{"Content":"hi","Overwrite":true,"Path":"C:\\w\\hello.txt"},"id":"call_1","name":"write_file"}}"#;
+        let parsed = parse_hook_stdin_json(agy);
+        assert_eq!(parsed.tool_name.as_deref(), Some("write_file"));
+        assert_eq!(parsed.file_path.as_deref(), Some("C:\\w\\hello.txt"));
+        assert_eq!(parsed.event_name.as_deref(), Some("PostToolUse"));
+        assert_eq!(parsed.tool_result.as_deref(), Some("Created file."));
+    }
+
+    const ALERT: &str = "SEMANTIC ALERT: 'worker-auth' holds an active lease on 'UserSession'";
+
+    fn collision_response(allow: bool) -> HookPreEditResponse {
+        HookPreEditResponse {
+            allow,
+            injected_context: format!("{ALERT}\nPinned #team-decisions"),
+            collisions: vec![LeaseCollision {
+                kind: LeaseCollisionKind::SameFile,
+                lease: SemanticLease {
+                    id: "01JLEASE".to_string(),
+                    workspace_id: "ws-auth".to_string(),
+                    agent_id: "worker-auth".to_string(),
+                    file_path: "src/auth/session.ts".to_string(),
+                    symbol_name: "UserSession".to_string(),
+                    symbol_kind: "interface".to_string(),
+                    acquired_at_ms: 1,
+                },
+                target_file: "src/auth/session.ts".to_string(),
+                via_import: None,
+                message: ALERT.to_string(),
+            }],
+            ..safe_allow_response()
+        }
+    }
+
+    fn decisions_only_response() -> HookPreEditResponse {
+        HookPreEditResponse {
+            injected_context: "Pinned #team-decisions".to_string(),
+            ..safe_allow_response()
+        }
+    }
+
+    #[test]
+    fn claude_output_delivers_context_and_decisions() {
+        assert_eq!(claude_pre_edit_output(&safe_allow_response()), None);
+
+        let warned = claude_pre_edit_output(&collision_response(true)).unwrap();
+        let out = &warned["hookSpecificOutput"];
+        assert_eq!(out["hookEventName"], "PreToolUse");
+        assert_eq!(out["permissionDecision"], "allow");
+        assert_eq!(out["permissionDecisionReason"], ALERT);
+        assert_eq!(
+            out["additionalContext"],
+            format!("{ALERT}\nPinned #team-decisions")
+        );
+
+        let blocked = claude_pre_edit_output(&collision_response(false)).unwrap();
+        let out = &blocked["hookSpecificOutput"];
+        assert_eq!(out["permissionDecision"], "deny");
+        assert!(out["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains(ALERT));
+    }
+
+    #[test]
+    fn context_without_collision_never_auto_approves_the_edit() {
+        let resp = decisions_only_response();
+        let claude = claude_pre_edit_output(&resp).unwrap();
+        let out = &claude["hookSpecificOutput"];
+        assert_eq!(out["additionalContext"], "Pinned #team-decisions");
+        assert!(out.get("permissionDecision").is_none());
+        assert_eq!(agy_pre_edit_output(&resp, &HookStdinPayload::default()), None);
+    }
+
+    #[test]
+    fn alert_history_alone_is_not_pushed_to_the_model() {
+        let resp = HookPreEditResponse {
+            alerts: vec![AgentMessage {
+                id: "01JMSG".to_string(),
+                channel: "#ast-alerts".to_string(),
+                from_agent: "soft-lease".to_string(),
+                state_node_id: String::new(),
+                pinned: false,
+                body: ALERT.to_string(),
+                timestamp_ms: 1,
+            }],
+            ..safe_allow_response()
+        };
+        let post = HookStdinPayload {
+            event_name: Some("PostToolUse".to_string()),
+            tool_result: Some("ok".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(claude_pre_edit_output(&resp), None);
+        assert_eq!(agy_pre_edit_output(&resp, &post), None);
+        assert!(hook_context_text(&resp).contains(ALERT));
+    }
+
+    #[test]
+    fn agy_output_follows_the_hook_event() {
+        let pre = HookStdinPayload {
+            event_name: Some("PreToolUse".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(agy_pre_edit_output(&safe_allow_response(), &pre), None);
+        assert_eq!(
+            agy_pre_edit_output(&collision_response(true), &pre),
+            Some(json!({ "decision": "allow", "reason": ALERT }))
+        );
+        let denied = agy_pre_edit_output(&collision_response(false), &pre).unwrap();
+        assert_eq!(denied["decision"], "deny");
+        assert!(denied["reason"].as_str().unwrap().contains(ALERT));
+
+        let post = HookStdinPayload {
+            event_name: Some("PostToolUse".to_string()),
+            tool_result: Some("Created file.".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            agy_pre_edit_output(&collision_response(true), &post),
+            Some(json!({
+                "overwriteResult": format!("Created file.\n\n{ALERT}\nPinned #team-decisions")
+            }))
+        );
+        assert_eq!(agy_pre_edit_output(&safe_allow_response(), &post), None);
+        // Never clobber a result we were not given.
+        let unknown = HookStdinPayload {
+            tool_result: None,
+            ..post
+        };
+        assert_eq!(agy_pre_edit_output(&collision_response(true), &unknown), None);
+    }
+
+    #[test]
+    fn workspace_is_derived_from_relay_workspace_paths() {
+        assert_eq!(
+            workspace_from_file_path("C:\\repo\\.relay\\workspaces\\ws-a\\src\\x.ts").as_deref(),
+            Some("ws-a")
+        );
+        assert_eq!(
+            workspace_from_file_path("/repo/.relay/workspaces/ws-a/x.ts").as_deref(),
+            Some("ws-a")
+        );
+        assert_eq!(workspace_from_file_path("/repo/src/x.ts"), None);
+        assert_eq!(workspace_from_file_path("src/x.ts"), None);
+    }
+
+    fn write_lock(repo: &Path, port: u16) {
+        let lock_path = daemon_lock_path(repo);
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock = DaemonLockInfo {
+            pid: 1234,
+            host: "127.0.0.1".to_string(),
+            port,
+            token: "hook-tok".to_string(),
+            repo_root: repo.to_path_buf(),
+            started_at_ms: 1,
+            version: "0.1.0".to_string(),
+        };
+        fs::write(&lock_path, serde_json::to_string(&lock).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hooks_fail_open_on_corrupt_stale_and_hung_daemons() {
+        let dir = tempdir().unwrap();
+        assert!(!run_hook_post_edit(dir.path(), "ws", "a.rs").await);
+
+        // Hung daemon: accepts connections (kernel backlog) but never answers.
+        let hung = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        write_lock(dir.path(), hung.local_addr().unwrap().port());
+        let started = std::time::Instant::now();
+        let (pre, post) = tokio::join!(
+            run_hook_pre_edit(dir.path(), "w", Some("a.rs"), None),
+            run_hook_post_edit(dir.path(), "ws", "a.rs"),
+        );
+        assert_eq!(pre.unwrap(), safe_allow_response());
+        assert!(!post);
+        assert!(started.elapsed() < HOOK_HTTP_TIMEOUT * 3);
+
+        // Stale lock: nothing listens on the recorded port any more.
+        drop(hung);
+        let pre = run_hook_pre_edit(dir.path(), "w", Some("a.rs"), None).await;
+        assert_eq!(pre.unwrap(), safe_allow_response());
+
+        fs::write(daemon_lock_path(dir.path()), "{ not json").unwrap();
+        let pre = run_hook_pre_edit(dir.path(), "w", Some("a.rs"), None).await;
+        assert_eq!(pre.unwrap(), safe_allow_response());
     }
 }

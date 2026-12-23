@@ -171,7 +171,16 @@ fn antigravity_adapter_build_command_and_ndjson_parsing() {
     let cfg = sample_spawn_config("agy", "gemini-4-neon-high", EffortLevel::High);
     let spec = adapter.build_command(&cfg).expect("Antigravity build_command");
     assert_eq!(spec.program, "agy");
-    assert!(spec.args.contains(&"-p".to_string()));
+    assert!(
+        !spec.args.contains(&"-p".to_string()),
+        "agy 1.6.3 must NOT pass -p (it takes a value and swallows the next flag): {:?}",
+        spec.args
+    );
+    assert!(
+        !spec.args.contains(&"--append-system-prompt".to_string()),
+        "agy has no --append-system-prompt flag (system prompt is folded into the first user turn): {:?}",
+        spec.args
+    );
     assert_has_flag_value(&spec.args, "--input-format", "stream-json");
     assert_has_flag_value(&spec.args, "--output-format", "stream-json");
     assert_has_flag_value(&spec.args, "--model", "gemini-4-neon-high");
@@ -181,10 +190,30 @@ fn antigravity_adapter_build_command_and_ndjson_parsing() {
         "--settings",
         ".relay/runtime/worker-1/settings.json",
     );
+    assert_has_flag_value(&spec.args, "--add-dir", ".relay/runtime/worker-1");
     assert_has_flag_value(&spec.args, "--json-schema", r#"{"type":"object"}"#);
     assert_has_flag_value(&spec.args, "--resume", "sess_prev_001");
+    assert_eq!(
+        spec.env.get("RLY_HANDOFF_SYSTEM_PROMPT").map(String::as_str),
+        Some("Obey #team-decisions")
+    );
 
-    let init_line = r#"{"type":"system","subtype":"init","session_id":"conv_999","model":"gemini-4-neon-high"}"#;
+    // Real agy 1.6.3 stdin user turn envelope uses `event: "user"`
+    let turn_json: serde_json::Value = serde_json::from_str(
+        &adapter
+            .format_user_turn("Check auth session")
+            .expect("format_user_turn"),
+    )
+    .expect("valid user turn JSON");
+    assert_eq!(turn_json["event"], "user");
+    assert_eq!(turn_json["message"]["role"], "user");
+    assert_eq!(
+        turn_json["message"]["content"][0]["text"],
+        "Check auth session"
+    );
+
+    // Real agy 1.6.3 `init` event
+    let init_line = r#"{"event":"init","conversation_id":"conv_999","init":{"model":"gemini-4-neon-high"}}"#;
     match adapter.parse_stream_line(init_line) {
         Some(StreamEvent::SessionInit {
             session_id,
@@ -198,15 +227,47 @@ fn antigravity_adapter_build_command_and_ndjson_parsing() {
         other => panic!("expected SessionInit, got {other:?}"),
     }
 
-    let text_line = r#"{"type":"assistant","text":"Verified schema"}"#;
+    // Real agy 1.6.3 `step_update` agent_response text_delta event
+    let text_line = r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Verified schema"}}"#;
     match adapter.parse_stream_line(text_line) {
-        Some(StreamEvent::AssistantText { text, .. }) => {
-            assert!(text.contains("Verified schema"));
+        Some(StreamEvent::AssistantText { text, is_delta }) => {
+            assert_eq!(text, "Verified schema");
+            assert!(is_delta);
         }
         other => panic!("expected AssistantText, got {other:?}"),
     }
 
-    let result_line = r#"{"type":"result","session_id":"conv_999","result":"Handoff complete","total_cost_usd":0.01,"usage":{"input_tokens":900,"output_tokens":150,"cache_read_tokens":300,"cache_write_tokens":50}}"#;
+    // Real agy 1.6.3 `step_update` tool ACTIVE + DONE events
+    let tool_active = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"state":"ACTIVE","tool_name":"edit_file","tool_info":{"parameters":{"Path":"src/auth.rs"}}}}"#;
+    match adapter.parse_stream_line(tool_active) {
+        Some(StreamEvent::ToolUse {
+            tool_name,
+            tool_use_id,
+            input,
+        }) => {
+            assert_eq!(tool_name, "edit_file");
+            assert_eq!(tool_use_id.as_deref(), Some("3"));
+            assert_eq!(input["Path"], "src/auth.rs");
+        }
+        other => panic!("expected ToolUse, got {other:?}"),
+    }
+
+    let tool_done = r#"{"event":"step_update","step_update":{"step_type":"tool","step_index":3,"state":"DONE","tool_name":"edit_file","tool_info":{"output":"Edited"}}}"#;
+    match adapter.parse_stream_line(tool_done) {
+        Some(StreamEvent::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        }) => {
+            assert_eq!(tool_use_id.as_deref(), Some("3"));
+            assert_eq!(content, "Edited");
+            assert!(!is_error);
+        }
+        other => panic!("expected ToolResult, got {other:?}"),
+    }
+
+    // Real agy 1.6.3 `result` event with status, response, and usage
+    let result_line = r#"{"event":"result","result":{"conversation_id":"conv_999","status":"SUCCESS","response":"Handoff complete","usage":{"input_tokens":900,"output_tokens":150,"cache_read_tokens":300,"cache_write_tokens":50}}}"#;
     match adapter.parse_stream_line(result_line) {
         Some(StreamEvent::TurnComplete {
             session_id,
@@ -224,6 +285,20 @@ fn antigravity_adapter_build_command_and_ndjson_parsing() {
             assert_eq!(u.cache_write_tokens, 50);
         }
         other => panic!("expected TurnComplete, got {other:?}"),
+    }
+
+    // Real agy 1.6.3 `result` ERROR event
+    let err_result_line = r#"{"event":"result","result":{"conversation_id":"conv_999","status":"ERROR","error":{"message":"context limit"}}}"#;
+    match adapter.parse_stream_line(err_result_line) {
+        Some(StreamEvent::TurnComplete {
+            result_text,
+            is_error,
+            ..
+        }) => {
+            assert!(is_error);
+            assert_eq!(result_text.as_deref(), Some("context limit"));
+        }
+        other => panic!("expected error TurnComplete, got {other:?}"),
     }
 }
 

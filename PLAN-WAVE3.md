@@ -25,7 +25,7 @@ Why this mix: the daemon work (watcher + async gate automation + self-heal loop 
 ### Non-Negotiable Constraints
 1. **Zero file overlap.** Edit only the paths you own. Never edit root `Cargo.toml`, `Cargo.lock`, any `crates/*/Cargo.toml`, or `crates/rly-core/**`. Need a dependency or contract change? Stop and ask the Lead in your final report (state the exact change).
 2. **Contracts are locked** in `crates/rly-core/src/semantic.rs`, `api.rs` (Slice 3 routes/DTOs), `types.rs` (`SemanticConfig`, `GateAutomationConfig`, `SemanticLease.symbol_kind`), `traits.rs` (`StateStore` lease/alert methods, `GitPlumbing::read_tree_file`), and the public signatures in `crates/rly-gate/src/{indexer,lease}.rs`. Do not change public signatures.
-3. **All 120 existing tests stay green; 0 clippy warnings** (`cargo clippy --workspace --all-targets --offline -- -D warnings`).
+3. **All 121 existing tests stay green; 0 clippy warnings** (`cargo clippy --workspace --all-targets --offline -- -D warnings`).
 4. **Shared `target/` dir:** four agents build concurrently. Use `--offline`, scope to your crate (`cargo check -p <crate>`, `cargo test -p <crate>`), expect `Blocking waiting for file lock` pauses. If another agent's crate is mid-edit and breaks your build, wait and retry — never fix files you don't own.
 5. **Windows-first, cross-platform:** forward-slash workspace-relative paths in all lease data; tolerate CRLF vs LF; no Unix-only APIs without `cfg`. Any test/smoke that launches `rlyd.exe` must stop it in the same command/test.
 6. **No git commits, no stash, no branch switching.** The Lead commits.
@@ -41,7 +41,7 @@ Why this mix: the daemon work (watcher + async gate automation + self-heal loop 
 - `rly-core/src/types.rs`: `RelayConfig.semantic: SemanticConfig { enabled, watch_debounce_ms, block_on_collision }`, `RelayConfig.gate: GateAutomationConfig { auto_run, self_heal, max_self_heal_attempts }`, `SemanticLease.symbol_kind`.
 - `rly-core` store: SQLite schema v3 (`semantic_leases.symbol_kind`, `semantic_alerts` table), `StateStore::{replace_semantic_leases, delete_semantic_leases, insert_semantic_alert, list_semantic_alerts}`, `GitPlumbing::read_tree_file`.
 - Stubs with locked signatures: `rly_gate::TreeSitterIndexer`, `rly_gate::SoftLeaseEngine`.
-- Gate: clippy 0 warnings, 120 tests green → commit `feat: lock Slice 3 workspace and soft-lease/self-heal contracts`.
+- Gate: clippy 0 warnings, 121 tests green → commit `feat: lock Slice 3 workspace and soft-lease/self-heal contracts`.
 
 ---
 
@@ -127,6 +127,6 @@ Write the suites first against the locked contracts (they compile now against st
    - `cargo clippy --workspace --all-targets --offline -- -D warnings`
    - `cargo test --workspace --offline`
    - `cargo build --workspace --offline`
-3. Targeted fix loops routed to the owning agent until 100% green (120 baseline + all Slice 3 tests, 0 warnings).
+3. Targeted fix loops routed to the owning agent until 100% green (121 baseline + all Slice 3 tests, 0 warnings).
 4. Live Windows smoke test with `target\debug\rly.exe` + `rlyd.exe` in a temp repo: `rly init`, two workspaces, live `rlyd`, edit → `rly leases`, `rly hook pre-edit` alert, `rly alerts`, ready checkpoint → automatic gate failure → `rly gate heal` / `rly bus read "#gate-events"`, fix → green, clean shutdown (start and stop `rlyd` in the same command).
 5. Commit the verified Slice 3 milestone and report results.

@@ -9,14 +9,17 @@ use rly_core::{
     DaemonEvent, DaemonLockInfo, DaemonStatusResponse, EffortLevel, ForkApiRequest, GateRunOutcome,
     GateStatus, GitPlumbing, GovernanceMode, HandoffOutcome, HandoffRequest, HandoffTrigger,
     PendingApproval, RelayConfig, ResolveApprovalResponse, Result, RewindApiRequest,
-    RewindApiResponse, RlyError, RuntimeAgentInfo, ShadowGate, SpawnAgentRequest, SpawnConfig,
-    StateNode, StateStore, StreamEvent, TeamBlueprint, TeamControlRequest, TeamControlResponse,
-    TeamUpRequest, TeamUpResponse, TokenUsage, VerificationState, WorkspaceRecord,
-    WorkspaceStatus,
+    RewindApiResponse, RlyError, RuntimeAgentInfo, SelfHealStatus, ShadowGate, SpawnAgentRequest,
+    SpawnConfig, StateNode, StateStore, StreamEvent, TeamBlueprint, TeamControlRequest,
+    TeamControlResponse, TeamUpRequest, TeamUpResponse, TokenUsage, VerificationState,
+    WorkspaceRecord, WorkspaceStatus, NODES_REF_PREFIX,
 };
-use rly_gate::ShadowGateEngine;
+use rly_gate::{ShadowGateEngine, SoftLeaseEngine};
 use rly_runtime::RuntimeManager;
-use tokio::sync::{broadcast, watch, RwLock};
+use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
+
+use crate::leases::LeaseTracker;
+use crate::selfheal::{self, OpenPrompt};
 
 /// Deferred action attached to a `PendingApproval` so resolving with `approve = true`
 /// executes the exact pending handoff, compute escalation, or worker spawn.
@@ -53,6 +56,7 @@ impl Default for AgentPolicyRecord {
 
 /// Runtime backend abstraction allowing production to use `rly_runtime::RuntimeManager` directly
 /// while unit tests can inject a deterministic in-process mock runtime.
+#[derive(Clone)]
 pub enum RuntimeBackend {
     Real(Arc<RuntimeManager>),
     #[cfg(test)]
@@ -156,6 +160,18 @@ pub struct DaemonState {
     pub agent_policies: RwLock<BTreeMap<String, AgentPolicyRecord>>,
     pub approvals: RwLock<BTreeMap<String, (PendingApproval, Option<DeferredApprovalAction>)>>,
     pub handoff_in_flight: RwLock<HashSet<String>>,
+    pub soft_leases: Arc<SoftLeaseEngine>,
+    pub lease_tracker: LeaseTracker,
+    /// Requests an automatic Shadow Gate run (see `selfheal::spawn_gate_worker`).
+    pub gate_trigger: Notify,
+    /// Held for a whole gate run including its post-processing.
+    pub gate_run_lock: Mutex<()>,
+    /// Closed-loop self-heal state keyed by workspace id.
+    pub self_heal: RwLock<BTreeMap<String, SelfHealStatus>>,
+    /// Self-heal prompts still waiting for a fix, keyed by workspace id.
+    pub open_prompts: RwLock<BTreeMap<String, OpenPrompt>>,
+    /// Serializes snapshotting a workspace and recording the resulting node.
+    checkpoint_lock: std::sync::Mutex<()>,
 }
 
 impl DaemonState {
@@ -171,6 +187,7 @@ impl DaemonState {
         shutdown_tx: watch::Sender<bool>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(1024);
+        let soft_leases = Arc::new(SoftLeaseEngine::new(Arc::clone(&store)));
         Self {
             repo_root,
             lock_info,
@@ -187,7 +204,26 @@ impl DaemonState {
             agent_policies: RwLock::new(BTreeMap::new()),
             approvals: RwLock::new(BTreeMap::new()),
             handoff_in_flight: RwLock::new(HashSet::new()),
+            soft_leases,
+            lease_tracker: LeaseTracker::default(),
+            gate_trigger: Notify::new(),
+            gate_run_lock: Mutex::new(()),
+            self_heal: RwLock::new(BTreeMap::new()),
+            open_prompts: RwLock::new(BTreeMap::new()),
+            checkpoint_lock: std::sync::Mutex::new(()),
         }
+    }
+
+    /// Run synchronous SQLite/Git/indexing work on the blocking pool.
+    pub async fn blocking<T, F>(self: &Arc<Self>, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&DaemonState) -> Result<T> + Send + 'static,
+    {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || work(&state))
+            .await
+            .map_err(|err| RlyError::Daemon(format!("background task failed: {err}")))?
     }
 
     pub fn broadcast(&self, event: DaemonEvent) {
@@ -199,6 +235,10 @@ impl DaemonState {
             pid: self.lock_info.pid,
         });
         let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
     }
 
     pub async fn status(&self) -> Result<DaemonStatusResponse> {
@@ -579,6 +619,7 @@ impl DaemonState {
         self.broadcast(DaemonEvent::TelemetryUpdate {
             telemetry: updated_tel,
         });
+        selfheal::redeliver_after_handoff(self, &agent_id).await;
 
         Ok(outcome)
     }
@@ -672,13 +713,71 @@ impl DaemonState {
     }
 
     pub fn checkpoint(&self, req: CheckpointApiRequest) -> Result<StateNode> {
-        let ws = self
+        let _serial = self.lock_checkpoints();
+        let ws = self.checkpoint_workspace(&req)?;
+        let state_id = new_ulid();
+        let git_tree_sha = self.git.checkpoint_tree(&ws.id, &ws.path, &state_id)?;
+        self.record_checkpoint(ws, state_id, git_tree_sha, req)
+    }
+
+    /// `checkpoint`, unless there is nothing new to verify since `failed_state_id` was rejected:
+    /// the workspace tree is unchanged, or a newer ready checkpoint already exists.
+    pub fn checkpoint_fix(
+        &self,
+        req: CheckpointApiRequest,
+        failed_state_id: &str,
+    ) -> Result<Option<StateNode>> {
+        let _serial = self.lock_checkpoints();
+        let ws = self.checkpoint_workspace(&req)?;
+        let failed = self
             .store
-            .get_workspace(&req.workspace)?
-            .ok_or_else(|| RlyError::WorkspaceNotFound(req.workspace.clone()))?;
+            .get_state_node(failed_state_id)?
+            .ok_or_else(|| RlyError::StateNodeNotFound(failed_state_id.to_string()))?;
+        if self.has_ready_checkpoint_after(&ws.id, &failed.id)? {
+            return Ok(None);
+        }
 
         let state_id = new_ulid();
         let git_tree_sha = self.git.checkpoint_tree(&ws.id, &ws.path, &state_id)?;
+        if git_tree_sha == failed.git_tree_sha {
+            self.git
+                .delete_ref(&format!("{NODES_REF_PREFIX}{state_id}"))?;
+            return Ok(None);
+        }
+        self.record_checkpoint(ws, state_id, git_tree_sha, req)
+            .map(Some)
+    }
+
+    /// Whether `workspace_id` has a `ready_for_gate` checkpoint recorded after `state_id`.
+    pub fn has_ready_checkpoint_after(&self, workspace_id: &str, state_id: &str) -> Result<bool> {
+        // Listed oldest first.
+        let nodes = self.store.list_state_nodes(Some(workspace_id))?;
+        Ok(nodes
+            .iter()
+            .skip_while(|node| node.id != state_id)
+            .skip(1)
+            .any(|node| node.ready_for_gate))
+    }
+
+    fn lock_checkpoints(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.checkpoint_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn checkpoint_workspace(&self, req: &CheckpointApiRequest) -> Result<WorkspaceRecord> {
+        self.store
+            .get_workspace(&req.workspace)?
+            .ok_or_else(|| RlyError::WorkspaceNotFound(req.workspace.clone()))
+    }
+
+    fn record_checkpoint(
+        &self,
+        ws: WorkspaceRecord,
+        state_id: String,
+        git_tree_sha: String,
+        req: CheckpointApiRequest,
+    ) -> Result<StateNode> {
         let parents: Vec<String> = ws.head_state_id.into_iter().collect();
         let verification = if req.ready_for_gate {
             VerificationState::Queued
@@ -704,6 +803,9 @@ impl DaemonState {
 
         self.store.insert_state_node(&node)?;
         self.store.update_workspace_head(&ws.id, Some(&node.id))?;
+        if node.ready_for_gate && self.config.gate.auto_run {
+            self.gate_trigger.notify_one();
+        }
         Ok(node)
     }
 
@@ -783,37 +885,8 @@ impl DaemonState {
         Ok(forked)
     }
 
-    pub async fn gate_run(&self) -> Result<GateRunOutcome> {
-        let gate = Arc::clone(&self.gate);
-        let outcome = tokio::task::spawn_blocking(move || gate.run_queue())
-            .await
-            .map_err(|err| RlyError::Daemon(format!("gate task join error: {err}")))??;
-
-        self.broadcast(DaemonEvent::GateUpdate {
-            outcome: outcome.clone(),
-        });
-
-        // Update consecutive gate failure counters for processed agents.
-        {
-            let mut tel_map = self.telemetry.write().await;
-            for cand in &outcome.processed {
-                if let Some(tel) = tel_map.get_mut(&cand.agent_id) {
-                    match cand.state {
-                        VerificationState::Integrated(_) => {
-                            tel.consecutive_gate_failures = 0;
-                        }
-                        VerificationState::Failed(_) | VerificationState::Conflict(_) => {
-                            tel.consecutive_gate_failures =
-                                tel.consecutive_gate_failures.saturating_add(1);
-                        }
-                        VerificationState::Unverified | VerificationState::Queued => {}
-                    }
-                    tel.updated_at_ms = now_ms();
-                }
-            }
-        }
-
-        Ok(outcome)
+    pub async fn gate_run(self: &Arc<Self>) -> Result<GateRunOutcome> {
+        selfheal::run_gate(self).await
     }
 
     pub async fn gate_status(&self) -> Result<GateStatus> {

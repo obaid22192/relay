@@ -1,4 +1,6 @@
-use rly_core::{AdapterMode, AgentAdapter, CommandSpec, Result, SpawnConfig, StreamEvent};
+use rly_core::{
+    AdapterMode, AgentAdapter, CommandSpec, Result, SpawnConfig, StreamEvent, TokenUsage,
+};
 use serde_json::{json, Value};
 
 use super::parse::{
@@ -24,8 +26,9 @@ impl AgentAdapter for AntigravityAdapter {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "agy".to_string());
 
+        // No `-p`: it takes a value, so it would swallow the next flag as the prompt. Streaming
+        // input already selects print mode.
         let mut args = vec![
-            "-p".to_string(),
             "--input-format".to_string(),
             "stream-json".to_string(),
             "--output-format".to_string(),
@@ -52,6 +55,14 @@ impl AgentAdapter for AntigravityAdapter {
         if let Some(settings_path) = &config.settings_path {
             args.push("--settings".to_string());
             args.push(settings_path.to_string_lossy().into_owned());
+
+            // `agy` rejects a `hooks` settings key and only loads `.agents/hooks.json` from its
+            // workspace folders, so register the runtime dir holding the ephemeral one.
+            if let Some(runtime_dir) = settings_path.parent().filter(|p| !p.as_os_str().is_empty())
+            {
+                args.push("--add-dir".to_string());
+                args.push(runtime_dir.to_string_lossy().into_owned());
+            }
         }
 
         if let Some(schema) = &config.json_schema {
@@ -61,12 +72,8 @@ impl AgentAdapter for AntigravityAdapter {
             }
         }
 
-        if let Some(sys_prompt) = &config.append_system_prompt {
-            if !sys_prompt.trim().is_empty() {
-                args.push("--append-system-prompt".to_string());
-                args.push(sys_prompt.clone());
-            }
-        }
+        // `agy` has no system prompt flag: `RuntimeManager` folds `append_system_prompt` into the
+        // first user turn (see `fold_system_prompt`).
 
         if let Some(resume_id) = &config.resume_session_id {
             if !resume_id.trim().is_empty() {
@@ -111,12 +118,17 @@ impl AgentAdapter for AntigravityAdapter {
             return parse_acp_envelope(&val);
         }
 
+        if let Some(event) = val.get("event").and_then(Value::as_str) {
+            return parse_agy_event(event, &val);
+        }
+
+        // Claude-style `type` envelopes.
         parse_stream_json_value(&val, "agy")
     }
 
     fn format_user_turn(&self, prompt: &str) -> Result<String> {
         let payload = json!({
-            "type": "user",
+            "event": "user",
             "message": {
                 "role": "user",
                 "content": [
@@ -129,6 +141,121 @@ impl AgentAdapter for AntigravityAdapter {
         });
         Ok(serde_json::to_string(&payload)?)
     }
+}
+
+/// Prepend `system_prompt` to the first user turn of a CLI without a system prompt flag.
+pub(crate) fn fold_system_prompt(system_prompt: &str, prompt: &str) -> String {
+    format!("{}\n\n---\n\n{prompt}", system_prompt.trim_end())
+}
+
+/// Parse the native `agy` stream: `{"event":"<name>","<name>":{...}}`.
+fn parse_agy_event(event: &str, val: &Value) -> Option<StreamEvent> {
+    let body = val.get(event)?;
+    match event {
+        "init" => Some(StreamEvent::SessionInit {
+            session_id: first_str(val, &["conversation_id"])
+                .or_else(|| first_str(body, &["conversation_id"]))
+                .unwrap_or("unknown")
+                .to_string(),
+            model: first_str(body, &["model"]).map(ToString::to_string),
+            cli: "agy".to_string(),
+        }),
+        "step_update" => parse_agy_step(body),
+        "result" => Some(StreamEvent::TurnComplete {
+            session_id: first_str(body, &["conversation_id"]).map(ToString::to_string),
+            result_text: first_str(body, &["response"])
+                .map(ToString::to_string)
+                .or_else(|| body.get("error").map(error_text)),
+            usage: body
+                .get("usage")
+                .and_then(|usage| parse_token_usage(Some(usage), body)),
+            is_error: first_str(body, &["status"]) != Some("SUCCESS"),
+        }),
+        _ => None,
+    }
+}
+
+/// Per-step `usage` is skipped because the closing `result` already includes it.
+fn parse_agy_step(step: &Value) -> Option<StreamEvent> {
+    match first_str(step, &["step_type"])? {
+        "agent_response" => {
+            // Whitespace-only deltas matter when the text is reassembled.
+            first_str(step, &["text_delta"]).map(|text| StreamEvent::AssistantText {
+                text: text.to_string(),
+                is_delta: true,
+            })
+        }
+        "tool" => {
+            let info = step.get("tool_info").unwrap_or(&Value::Null);
+            let tool_use_id = step
+                .get("step_index")
+                .and_then(Value::as_u64)
+                .map(|index| index.to_string());
+            match first_str(step, &["state"])? {
+                "ACTIVE" => Some(StreamEvent::ToolUse {
+                    tool_name: first_str(step, &["tool_name"])
+                        .or_else(|| first_str(info, &["name"]))
+                        .unwrap_or("unknown_tool")
+                        .to_string(),
+                    tool_use_id,
+                    input: info.get("parameters").cloned().unwrap_or_else(|| json!({})),
+                }),
+                state @ ("DONE" | "ERROR") => Some(StreamEvent::ToolResult {
+                    tool_use_id,
+                    content: info
+                        .get("error")
+                        .map(error_text)
+                        .or_else(|| info.get("output").map(extract_content_text))
+                        .unwrap_or_default(),
+                    is_error: state == "ERROR",
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn error_text(error: &Value) -> String {
+    first_str(error, &["message"])
+        .map(ToString::to_string)
+        .unwrap_or_else(|| extract_content_text(error))
+}
+
+/// Native `result` events report usage for the whole session, while `TurnComplete` consumers add
+/// each turn up. Rewrite `event` to this turn's share, tracking the session in `session_totals`.
+pub(crate) fn session_usage_to_turn(
+    line: &str,
+    event: &mut StreamEvent,
+    session_totals: &mut TokenUsage,
+) {
+    let StreamEvent::TurnComplete {
+        usage: Some(usage), ..
+    } = event
+    else {
+        return;
+    };
+    let is_native = serde_json::from_str::<Value>(line.trim())
+        .is_ok_and(|val| val.get("event").and_then(Value::as_str) == Some("result"));
+    if !is_native {
+        return;
+    }
+    // Keep the highest total seen, so a failed turn reporting zeros does not reset the baseline.
+    let to_turn = |value: &mut u64, total: &mut u64| {
+        let previous = *total;
+        *total = previous.max(*value);
+        *value = value.saturating_sub(previous);
+    };
+    to_turn(&mut usage.input_tokens, &mut session_totals.input_tokens);
+    to_turn(&mut usage.output_tokens, &mut session_totals.output_tokens);
+    to_turn(
+        &mut usage.cache_read_tokens,
+        &mut session_totals.cache_read_tokens,
+    );
+    to_turn(
+        &mut usage.cache_write_tokens,
+        &mut session_totals.cache_write_tokens,
+    );
 }
 
 fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {

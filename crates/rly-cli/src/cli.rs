@@ -77,7 +77,13 @@ pub enum Commands {
     /// Serve the minimal MCP JSON-RPC 2.0 stdio bridge to `rlyd`.
     Mcp(McpArgs),
 
-    /// Ephemeral CLI hook shim invoked by coding CLIs before tool execution.
+    /// List, refresh, or release symbol-level soft leases held by agents (requires `rlyd`).
+    Leases(LeasesArgs),
+
+    /// List soft-lease alerts delivered to agents (requires `rlyd`).
+    Alerts(AlertsArgs),
+
+    /// Ephemeral CLI hook shim invoked by coding CLIs around file edits.
     Hook(HookArgs),
 }
 
@@ -223,6 +229,9 @@ pub enum GateCommand {
 
     /// Show current shadow-main state and queued/integrated/failed/conflicted nodes.
     Status,
+
+    /// Show closed-loop self-heal state per agent (requires `rlyd`).
+    Heal,
 }
 
 #[derive(Debug, Args)]
@@ -534,23 +543,118 @@ pub struct HookArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum HookCommand {
-    /// Query `rlyd` for active `#ast-alerts` and `#team-decisions` before a file edit.
-    PreEdit(HookPreEditArgs),
+    /// Query `rlyd` for soft-lease collisions, `#ast-alerts` and `#team-decisions` before an edit.
+    PreEdit(HookEditArgs),
+
+    /// Refresh soft leases for a file that was just edited (silent; always succeeds).
+    PostEdit(HookEditArgs),
+}
+
+/// Output format of `rly hook pre-edit`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum HookFormat {
+    /// Plain context text.
+    #[default]
+    Text,
+    /// Raw `HookPreEditResponse` JSON.
+    Json,
+    /// Claude Code hook output JSON.
+    Claude,
+    /// Antigravity hook output JSON.
+    Agy,
 }
 
 #[derive(Debug, Args)]
-pub struct HookPreEditArgs {
-    /// Target file path about to be edited.
+pub struct HookEditArgs {
+    /// Edited file path (defaults to the file named in the hook JSON on stdin).
     #[arg(long, value_name = "PATH")]
     pub file: Option<String>,
 
-    /// Agent identifier invoking the edit.
+    /// Agent identifier invoking the edit (defaults to `RLY_AGENT_ID`).
     #[arg(long, value_name = "ID")]
     pub agent: Option<String>,
+
+    /// Workspace name or ID of the agent (defaults to `RLY_WORKSPACE_ID`).
+    #[arg(long, value_name = "NAME")]
+    pub workspace: Option<String>,
 
     /// Tool name invoking the edit (e.g., Edit, Write).
     #[arg(long, value_name = "NAME")]
     pub tool: Option<String>,
+
+    /// Hook output format.
+    #[arg(long, value_enum, default_value_t)]
+    pub format: HookFormat,
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3 CLI argument definitions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Args)]
+pub struct LeasesArgs {
+    #[command(subcommand)]
+    pub command: Option<LeasesCommand>,
+
+    #[command(flatten)]
+    pub filter: LeasesFilterArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LeasesCommand {
+    /// List active soft leases (default).
+    List(LeasesFilterArgs),
+
+    /// Re-index one workspace file now and refresh its soft leases.
+    Touch(LeasesTouchArgs),
+
+    /// Release a workspace's soft leases.
+    Release(LeasesReleaseArgs),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
+pub struct LeasesFilterArgs {
+    /// Only leases held by this workspace name or ID.
+    #[arg(long, value_name = "NAME")]
+    pub workspace: Option<String>,
+
+    /// Only leases held by this agent.
+    #[arg(long, value_name = "ID")]
+    pub agent: Option<String>,
+
+    /// Only leases on this workspace-relative file.
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct LeasesTouchArgs {
+    /// Workspace name or ID whose file changed.
+    pub workspace: String,
+
+    /// Workspace-relative path, or absolute path inside the workspace.
+    pub file: String,
+}
+
+#[derive(Debug, Args)]
+pub struct LeasesReleaseArgs {
+    /// Workspace name or ID whose leases are released.
+    pub workspace: String,
+
+    /// Release only the leases on this file.
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AlertsArgs {
+    /// Only alerts delivered to this agent.
+    #[arg(long, value_name = "ID")]
+    pub agent: Option<String>,
+
+    /// Only alerts after this alert ID.
+    #[arg(long, value_name = "ID")]
+    pub since: Option<String>,
 }
 
 #[cfg(test)]
@@ -1064,5 +1168,102 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    fn parse(args: &[&str]) -> Commands {
+        Cli::try_parse_from(args)
+            .unwrap_or_else(|e| panic!("{args:?} should parse: {e}"))
+            .command
+    }
+
+    #[test]
+    fn parse_slice3_leases_commands() {
+        let Commands::Leases(args) = parse(&["rly", "leases", "--json", "--agent", "worker-auth"])
+        else {
+            panic!("expected leases");
+        };
+        assert!(args.command.is_none());
+        assert_eq!(args.filter.agent.as_deref(), Some("worker-auth"));
+
+        let Commands::Leases(args) = parse(&[
+            "rly", "leases", "list", "--workspace", "ws-a", "--agent", "a", "--file", "src/x.ts",
+        ]) else {
+            panic!("expected leases list");
+        };
+        let Some(LeasesCommand::List(filter)) = args.command else {
+            panic!("expected list");
+        };
+        assert_eq!(filter.workspace.as_deref(), Some("ws-a"));
+        assert_eq!(filter.agent.as_deref(), Some("a"));
+        assert_eq!(filter.file.as_deref(), Some("src/x.ts"));
+
+        let Commands::Leases(args) = parse(&["rly", "leases", "touch", "ws-a", "src/x.ts"]) else {
+            panic!("expected leases touch");
+        };
+        let Some(LeasesCommand::Touch(touch)) = args.command else {
+            panic!("expected touch");
+        };
+        assert_eq!((touch.workspace.as_str(), touch.file.as_str()), ("ws-a", "src/x.ts"));
+
+        let Commands::Leases(args) =
+            parse(&["rly", "leases", "release", "ws-a", "--file", "src/x.ts"])
+        else {
+            panic!("expected leases release");
+        };
+        let Some(LeasesCommand::Release(release)) = args.command else {
+            panic!("expected release");
+        };
+        assert_eq!(release.workspace, "ws-a");
+        assert_eq!(release.file.as_deref(), Some("src/x.ts"));
+
+        assert!(Cli::try_parse_from(["rly", "leases", "touch", "ws-a"]).is_err());
+        assert!(Cli::try_parse_from(["rly", "leases", "release"]).is_err());
+    }
+
+    #[test]
+    fn parse_slice3_alerts_and_gate_heal() {
+        let Commands::Alerts(args) =
+            parse(&["rly", "alerts", "--agent", "worker-b", "--since", "01J", "--json"])
+        else {
+            panic!("expected alerts");
+        };
+        assert_eq!(args.agent.as_deref(), Some("worker-b"));
+        assert_eq!(args.since.as_deref(), Some("01J"));
+
+        assert!(matches!(
+            parse(&["rly", "gate", "heal", "--json"]),
+            Commands::Gate(GateArgs {
+                command: GateCommand::Heal
+            })
+        ));
+    }
+
+    #[test]
+    fn parse_slice3_hook_formats_and_post_edit() {
+        let Commands::Hook(HookArgs {
+            command: HookCommand::PreEdit(args),
+        }) = parse(&["rly", "hook", "pre-edit", "--workspace", "ws-a"])
+        else {
+            panic!("expected pre-edit");
+        };
+        assert_eq!(args.format, HookFormat::Text);
+        assert_eq!(args.workspace.as_deref(), Some("ws-a"));
+
+        for (name, expected) in [
+            ("text", HookFormat::Text),
+            ("json", HookFormat::Json),
+            ("claude", HookFormat::Claude),
+            ("agy", HookFormat::Agy),
+        ] {
+            let Commands::Hook(HookArgs {
+                command: HookCommand::PostEdit(args),
+            }) = parse(&["rly", "hook", "post-edit", "--file", "a.rs", "--format", name])
+            else {
+                panic!("expected post-edit");
+            };
+            assert_eq!(args.format, expected);
+            assert_eq!(args.file.as_deref(), Some("a.rs"));
+        }
+        assert!(Cli::try_parse_from(["rly", "hook", "pre-edit", "--format", "xml"]).is_err());
     }
 }

@@ -393,7 +393,9 @@ pub struct SelfHealStatus {
     pub agent_id: String,
     pub workspace_id: String,
     pub phase: SelfHealPhase,
-    /// Number of diagnostics routed in the current failure streak (1-based).
+    /// Number of consecutive failed gate candidates in the current streak (1-based).
+    /// Diagnostics are routed while `attempts <= max_attempts`; the failure that makes it
+    /// `max_attempts + 1` flips the phase to `Exhausted` (no prompt, Lead escalation).
     pub attempts: u32,
     pub max_attempts: u32,
     #[serde(default)]
@@ -429,8 +431,9 @@ pub fn format_self_heal_prompt(diag: &GateDiagnostic, attempt: u32, max_attempts
         out.push('\n');
     }
     out.push_str(
-        "Fix the errors in your workspace, then checkpoint with ready_for_gate=true \
-         (rly_checkpoint) to re-enter the Shadow Gate.",
+        "Fix the errors in your workspace. To re-enter the Shadow Gate, call the rly_checkpoint \
+         MCP tool with ready_for_gate=true if you have it; otherwise just finish your turn and \
+         rlyd will checkpoint your fix automatically (do not run shell commands for this).",
     );
     out
 }

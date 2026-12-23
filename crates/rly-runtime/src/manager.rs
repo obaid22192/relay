@@ -6,15 +6,16 @@ use std::time::Duration;
 use rly_core::{
     format_handoff_system_prompt, new_ulid, now_ms, AdapterMode, AgentAdapter, AgentMessage,
     AgentStatus, ComputeEvent, GitPlumbing, HandoffOutcome, HandoffRequest, Result, RlyError,
-    RuntimeAgentInfo, SpawnConfig, StateNode, StateStore, StreamEvent, VerificationState,
-    CHANNEL_HANDOFFS,
+    RuntimeAgentInfo, SpawnConfig, StateNode, StateStore, StreamEvent, TokenUsage,
+    VerificationState, CHANNEL_HANDOFFS,
 };
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::adapters::{
-    adapter_for_cli, materialize_ephemeral_configs, GenericPtyAdapter, PtySession,
+    adapter_for_cli, fold_system_prompt, materialize_ephemeral_configs, session_usage_to_turn,
+    GenericPtyAdapter, PtySession,
 };
 use crate::handoff::{compile_handoff_brief, validate_handoff_brief};
 use crate::process::{ChildStdinWriter, ManagedChild};
@@ -25,6 +26,8 @@ struct ManagedAgent {
     child: Option<Arc<Mutex<ManagedChild>>>,
     stdin: Option<Arc<Mutex<ChildStdinWriter>>>,
     pty: Option<Arc<Mutex<PtySession>>>,
+    /// System prompt still to be folded into the first user turn (CLIs without a flag for it).
+    pending_system_prompt: Option<String>,
     reader_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
 }
@@ -134,6 +137,7 @@ impl RuntimeManager {
                 child: None,
                 stdin: None,
                 pty: None,
+                pending_system_prompt: None,
                 reader_task: None,
                 stderr_task: None,
             };
@@ -175,6 +179,7 @@ impl RuntimeManager {
                 child: None,
                 stdin: None,
                 pty: Some(Arc::new(Mutex::new(pty))),
+                pending_system_prompt: None,
                 reader_task: None,
                 stderr_task: None,
             };
@@ -206,13 +211,26 @@ impl RuntimeManager {
             last_state_node_id,
         };
 
-        let initial_prompt = config.initial_prompt.clone();
+        let mut initial_prompt = config
+            .initial_prompt
+            .clone()
+            .filter(|prompt| !prompt.trim().is_empty());
+        let mut pending_system_prompt = config
+            .append_system_prompt
+            .clone()
+            .filter(|prompt| adapter.cli_name() == "agy" && !prompt.trim().is_empty());
+        if let Some(prompt) = initial_prompt.as_mut() {
+            if let Some(system_prompt) = pending_system_prompt.take() {
+                *prompt = fold_system_prompt(&system_prompt, prompt);
+            }
+        }
         let managed = ManagedAgent {
             info: info.clone(),
             spawn_config: config,
             child: Some(Arc::clone(&child_arc)),
             stdin: stdin.clone(),
             pty: None,
+            pending_system_prompt,
             reader_task: None,
             stderr_task: None,
         };
@@ -234,8 +252,14 @@ impl RuntimeManager {
                     adapter_for_cli(&cli_name)
                 };
 
+                let is_agy = parser.cli_name() == "agy";
+                let mut session_totals = TokenUsage::default();
+
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(event) = parser.parse_stream_line(&line) {
+                    if let Some(mut event) = parser.parse_stream_line(&line) {
+                        if is_agy {
+                            session_usage_to_turn(&line, &mut event, &mut session_totals);
+                        }
                         {
                             let mut guard = agents_ref.write().await;
                             if let Some(entry) = guard.get_mut(&agent_id_clone) {
@@ -328,15 +352,11 @@ impl RuntimeManager {
         }
 
         // Send initial prompt turn to stdin if configured.
-        if let Some(prompt) = initial_prompt.as_deref() {
-            if !prompt.trim().is_empty() {
-                if let Some(stdin_arc) = stdin {
-                    let encoded = adapter.format_user_turn(prompt)?;
-                    let mut writer = stdin_arc.lock().await;
-                    if let Err(err) = writer.write_line(&encoded).await {
-                        debug!("initial prompt stdin write for `{agent_id}` ended early: {err}");
-                    }
-                }
+        if let (Some(prompt), Some(stdin_arc)) = (initial_prompt.as_deref(), stdin) {
+            let encoded = adapter.format_user_turn(prompt)?;
+            let mut writer = stdin_arc.lock().await;
+            if let Err(err) = writer.write_line(&encoded).await {
+                debug!("initial prompt stdin write for `{agent_id}` ended early: {err}");
             }
         }
 
@@ -369,10 +389,20 @@ impl RuntimeManager {
         } else {
             adapter_for_cli(&cli)
         };
-        let encoded = adapter.format_user_turn(prompt)?;
 
         if let Some(stdin_arc) = stdin {
+            // Taken under the stdin lock so that it lands in the first turn actually written.
             let mut writer = stdin_arc.lock().await;
+            let system_prompt = self
+                .agents
+                .write()
+                .await
+                .get_mut(agent_id)
+                .and_then(|entry| entry.pending_system_prompt.take());
+            let encoded = match system_prompt {
+                Some(system) => adapter.format_user_turn(&fold_system_prompt(&system, prompt))?,
+                None => adapter.format_user_turn(prompt)?,
+            };
             writer.write_line(&encoded).await?;
             let mut guard = self.agents.write().await;
             if let Some(entry) = guard.get_mut(agent_id) {
@@ -383,7 +413,7 @@ impl RuntimeManager {
 
         if let Some(pty_arc) = pty {
             let mut session = pty_arc.lock().await;
-            session.write_input(encoded.as_bytes())?;
+            session.write_input(adapter.format_user_turn(prompt)?.as_bytes())?;
             let mut guard = self.agents.write().await;
             if let Some(entry) = guard.get_mut(agent_id) {
                 entry.info.status = AgentStatus::Running;
@@ -482,7 +512,8 @@ impl RuntimeManager {
     /// 3. Compile and validate a bounded `HandoffBrief` (`<= 4,000` tokens).
     /// 4. Persist `HandoffBrief`, post to `#handoffs` bus channel, record `ComputeEvent`, and update workspace compute.
     /// 5. Terminate old agent process cleanly (reaping OS job / process group).
-    /// 6. Respawn target CLI/model/effort in the same workspace seeding `append_system_prompt` via `format_handoff_system_prompt`.
+    /// 6. Respawn target CLI/model/effort in the same workspace seeding `append_system_prompt` via `format_handoff_system_prompt`
+    ///    (folded into the first user turn for `agy`, which has no system prompt flag).
     pub async fn execute_handoff(
         &self,
         req: HandoffRequest,
@@ -853,6 +884,139 @@ mod tests {
             mgr.get_agent("worker-backend").await.unwrap().status,
             AgentStatus::Stopped
         );
+    }
+
+    /// Mock speaking the native agy stream: records each stdin line, then answers with a
+    /// `result` whose usage is the running session total (100 input tokens per turn).
+    fn write_native_agy_mock(dir: &Path, stdin_log: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let script = dir.join("mock-agy.ps1");
+            fs::write(
+                &script,
+                format!(
+                    "$total = 0\r\n\
+                     while ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n\
+                       [IO.File]::AppendAllText('{}', $line + \"`n\")\r\n\
+                       $total += 100\r\n\
+                       [Console]::Out.WriteLine('{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"ok\",\"usage\":{{\"input_tokens\":' + $total + '}}}}}}')\r\n\
+                       [Console]::Out.Flush()\r\n\
+                     }}\r\n",
+                    stdin_log.display()
+                ),
+            )
+            .expect("write mock ps1");
+            let path = dir.join("mock-agy.cmd");
+            fs::write(
+                &path,
+                format!(
+                    "@powershell -NoProfile -ExecutionPolicy Bypass -File \"{}\"\r\n",
+                    script.display()
+                ),
+            )
+            .expect("write mock cmd");
+            path
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("mock-agy.sh");
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n\
+                     total=0\n\
+                     while IFS= read -r line; do\n\
+                       printf '%s\\n' \"$line\" >> '{}'\n\
+                       total=$((total + 100))\n\
+                       printf '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"ok\",\"usage\":{{\"input_tokens\":%s}}}}}}\\n' \"$total\"\n\
+                     done\n",
+                    stdin_log.display()
+                ),
+            )
+            .expect("write mock sh");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            path
+        }
+    }
+
+    async fn next_turn_input_tokens(rx: &mut broadcast::Receiver<(String, StreamEvent)>) -> u64 {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let (_, StreamEvent::TurnComplete { usage, .. }) =
+                    rx.recv().await.expect("event stream open")
+                {
+                    return usage.expect("turn usage").input_tokens;
+                }
+            }
+        })
+        .await
+        .expect("turn should complete")
+    }
+
+    #[tokio::test]
+    async fn agy_gets_the_system_prompt_in_its_first_turn_only_and_reports_per_turn_usage() {
+        for initial_prompt in [Some("first".to_string()), None] {
+            let dir = tempdir().expect("tempdir");
+            let scripts_dir = tempdir().expect("scripts dir");
+            let (store, git, ws) = init_test_repo(dir.path());
+            let stdin_log = scripts_dir.path().join("stdin.ndjson");
+            let mgr = RuntimeManager::new(dir.path(), store, git);
+            let mut rx = mgr.subscribe();
+
+            let spawned_with_prompt = initial_prompt.is_some();
+            mgr.spawn_agent(
+                SpawnConfig {
+                    agent_id: "worker-agy".to_string(),
+                    workspace_id: ws.id.clone(),
+                    workspace_path: ws.path.clone(),
+                    role: AgentRole::Worker,
+                    compute: ComputeProfile {
+                        cli: "agy".to_string(),
+                        ..ws.compute.clone()
+                    },
+                    mode: AdapterMode::StructuredStream,
+                    initial_prompt,
+                    append_system_prompt: Some("Obey #team-decisions".to_string()),
+                    mcp_config_path: None,
+                    settings_path: None,
+                    json_schema: None,
+                    resume_session_id: None,
+                    agy_mode: None,
+                    env: BTreeMap::new(),
+                    cli_binary_override: Some(write_native_agy_mock(
+                        scripts_dir.path(),
+                        &stdin_log,
+                    )),
+                    extra_args: Vec::new(),
+                },
+                false,
+            )
+            .await
+            .expect("spawn mock agy");
+
+            if !spawned_with_prompt {
+                mgr.send_prompt("worker-agy", "first").await.expect("first prompt");
+            }
+            assert_eq!(next_turn_input_tokens(&mut rx).await, 100);
+            mgr.send_prompt("worker-agy", "second").await.expect("second prompt");
+            assert_eq!(next_turn_input_tokens(&mut rx).await, 100);
+            mgr.stop_all().await.expect("stop");
+
+            let turns: Vec<String> = fs::read_to_string(&stdin_log)
+                .expect("stdin log")
+                .lines()
+                .map(|line| {
+                    let turn: serde_json::Value = serde_json::from_str(line).expect("turn json");
+                    turn["message"]["content"][0]["text"]
+                        .as_str()
+                        .expect("turn text")
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(turns, ["Obey #team-decisions\n\n---\n\nfirst", "second"]);
+        }
     }
 
     #[tokio::test]

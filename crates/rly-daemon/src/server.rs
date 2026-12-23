@@ -5,10 +5,11 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
 use rly_core::{
-    Result, RlyError, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES,
-    ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_FORK, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH,
-    ROUTE_HOOK_PRE_EDIT, ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN, ROUTE_STATUS, ROUTE_TEAMS,
-    ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WS,
+    Result, RlyError, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS,
+    ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_FORK, ROUTE_GATE_HEAL,
+    ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES,
+    ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN,
+    ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WS,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -70,6 +71,11 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route(ROUTE_FORK, post(routes::fork))
         .route(ROUTE_GATE_RUN, post(routes::gate_run))
         .route(ROUTE_GATE_STATUS, get(routes::gate_status))
+        .route(ROUTE_GATE_HEAL, get(routes::gate_heal))
+        .route(ROUTE_LEASES, get(routes::list_leases))
+        .route(ROUTE_LEASES_TOUCH, post(routes::touch_lease))
+        .route(ROUTE_LEASES_RELEASE, post(routes::release_leases))
+        .route(ROUTE_ALERTS, get(routes::list_alerts))
         .route(ROUTE_HOOK_PRE_EDIT, post(routes::hook_pre_edit))
         .route(ROUTE_TEAM_CONTROL, post(routes::team_control))
         .route(ROUTE_RPC, post(routes::rpc_dispatch))

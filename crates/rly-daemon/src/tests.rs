@@ -38,6 +38,8 @@ pub struct MockRuntime {
     events_tx: broadcast::Sender<(String, StreamEvent)>,
     pub stop_all_called: AtomicBool,
     pub handoff_calls: RwLock<Vec<HandoffRequest>>,
+    /// `(agent_id, prompt)` in delivery order.
+    pub prompts: RwLock<Vec<(String, String)>>,
 }
 
 impl MockRuntime {
@@ -48,6 +50,7 @@ impl MockRuntime {
             events_tx,
             stop_all_called: AtomicBool::new(false),
             handoff_calls: RwLock::new(Vec::new()),
+            prompts: RwLock::new(Vec::new()),
         }
     }
 
@@ -86,8 +89,12 @@ impl MockRuntime {
         Ok(info)
     }
 
-    pub async fn send_prompt(&self, agent_id: &str, _prompt: &str) -> Result<()> {
+    pub async fn send_prompt(&self, agent_id: &str, prompt: &str) -> Result<()> {
         if self.agents.read().await.contains_key(agent_id) {
+            self.prompts
+                .write()
+                .await
+                .push((agent_id.to_string(), prompt.to_string()));
             Ok(())
         } else {
             Err(RlyError::AgentNotFound(agent_id.to_string()))
@@ -204,7 +211,7 @@ impl MockRuntime {
     }
 }
 
-fn init_test_git_repo() -> TempDir {
+pub(crate) fn init_test_git_repo() -> TempDir {
     let dir = TempDir::new().expect("create tempdir");
     let root = dir.path();
 
@@ -218,7 +225,7 @@ fn init_test_git_repo() -> TempDir {
     dir
 }
 
-fn run_git(cwd: &Path, args: &[&str]) {
+pub(crate) fn run_git(cwd: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(cwd)
         .args(args)

@@ -4,10 +4,12 @@ use std::path::PathBuf;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rly_core::{
     AgentMessage, DaemonStatusResponse, GateCandidateResult, GateRunOutcome, GateStatus,
-    GovernanceMode, HandoffOutcome, HookPreEditResponse, PromoteResult, Result, RuntimeAgentInfo,
-    StateNode, TeamBlueprint, TeamUpResponse, VerificationReport, VerificationState, WorkspaceEnv,
+    GovernanceMode, HandoffOutcome, HookPreEditResponse, LeaseReleaseResponse, LeaseTouchResponse,
+    LeasesResponse, PromoteResult, Result, RuntimeAgentInfo, SelfHealPhase, SelfHealResponse,
+    SemanticAlert, SemanticLease, StateNode, TeamBlueprint, TeamUpResponse, VerificationReport, VerificationState, WorkspaceEnv,
     WorkspaceRecord,
 };
+use rly_mcp::hook_context_text;
 use serde::{Deserialize, Serialize};
 
 /// Structured output for `rly init`.
@@ -750,23 +752,177 @@ pub fn format_bus_messages(messages: &[AgentMessage]) -> String {
 }
 
 pub fn format_hook_pre_edit(resp: &HookPreEditResponse) -> String {
-    if !resp.injected_context.trim().is_empty() {
-        return resp.injected_context.trim().to_string();
+    let context = hook_context_text(resp);
+    if resp.allow {
+        return context;
     }
-    let mut s = String::new();
+    format!("EDIT BLOCKED by an active soft lease ([semantic] block_on_collision = true)\n{context}")
+        .trim_end()
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3 formatters
+// ---------------------------------------------------------------------------
+
+/// Left-aligned plain-text table; the last column is never padded.
+fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let render = |cells: Vec<&str>| {
+        cells
+            .iter()
+            .zip(&widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect::<Vec<_>>()
+            .join("  ")
+            .trim_end()
+            .to_string()
+    };
+    std::iter::once(render(headers.to_vec()))
+        .chain(
+            rows.iter()
+                .map(|row| render(row.iter().map(String::as_str).collect())),
+        )
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn format_leases(leases: &[SemanticLease]) -> String {
+    if leases.is_empty() {
+        return "No active soft leases.".to_string();
+    }
+    let rows: Vec<Vec<String>> = leases
+        .iter()
+        .map(|lease| {
+            let kind = if lease.symbol_kind.is_empty() {
+                "file"
+            } else {
+                &lease.symbol_kind
+            };
+            vec![
+                lease.agent_id.clone(),
+                lease.workspace_id.clone(),
+                lease.symbol_name.clone(),
+                kind.to_string(),
+                lease.file_path.clone(),
+                format_timestamp_ms(lease.acquired_at_ms),
+            ]
+        })
+        .collect();
+    format_table(
+        &["AGENT", "WORKSPACE", "SYMBOL", "KIND", "FILE", "ACQUIRED"],
+        &rows,
+    )
+}
+
+pub fn format_lease_touch(resp: &LeaseTouchResponse) -> String {
+    let mut s = if resp.leases.is_empty() {
+        "File matches its base; no soft leases held on it.".to_string()
+    } else {
+        format_leases(&resp.leases)
+    };
     if !resp.alerts.is_empty() {
-        let _ = writeln!(s, "#ast-alerts:");
-        for alert in &resp.alerts {
-            let _ = writeln!(s, "- [{}] {}", alert.from_agent, alert.body);
-        }
+        let _ = write!(s, "\n\nAlerts:\n{}", format_alerts(&resp.alerts));
     }
-    if !resp.team_decisions.is_empty() {
-        let _ = writeln!(s, "#team-decisions:");
-        for dec in &resp.team_decisions {
-            let _ = writeln!(s, "- [{}] {}", dec.from_agent, dec.body);
-        }
+    s
+}
+
+pub fn format_lease_release(workspace: &str, resp: &LeaseReleaseResponse) -> String {
+    format!(
+        "Released {} soft lease(s) held by `{workspace}`.",
+        resp.released
+    )
+}
+
+pub fn format_alerts(alerts: &[SemanticAlert]) -> String {
+    if alerts.is_empty() {
+        return "No soft-lease alerts.".to_string();
     }
-    s.trim_end().to_string()
+    alerts
+        .iter()
+        .map(|alert| {
+            format!(
+                "{}  {}  [{}]  to {} (editing {})\n  {}",
+                format_timestamp_ms(alert.timestamp_ms),
+                alert.id,
+                alert.kind.as_str(),
+                alert.target_agent_id,
+                alert.target_file,
+                alert.message
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn on_off(enabled: bool) -> &'static str {
+    if enabled {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+pub fn format_self_heal(heal: &SelfHealResponse) -> String {
+    let mut s = format!(
+        "Self-heal: {} (auto gate run: {}, max attempts: {})\n",
+        on_off(heal.self_heal),
+        on_off(heal.auto_run),
+        heal.max_attempts
+    );
+    if heal.agents.is_empty() {
+        s.push_str("No agents have failed the Shadow Gate.");
+        return s;
+    }
+    let rows: Vec<Vec<String>> = heal
+        .agents
+        .iter()
+        .map(|status| {
+            vec![
+                status.agent_id.clone(),
+                status.phase.as_str().to_string(),
+                format!("{}/{}", status.attempts, status.max_attempts),
+                status
+                    .last_failed_state_id
+                    .clone()
+                    .unwrap_or_else(|| "-".to_string()),
+                if status.prompt_delivered { "yes" } else { "no" }.to_string(),
+            ]
+        })
+        .collect();
+    s.push_str(&format_table(
+        &["AGENT", "PHASE", "ATTEMPTS", "LAST FAILED STATE", "DELIVERED"],
+        &rows,
+    ));
+    s
+}
+
+/// Soft-lease and self-heal lines appended to `rly daemon status`; parts the daemon did not
+/// answer are left out.
+pub fn format_semantic_summary(
+    leases: Option<&LeasesResponse>,
+    heal: Option<&SelfHealResponse>,
+) -> String {
+    let mut lines = Vec::new();
+    if let Some(resp) = leases {
+        lines.push(format!("  Soft leases: {}", resp.leases.len()));
+    }
+    if let Some(heal) = heal {
+        let count = |phase: SelfHealPhase| heal.agents.iter().filter(|a| a.phase == phase).count();
+        lines.push(format!(
+            "  Self-heal:   {} (awaiting fix: {}, healed: {}, exhausted: {})",
+            on_off(heal.self_heal),
+            count(SelfHealPhase::AwaitingFix),
+            count(SelfHealPhase::Healed),
+            count(SelfHealPhase::Exhausted)
+        ));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -1040,5 +1196,116 @@ mod tests {
             lock_path: PathBuf::from("/repo/.relay/daemon.json"),
         };
         assert!(format_daemon_stopped(&stopped).contains("not running"));
+    }
+
+    fn sample_lease(symbol: &str, kind: &str) -> SemanticLease {
+        SemanticLease {
+            id: "01JLEASE".to_string(),
+            workspace_id: "ws-auth".to_string(),
+            agent_id: "worker-auth".to_string(),
+            file_path: "src/auth/session.ts".to_string(),
+            symbol_name: symbol.to_string(),
+            symbol_kind: kind.to_string(),
+            acquired_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn sample_alert() -> SemanticAlert {
+        SemanticAlert {
+            id: "01JALERT".to_string(),
+            kind: rly_core::LeaseCollisionKind::ImportCoupled,
+            lease_id: "01JLEASE".to_string(),
+            holder_agent_id: "worker-auth".to_string(),
+            holder_workspace_id: "ws-auth".to_string(),
+            target_agent_id: "worker-checkout".to_string(),
+            target_file: "src/checkout.ts".to_string(),
+            lease_file_path: "src/auth/session.ts".to_string(),
+            symbol_name: "UserSession".to_string(),
+            message: "SEMANTIC ALERT: 'worker-auth' holds an active lease".to_string(),
+            timestamp_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn sample_heal(phase: SelfHealPhase, delivered: bool) -> rly_core::SelfHealStatus {
+        rly_core::SelfHealStatus {
+            agent_id: "worker-b".to_string(),
+            workspace_id: "ws-b".to_string(),
+            phase,
+            attempts: 2,
+            max_attempts: 3,
+            last_failed_state_id: Some("01JSTATE".to_string()),
+            last_diagnostic: None,
+            healed_state_id: None,
+            prompt_delivered: delivered,
+            updated_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn format_leases_and_alerts() {
+        assert_eq!(format_leases(&[]), "No active soft leases.");
+        let text = format_leases(&[sample_lease("UserSession", "interface"), sample_lease("*", "")]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].find("KIND"), lines[1].find("interface"));
+        assert_eq!(lines[0].find("KIND"), lines[2].find("file"));
+        assert!(lines[1].contains("src/auth/session.ts"));
+
+        assert_eq!(format_alerts(&[]), "No soft-lease alerts.");
+        let alerts = format_alerts(&[sample_alert()]);
+        assert!(alerts.contains("[import_coupled]  to worker-checkout (editing src/checkout.ts)"));
+        assert!(alerts.contains("SEMANTIC ALERT:"));
+
+        let touched = format_lease_touch(&LeaseTouchResponse {
+            leases: Vec::new(),
+            alerts: vec![sample_alert()],
+        });
+        assert!(touched.contains("no soft leases"));
+        assert!(touched.contains("Alerts:"));
+        assert_eq!(
+            format_lease_release("ws-auth", &LeaseReleaseResponse { released: 2 }),
+            "Released 2 soft lease(s) held by `ws-auth`."
+        );
+    }
+
+    #[test]
+    fn format_self_heal_table_and_daemon_summary() {
+        let mut heal = SelfHealResponse {
+            auto_run: true,
+            self_heal: true,
+            max_attempts: 3,
+            agents: Vec::new(),
+        };
+        assert!(format_self_heal(&heal).contains("No agents have failed"));
+
+        heal.agents = vec![
+            sample_heal(SelfHealPhase::AwaitingFix, true),
+            sample_heal(SelfHealPhase::Exhausted, false),
+        ];
+        let table = format_self_heal(&heal);
+        let row = table.lines().nth(2).unwrap();
+        for cell in ["worker-b", "awaiting_fix", "2/3", "01JSTATE", "yes"] {
+            assert!(row.contains(cell), "missing {cell}: {table}");
+        }
+
+        let leases = LeasesResponse {
+            leases: vec![sample_lease("UserSession", "interface")],
+        };
+        let summary = format_semantic_summary(Some(&leases), Some(&heal));
+        assert!(summary.contains("Soft leases: 1"));
+        assert!(summary.contains("awaiting fix: 1, healed: 0, exhausted: 1"));
+        assert_eq!(format_semantic_summary(None, None), "");
+    }
+
+    #[test]
+    fn format_hook_text_reports_blocked_edits() {
+        let mut resp = rly_mcp::safe_allow_response();
+        assert_eq!(format_hook_pre_edit(&resp), "");
+        resp.injected_context = "SEMANTIC ALERT: x".to_string();
+        assert_eq!(format_hook_pre_edit(&resp), "SEMANTIC ALERT: x");
+        resp.allow = false;
+        let blocked = format_hook_pre_edit(&resp);
+        assert!(blocked.starts_with("EDIT BLOCKED"));
+        assert!(blocked.ends_with("SEMANTIC ALERT: x"));
     }
 }

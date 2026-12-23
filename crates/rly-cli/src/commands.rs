@@ -10,9 +10,10 @@ use rly_core::{
     daemon_lock_path, default_workspace_driver, ensure_relay_dirs, find_repo_root,
     list_team_blueprints, load_config, load_team_blueprint, new_ulid, now_ms, relay_db_path,
     relay_dir, save_team_blueprint, workspaces_dir, write_default_config, AdapterMode,
-    AgentMessage, AgentRole, ApiComputeRequest, ApiHandoffRequest, BusMessagesQuery,
-    BusSendRequest, ComputeProfile, ContextPolicy, EffortLevel, GateRunOutcome, GateStatus,
-    GitCliPlumbing, GitPlumbing, GovernanceMode, HandoffTrigger, PromoteCompiler, PromoteRequest,
+    AgentMessage, AgentRole, AlertsQuery, ApiComputeRequest, ApiHandoffRequest, BusMessagesQuery,
+    BusSendRequest, CheckpointApiRequest, ComputeProfile, ContextPolicy, EffortLevel, GateRunOutcome, GateStatus,
+    GitCliPlumbing, GitPlumbing, GovernanceMode, HandoffTrigger, HookPreEditRequest, HookPreEditResponse,
+    LeaseReleaseRequest, LeaseTouchRequest, LeasesQuery, PromoteCompiler, PromoteRequest,
     PromoteResult, RelayConfig, Result, RlyError, ShadowGate, SpawnAgentRequest, SqliteStateStore,
     StateNode, StateStore, TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest,
     VerificationState, WorkspaceDriver, WorkspaceEnv, WorkspaceRecord, WorkspaceStatus,
@@ -21,20 +22,23 @@ use rly_core::{
 use rly_daemon::DaemonConfig;
 use rly_gate::ShadowGateEngine;
 use rly_mcp::{
-    parse_hook_stdin_json, run_hook_pre_edit, run_mcp_stdio, safe_allow_response, DaemonHttpClient,
-    McpServerConfig,
+    agy_pre_edit_output, claude_pre_edit_output, parse_hook_stdin_json, run_hook_post_edit,
+    run_hook_pre_edit_request, run_mcp_stdio, safe_allow_response, workspace_from_file_path,
+    DaemonHttpClient, HookStdinPayload, McpServerConfig,
 };
 
 use crate::cli::{
-    AttachArgs, BusCommand, BusReadArgs, BusSendArgs, CheckpointArgs, Cli, Commands, ComputeArgs,
-    DaemonCommand, ForkArgs, GateCommand, HandoffArgs, HookCommand, HookPreEditArgs, InitArgs,
-    LogArgs, McpCommand, McpServeArgs, PromoteArgs, RewindArgs, RunArgs, TeamCommand,
+    AlertsArgs, AttachArgs, BusCommand, BusReadArgs, BusSendArgs, CheckpointArgs, Cli, Commands, ComputeArgs,
+    DaemonCommand, ForkArgs, GateArgs, GateCommand, HandoffArgs, HookCommand, HookEditArgs, HookFormat,
+    InitArgs, LeasesArgs, LeasesCommand, LeasesFilterArgs, LogArgs, McpCommand, McpServeArgs, PromoteArgs, RewindArgs, RunArgs, TeamCommand,
     TeamCreateArgs, TeamExportArgs, UpArgs, WsCommand, WsCreateArgs, WsEnvArgs,
 };
 use crate::format::{
-    format_agent_spawned, format_bus_message, format_bus_messages, format_checkpoint,
+    format_agent_spawned, format_alerts, format_bus_message, format_bus_messages, format_checkpoint,
     format_daemon_status, format_daemon_stop, format_daemon_stopped, format_gate_run,
-    format_gate_status, format_handoff_outcome, format_hook_pre_edit, format_init, format_log,
+    format_gate_status, format_handoff_outcome, format_hook_pre_edit, format_init,
+    format_lease_release, format_lease_touch, format_leases, format_log, format_self_heal,
+    format_semantic_summary,
     format_promote, format_rewind, format_team_created, format_team_export, format_team_list,
     format_team_up, format_workspace_created, format_workspace_env, format_workspace_list,
     to_pretty_json, AttachOutput, DaemonStopOutput, DaemonStoppedOutput, InitOutput, RewindOutput,
@@ -44,10 +48,14 @@ use crate::format::{
 pub async fn dispatch(cli: Cli) -> Result<String> {
     let json = cli.json;
 
-    // `rly hook pre-edit` must never fail a user session even outside a Git repository.
+    // `rly hook` must never fail a user session even outside a Git repository.
     if let Commands::Hook(hook_args) = cli.command {
         return match hook_args.command {
             HookCommand::PreEdit(args) => cmd_hook_pre_edit(cli.repo.as_deref(), &args, json).await,
+            HookCommand::PostEdit(args) => {
+                cmd_hook_post_edit(cli.repo.as_deref(), &args).await;
+                Ok(String::new())
+            }
         };
     }
 
@@ -93,8 +101,16 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
         Commands::Checkpoint(args) => {
             require_initialized(&repo_root)?;
             let store = SqliteStateStore::open(&relay_db_path(&repo_root))?;
-            let git = GitCliPlumbing::new(&repo_root)?;
-            let node = checkpoint_with(&args, &store, &git)?;
+            // A live daemon owns checkpoints: it gates ready ones and self-heals failures.
+            let node = match DaemonHttpClient::connect_if_live(&repo_root).await? {
+                Some(client) => {
+                    client
+                        .checkpoint(&checkpoint_request(&args, &store)?)
+                        .await?
+                        .node
+                }
+                None => checkpoint_with(&args, &store, &GitCliPlumbing::new(&repo_root)?)?,
+            };
             if json {
                 to_pretty_json(&node)
             } else {
@@ -126,8 +142,19 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
                 Ok(format_workspace_created(&ws, Some(&source_name)))
             }
         }
+        Commands::Gate(GateArgs {
+            command: GateCommand::Heal,
+        }) => cmd_gate_heal(&repo_root, json).await,
         Commands::Gate(gate_args) => {
             require_initialized(&repo_root)?;
+            // A live daemon owns `.relay/shadow`; a second engine would compete for it.
+            if let Some(client) = DaemonHttpClient::connect_if_live(&repo_root).await? {
+                return if matches!(gate_args.command, GateCommand::Run) {
+                    render_gate_run(&client.gate_run().await?, json)
+                } else {
+                    render_gate_status(&client.gate_status().await?, json)
+                };
+            }
             let store: Arc<dyn StateStore> =
                 Arc::new(SqliteStateStore::open(&relay_db_path(&repo_root))?);
             let git: Arc<dyn GitPlumbing> = Arc::new(GitCliPlumbing::new(&repo_root)?);
@@ -135,22 +162,9 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
             let engine = ShadowGateEngine::new(&repo_root, store, git, config);
 
             match gate_args.command {
-                GateCommand::Run => {
-                    let outcome = gate_run_with(&engine)?;
-                    if json {
-                        to_pretty_json(&outcome)
-                    } else {
-                        Ok(format_gate_run(&outcome))
-                    }
-                }
-                GateCommand::Status => {
-                    let status = gate_status_with(&engine)?;
-                    if json {
-                        to_pretty_json(&status)
-                    } else {
-                        Ok(format_gate_status(&status))
-                    }
-                }
+                GateCommand::Run => render_gate_run(&gate_run_with(&engine)?, json),
+                GateCommand::Status => render_gate_status(&gate_status_with(&engine)?, json),
+                GateCommand::Heal => unreachable!("handled above"),
             }
         }
         Commands::Log(args) => {
@@ -196,6 +210,8 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
         Commands::Mcp(mcp_args) => match mcp_args.command {
             McpCommand::Serve(args) => cmd_mcp_serve(&repo_root, &args).await,
         },
+        Commands::Leases(args) => cmd_leases(&repo_root, args, json).await,
+        Commands::Alerts(args) => cmd_alerts(&repo_root, &args, json).await,
         Commands::Hook(_) => unreachable!("handled above"),
     }
 }
@@ -366,6 +382,49 @@ pub fn ws_env_with(
         env.vars.entry(k.clone()).or_insert_with(|| v.clone());
     }
     Ok(env)
+}
+
+fn render_gate_run(outcome: &GateRunOutcome, json: bool) -> Result<String> {
+    if json {
+        to_pretty_json(outcome)
+    } else {
+        Ok(format_gate_run(outcome))
+    }
+}
+
+fn render_gate_status(status: &GateStatus, json: bool) -> Result<String> {
+    if json {
+        to_pretty_json(status)
+    } else {
+        Ok(format_gate_status(status))
+    }
+}
+
+/// Daemon request equivalent to [`checkpoint_with`]. The API takes a whole compute profile, so
+/// partial `--cli/--model/--effort` overrides are completed from the workspace record.
+fn checkpoint_request(
+    args: &CheckpointArgs,
+    store: &dyn StateStore,
+) -> Result<CheckpointApiRequest> {
+    let compute = if args.cli.is_some() || args.model.is_some() || args.effort.is_some() {
+        let ws = store
+            .get_workspace(&args.ws)?
+            .ok_or_else(|| RlyError::WorkspaceNotFound(args.ws.clone()))?;
+        Some(ComputeProfile {
+            cli: args.cli.clone().unwrap_or(ws.compute.cli),
+            model: args.model.clone().unwrap_or(ws.compute.model),
+            effort: args.effort.unwrap_or(ws.compute.effort),
+        })
+    } else {
+        None
+    };
+    Ok(CheckpointApiRequest {
+        workspace: args.ws.clone(),
+        summary: args.message.clone(),
+        ready_for_gate: args.ready,
+        agent_id: args.agent.clone(),
+        compute,
+    })
 }
 
 pub fn checkpoint_with(
@@ -556,6 +615,98 @@ async fn try_live_client(repo_root: &Path) -> Option<DaemonHttpClient> {
     }
 }
 
+/// Client for commands that only make sense against a live daemon.
+async fn require_live_client(repo_root: &Path) -> Result<DaemonHttpClient> {
+    let client = DaemonHttpClient::from_repo_root(repo_root)?;
+    client.health().await.map_err(|err| {
+        RlyError::Daemon(format!(
+            "Relay daemon is not running for {} (stale lock at {}): {err}",
+            repo_root.display(),
+            daemon_lock_path(repo_root).display()
+        ))
+    })?;
+    Ok(client)
+}
+
+async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<String> {
+    let LeasesArgs { command, filter } = args;
+    let filter = match command {
+        None => filter,
+        Some(_) if filter != LeasesFilterArgs::default() => {
+            return Err(RlyError::InvalidArgument(
+                "put filters after the `rly leases` subcommand".to_string(),
+            ));
+        }
+        Some(LeasesCommand::List(filter)) => filter,
+        Some(LeasesCommand::Touch(touch)) => {
+            let client = require_live_client(repo_root).await?;
+            let resp = client
+                .lease_touch(&LeaseTouchRequest {
+                    workspace: touch.workspace,
+                    file_path: touch.file,
+                })
+                .await?;
+            return if json {
+                to_pretty_json(&resp)
+            } else {
+                Ok(format_lease_touch(&resp))
+            };
+        }
+        Some(LeasesCommand::Release(release)) => {
+            let client = require_live_client(repo_root).await?;
+            let resp = client
+                .lease_release(&LeaseReleaseRequest {
+                    workspace: release.workspace.clone(),
+                    file_path: release.file,
+                })
+                .await?;
+            return if json {
+                to_pretty_json(&resp)
+            } else {
+                Ok(format_lease_release(&release.workspace, &resp))
+            };
+        }
+    };
+
+    let resp = require_live_client(repo_root)
+        .await?
+        .leases(&LeasesQuery {
+            workspace: filter.workspace,
+            agent_id: filter.agent,
+            file_path: filter.file,
+        })
+        .await?;
+    if json {
+        to_pretty_json(&resp)
+    } else {
+        Ok(format_leases(&resp.leases))
+    }
+}
+
+async fn cmd_alerts(repo_root: &Path, args: &AlertsArgs, json: bool) -> Result<String> {
+    let alerts = require_live_client(repo_root)
+        .await?
+        .alerts(&AlertsQuery {
+            agent_id: args.agent.clone(),
+            since_id: args.since.clone(),
+        })
+        .await?;
+    if json {
+        to_pretty_json(&alerts)
+    } else {
+        Ok(format_alerts(&alerts))
+    }
+}
+
+async fn cmd_gate_heal(repo_root: &Path, json: bool) -> Result<String> {
+    let heal = require_live_client(repo_root).await?.gate_heal().await?;
+    if json {
+        to_pretty_json(&heal)
+    } else {
+        Ok(format_self_heal(&heal))
+    }
+}
+
 async fn cmd_up(repo_root: &Path, args: &UpArgs, json: bool) -> Result<String> {
     require_initialized(repo_root)?;
     // Validate blueprint exists before starting/calling daemon.
@@ -649,7 +800,16 @@ async fn cmd_daemon(repo_root: &Path, command: DaemonCommand, json: bool) -> Res
                 if json {
                     to_pretty_json(&status)
                 } else {
-                    Ok(format_daemon_status(&status))
+                    // Best effort: an older daemon may lack the Slice 3 routes.
+                    let leases = client.leases(&LeasesQuery::default()).await.ok();
+                    let heal = client.gate_heal().await.ok();
+                    let mut text = format_daemon_status(&status);
+                    let summary = format_semantic_summary(leases.as_ref(), heal.as_ref());
+                    if !summary.is_empty() {
+                        text.push('\n');
+                        text.push_str(&summary);
+                    }
+                    Ok(text)
                 }
             } else {
                 let out = DaemonStoppedOutput {
@@ -1078,6 +1238,8 @@ async fn cmd_mcp_serve(repo_root: &Path, args: &McpServeArgs) -> Result<String> 
 }
 
 const HOOK_STDIN_READ_TIMEOUT: Duration = Duration::from_millis(150);
+/// Vendor formats and `post-edit` always get hook JSON on stdin, so tolerate a slow writer.
+const HOOK_STDIN_VENDOR_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 async fn read_optional_reader_with_timeout<R: Read + Send + 'static>(
     mut reader: R,
@@ -1098,49 +1260,124 @@ async fn read_optional_reader_with_timeout<R: Read + Send + 'static>(
         .and_then(|res| res.ok())
 }
 
+async fn read_hook_payload(args: &HookEditArgs, timeout: Duration) -> HookStdinPayload {
+    if std::io::stdin().is_terminal() || (args.agent.is_some() && args.file.is_some()) {
+        return HookStdinPayload::default();
+    }
+    read_optional_reader_with_timeout(std::io::stdin(), timeout)
+        .await
+        .map(|raw| parse_hook_stdin_json(&raw))
+        .unwrap_or_default()
+}
+
+/// `--repo`, else `RLY_REPO_ROOT` (exported by the ephemeral hook wiring), else discovery from
+/// the current directory.
+fn resolve_hook_repo_root(repo_arg: Option<&Path>, env_root: Option<&str>) -> Option<PathBuf> {
+    if repo_arg.is_some() {
+        return resolve_repo_root(repo_arg).ok();
+    }
+    env_root
+        .and_then(|root| resolve_repo_root(Some(Path::new(root))).ok())
+        .or_else(|| resolve_repo_root(None).ok())
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.trim().is_empty())
+}
+
+/// Build the daemon request from flags, stdin hook JSON and `RLY_*` environment values.
+fn build_hook_request(
+    args: &HookEditArgs,
+    payload: &HookStdinPayload,
+    env_agent: Option<String>,
+    env_workspace: Option<String>,
+) -> HookPreEditRequest {
+    // Claude Code's stdin `agent_id` names a vendor subagent, not a Relay agent, so the exported
+    // Relay identity wins for the vendor formats.
+    let agent = match args.format {
+        HookFormat::Text | HookFormat::Json => payload.agent_id.clone().or(env_agent),
+        HookFormat::Claude | HookFormat::Agy => env_agent.or_else(|| payload.agent_id.clone()),
+    };
+    let file_path = args.file.clone().or_else(|| payload.file_path.clone());
+    let workspace = args
+        .workspace
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or(env_workspace)
+        .or_else(|| file_path.as_deref().and_then(workspace_from_file_path));
+    HookPreEditRequest {
+        agent_id: args
+            .agent
+            .clone()
+            .or(agent)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "unknown".to_string()),
+        file_path,
+        tool_name: args.tool.clone().or_else(|| payload.tool_name.clone()),
+        workspace,
+        symbols: Vec::new(),
+    }
+}
+
+fn render_hook_pre_edit(
+    resp: &HookPreEditResponse,
+    format: HookFormat,
+    payload: &HookStdinPayload,
+) -> Result<String> {
+    let vendor_output = match format {
+        HookFormat::Text => return Ok(format_hook_pre_edit(resp)),
+        HookFormat::Json => return to_pretty_json(resp),
+        HookFormat::Claude => claude_pre_edit_output(resp),
+        HookFormat::Agy => agy_pre_edit_output(resp, payload),
+    };
+    Ok(vendor_output.map(|v| v.to_string()).unwrap_or_default())
+}
+
 async fn cmd_hook_pre_edit(
     repo_arg: Option<&Path>,
-    args: &HookPreEditArgs,
+    args: &HookEditArgs,
     json: bool,
 ) -> Result<String> {
-    let should_read_stdin =
-        !std::io::stdin().is_terminal() && (args.agent.is_none() || args.file.is_none());
-    let stdin_payload = if should_read_stdin {
-        match read_optional_reader_with_timeout(std::io::stdin(), HOOK_STDIN_READ_TIMEOUT).await {
-            Some(buf) => parse_hook_stdin_json(&buf),
-            None => Default::default(),
-        }
-    } else {
-        Default::default()
+    let format = match args.format {
+        HookFormat::Text if json => HookFormat::Json,
+        other => other,
     };
-
-    let agent_id = args
-        .agent
-        .clone()
-        .or(stdin_payload.agent_id)
-        .or_else(|| std::env::var("RLY_AGENT_ID").ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    let file_path = args.file.clone().or(stdin_payload.file_path);
-    let tool_name = args.tool.clone().or(stdin_payload.tool_name);
-
-    let resp = match resolve_repo_root(repo_arg) {
-        Ok(repo_root) => {
-            run_hook_pre_edit(
-                &repo_root,
-                &agent_id,
-                file_path.as_deref(),
-                tool_name.as_deref(),
-            )
-            .await?
-        }
-        Err(_) => safe_allow_response(),
+    let stdin_timeout = match format {
+        HookFormat::Text | HookFormat::Json => HOOK_STDIN_READ_TIMEOUT,
+        HookFormat::Claude | HookFormat::Agy => HOOK_STDIN_VENDOR_READ_TIMEOUT,
     };
+    let payload = read_hook_payload(args, stdin_timeout).await;
+    let req = build_hook_request(
+        args,
+        &payload,
+        non_empty_env("RLY_AGENT_ID"),
+        non_empty_env("RLY_WORKSPACE_ID"),
+    );
+    let repo_root = resolve_hook_repo_root(repo_arg, non_empty_env("RLY_REPO_ROOT").as_deref());
+    let resp = match repo_root {
+        Some(root) => run_hook_pre_edit_request(&root, &req).await,
+        None => safe_allow_response(),
+    };
+    render_hook_pre_edit(&resp, format, &payload)
+}
 
-    if json {
-        to_pretty_json(&resp)
-    } else {
-        Ok(format_hook_pre_edit(&resp))
+async fn cmd_hook_post_edit(repo_arg: Option<&Path>, args: &HookEditArgs) {
+    let payload = read_hook_payload(args, HOOK_STDIN_VENDOR_READ_TIMEOUT).await;
+    let req = build_hook_request(
+        args,
+        &payload,
+        non_empty_env("RLY_AGENT_ID"),
+        non_empty_env("RLY_WORKSPACE_ID"),
+    );
+    let Some(file_path) = req.file_path else {
+        return;
+    };
+    // Relay names an agent's workspace after the agent unless told otherwise.
+    let workspace = req.workspace.unwrap_or(req.agent_id);
+    if let Some(root) =
+        resolve_hook_repo_root(repo_arg, non_empty_env("RLY_REPO_ROOT").as_deref())
+    {
+        run_hook_post_edit(&root, &workspace, &file_path).await;
     }
 }
 
@@ -1620,6 +1857,86 @@ mod tests {
         assert_eq!(sha3, "headtree1111");
     }
 
+    #[tokio::test]
+    async fn checkpoint_and_gate_use_the_live_daemon_and_fall_back_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Relay Test"],
+            &["config", "user.email", "test@relay.local"],
+            &["commit", "-q", "--allow-empty", "-m", "initial"],
+        ] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let rly = |args: &[&str]| {
+            let argv = ["rly", "--json", "--repo", root.to_str().unwrap()]
+                .iter()
+                .chain(args)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            async move { dispatch(<Cli as clap::Parser>::try_parse_from(argv).unwrap()).await }
+        };
+        rly(&["init"]).await.unwrap();
+        rly(&["ws", "create", "ws-a", "--cli", "claude", "--model", "sonnet"])
+            .await
+            .unwrap();
+        // Only the gate's own verdict matters here, so verify with a command that always passes.
+        let mut config = load_config(root).unwrap();
+        config.verification.command = "git --version".to_string();
+        std::fs::write(
+            root.join(RELAY_CONFIG_FILE),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let checkpoint = |ready: bool| {
+            let mut args = vec!["checkpoint", "ws-a", "-m", "step", "--model", "opus"];
+            if ready {
+                args.push("--ready");
+            }
+            let run = rly(&args);
+            async move { serde_json::from_str::<StateNode>(&run.await.unwrap()).unwrap() }
+        };
+
+        let mut daemon_cfg = DaemonConfig::new(root);
+        daemon_cfg.port = 0;
+        let daemon = rly_daemon::start_daemon(daemon_cfg).await.unwrap();
+        let node = checkpoint(true).await;
+        // Overrides are completed from the workspace record.
+        assert_eq!(node.compute.cli, "claude");
+        assert_eq!(node.compute.model, "opus");
+        // Nobody runs the gate here: only a checkpoint made through the daemon triggers it.
+        let integrated = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let status: GateStatus =
+                    serde_json::from_str(&rly(&["gate", "status"]).await.unwrap()).unwrap();
+                if status.integrated_nodes.iter().any(|n| n.id == node.id) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        let outcome: GateRunOutcome =
+            serde_json::from_str(&rly(&["gate", "run"]).await.unwrap()).unwrap();
+        daemon.shutdown().await.unwrap();
+        integrated.expect("ready checkpoint should be gated by the daemon");
+        assert!(outcome.processed.is_empty());
+
+        let direct = checkpoint(true).await;
+        assert_eq!(direct.parents, [node.id]);
+        let outcome: GateRunOutcome =
+            serde_json::from_str(&rly(&["gate", "run"]).await.unwrap()).unwrap();
+        assert_eq!(outcome.processed.len(), 1);
+        assert_eq!(outcome.processed[0].state_node_id, direct.id);
+    }
+
     #[test]
     fn lifecycle_ws_checkpoint_rewind_fork_log_promote() {
         let repo = PathBuf::from("/repo");
@@ -2023,5 +2340,109 @@ mod tests {
         let timed_out =
             read_optional_reader_with_timeout(BlockingReader, Duration::from_millis(50)).await;
         assert!(timed_out.is_none());
+    }
+
+    fn hook_args(format: HookFormat) -> HookEditArgs {
+        HookEditArgs {
+            file: None,
+            agent: None,
+            workspace: None,
+            tool: None,
+            format,
+        }
+    }
+
+    #[test]
+    fn hook_request_resolves_identity_from_flags_env_and_path() {
+        let payload = parse_hook_stdin_json(
+            r#"{"agent_id":"subagent-7","tool_name":"Write","tool_input":{"file_path":"/r/.relay/workspaces/ws-a/src/x.ts"}}"#,
+        );
+        let env = || Some("worker-a".to_string());
+
+        let req = build_hook_request(&hook_args(HookFormat::Claude), &payload, env(), None);
+        assert_eq!(req.agent_id, "worker-a");
+        assert_eq!(req.workspace.as_deref(), Some("ws-a"));
+        assert_eq!(req.tool_name.as_deref(), Some("Write"));
+
+        // Slice 2 precedence is unchanged for text output.
+        let req = build_hook_request(&hook_args(HookFormat::Text), &payload, env(), None);
+        assert_eq!(req.agent_id, "subagent-7");
+
+        let explicit = HookEditArgs {
+            agent: Some("flag-agent".to_string()),
+            workspace: Some("flag-ws".to_string()),
+            file: Some("src/y.ts".to_string()),
+            ..hook_args(HookFormat::Claude)
+        };
+        let req = build_hook_request(&explicit, &payload, env(), Some("env-ws".to_string()));
+        assert_eq!(req.agent_id, "flag-agent");
+        assert_eq!(req.workspace.as_deref(), Some("flag-ws"));
+        assert_eq!(req.file_path.as_deref(), Some("src/y.ts"));
+
+        let none = HookStdinPayload::default();
+        let req = build_hook_request(&hook_args(HookFormat::Agy), &none, None, None);
+        assert_eq!(req.agent_id, "unknown");
+        assert_eq!(req.workspace, None);
+    }
+
+    #[test]
+    fn hook_formats_render_nothing_to_report_as_empty_except_json() {
+        let resp = safe_allow_response();
+        let payload = HookStdinPayload::default();
+        for format in [HookFormat::Text, HookFormat::Claude, HookFormat::Agy] {
+            assert_eq!(render_hook_pre_edit(&resp, format, &payload).unwrap(), "");
+        }
+        let json = render_hook_pre_edit(&resp, HookFormat::Json, &payload).unwrap();
+        assert_eq!(serde_json::from_str::<HookPreEditResponse>(&json).unwrap(), resp);
+    }
+
+    #[test]
+    fn hook_repo_root_prefers_flag_then_env() {
+        let flag = tempfile::tempdir().unwrap();
+        let env = tempfile::tempdir().unwrap();
+        for dir in [&flag, &env] {
+            std::fs::create_dir(dir.path().join(".git")).unwrap();
+        }
+        let env_root = env.path().to_str();
+        assert_eq!(
+            resolve_hook_repo_root(Some(flag.path()), env_root).as_deref(),
+            Some(flag.path())
+        );
+        assert_eq!(
+            resolve_hook_repo_root(None, env_root).as_deref(),
+            Some(env.path())
+        );
+    }
+
+    #[tokio::test]
+    async fn slice3_commands_require_a_live_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = LeasesArgs {
+            command: None,
+            filter: LeasesFilterArgs::default(),
+        };
+        let alerts = AlertsArgs {
+            agent: None,
+            since: None,
+        };
+        for err in [
+            cmd_leases(dir.path(), list, false).await.unwrap_err(),
+            cmd_alerts(dir.path(), &alerts, true).await.unwrap_err(),
+            cmd_gate_heal(dir.path(), false).await.unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("is `rlyd` running?"), "{err}");
+        }
+
+        let misplaced = LeasesArgs {
+            command: Some(LeasesCommand::List(LeasesFilterArgs::default())),
+            filter: LeasesFilterArgs {
+                agent: Some("a".to_string()),
+                ..Default::default()
+            },
+        };
+        assert!(matches!(
+            cmd_leases(dir.path(), misplaced, false).await,
+            Err(RlyError::InvalidArgument(_))
+        ));
     }
 }

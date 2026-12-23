@@ -451,3 +451,438 @@ pub fn extract_ws_env_vars(val: &Value) -> (String, String) {
 
     (ws_id, port)
 }
+
+/// Fast cross-platform Rust verification command that runs `rustc` directly (~150ms)
+/// and emits real compiler diagnostics (e.g. `error[E0061]`) without Cargo lock contention.
+pub fn fast_rust_verify_cmd() -> &'static str {
+    "rustc --crate-type lib --edition 2021 --emit=metadata -o .relay_check.rmeta src/lib.rs"
+}
+
+pub fn run_rly_with_stdin_and_env(
+    repo_root: &Path,
+    args: &[&str],
+    stdin_data: &str,
+    envs: &[(&str, &str)],
+) -> CmdOutput {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut cmd = Command::new(rly_bin());
+    cmd.args(args)
+        .current_dir(repo_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn rly {:?}: {e}", args));
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_data.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .unwrap_or_else(|e| panic!("failed to wait on rly {:?}: {e}", args));
+    CmdOutput {
+        status: output.status,
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+impl TestRepo {
+    /// TypeScript fixture where `src/checkout.ts` imports `UserSession` and `createSession`
+    /// from `src/auth/session.ts`, plus `src/unrelated.ts`.
+    pub fn new_ts_auth_checkout_fixture(config: RelayConfig) -> Self {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let root = dir.path().to_path_buf();
+
+        run_git_ok(&root, &["init", "-b", "main"]);
+        run_git_ok(&root, &["config", "user.name", "Relay QA"]);
+        run_git_ok(&root, &["config", "user.email", "qa@relay.local"]);
+        run_git_ok(&root, &["config", "core.longpaths", "true"]);
+        run_git_ok(&root, &["config", "core.autocrlf", "false"]);
+
+        write_file_utf8(
+            &root.join(".gitignore"),
+            concat!(
+                "node_modules/\n",
+                ".relay/workspaces/\n",
+                ".relay/shadow/\n",
+                ".relay/indexes/\n",
+                ".relay/runtime/\n",
+                ".relay/relay.db\n",
+                ".relay/relay.db-wal\n",
+                ".relay/relay.db-shm\n",
+                ".relay/daemon.json\n",
+                "!.relay/teams/\n",
+                "!.relay/teams/*.toml\n",
+            ),
+        );
+
+        write_file_utf8(
+            &root.join("src/auth/session.ts"),
+            r#"export interface UserSession {
+  userId: string;
+  token: string;
+}
+
+export function createSession(userId: string, token: string): UserSession {
+  return { userId, token };
+}
+"#,
+        );
+
+        write_file_utf8(
+            &root.join("src/checkout.ts"),
+            r#"import { UserSession, createSession } from "./auth/session";
+
+export function runCheckout(session: UserSession): boolean {
+  return Boolean(session.userId && session.token);
+}
+
+export function guestCheckout(): UserSession {
+  return createSession("guest", "tok_guest");
+}
+"#,
+        );
+
+        write_file_utf8(
+            &root.join("src/unrelated.ts"),
+            r#"export const APP_VERSION = "1.0.0";
+"#,
+        );
+
+        let toml_str = toml::to_string_pretty(&config).expect("serialize RelayConfig");
+        write_file_utf8(&root.join("relay.toml"), &toml_str);
+
+        run_git_ok(&root, &["add", "-A"]);
+        run_git_ok(&root, &["commit", "-m", "chore: initial ts session fixture"]);
+
+        Self { dir, root }
+    }
+
+    /// Rust fixture where `src/checkout.rs` imports `UserSession` and `verify_session` from
+    /// `src/auth/session.rs` (`crate::auth::session`), plus `src/unrelated.rs`.
+    /// Compiles cleanly with `fast_rust_verify_cmd()`.
+    pub fn new_rust_session_fixture(config: RelayConfig) -> Self {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let root = dir.path().to_path_buf();
+
+        run_git_ok(&root, &["init", "-b", "main"]);
+        run_git_ok(&root, &["config", "user.name", "Relay QA"]);
+        run_git_ok(&root, &["config", "user.email", "qa@relay.local"]);
+        run_git_ok(&root, &["config", "core.longpaths", "true"]);
+        run_git_ok(&root, &["config", "core.autocrlf", "false"]);
+
+        write_file_utf8(
+            &root.join(".gitignore"),
+            concat!(
+                "/target/\n",
+                ".relay_check.rmeta\n",
+                "*.rmeta\n",
+                ".relay/workspaces/\n",
+                ".relay/shadow/\n",
+                ".relay/indexes/\n",
+                ".relay/runtime/\n",
+                ".relay/relay.db\n",
+                ".relay/relay.db-wal\n",
+                ".relay/relay.db-shm\n",
+                ".relay/daemon.json\n",
+                "!.relay/teams/\n",
+                "!.relay/teams/*.toml\n",
+            ),
+        );
+
+        write_file_utf8(
+            &root.join("Cargo.toml"),
+            r#"[package]
+name = "relay_session_fixture"
+version = "0.1.0"
+edition = "2021"
+"#,
+        );
+
+        write_file_utf8(&root.join("src/auth/mod.rs"), "pub mod session;\n");
+
+        write_file_utf8(
+            &root.join("src/auth/session.rs"),
+            r#"pub struct UserSession {
+    pub user_id: String,
+    pub token: String,
+}
+
+pub fn verify_session(session: &UserSession) -> bool {
+    !session.user_id.is_empty() && session.token.starts_with("tok_")
+}
+"#,
+        );
+
+        write_file_utf8(
+            &root.join("src/checkout.rs"),
+            r#"use crate::auth::session::{verify_session, UserSession};
+
+pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64, &'static str> {
+    if !verify_session(session) {
+        return Err("unauthorized");
+    }
+    Ok(amount_cents)
+}
+"#,
+        );
+
+        write_file_utf8(
+            &root.join("src/unrelated.rs"),
+            r#"pub const VERSION: &str = "0.1.0";
+"#,
+        );
+
+        write_file_utf8(
+            &root.join("src/lib.rs"),
+            r#"pub mod auth;
+pub mod checkout;
+pub mod unrelated;
+
+pub fn health_check() -> bool {
+    let session = auth::session::UserSession {
+        user_id: "u1".to_string(),
+        token: "tok_ok".to_string(),
+    };
+    checkout::process_checkout(&session, 100).is_ok()
+}
+"#,
+        );
+
+        let toml_str = toml::to_string_pretty(&config).expect("serialize RelayConfig");
+        write_file_utf8(&root.join("relay.toml"), &toml_str);
+
+        run_git_ok(&root, &["add", "-A"]);
+        run_git_ok(&root, &["commit", "-m", "chore: initial rust session fixture"]);
+
+        Self { dir, root }
+    }
+}
+
+/// Controls when a mock stream-json CLI emits `result` (`TurnComplete`) after reading a stdin
+/// user turn.
+#[derive(Debug, Clone)]
+pub enum MockTurnMode {
+    /// Emit `result` (`TurnComplete`) immediately after every stdin turn.
+    Immediate,
+    /// Emit an assistant/step_update ack without emitting `TurnComplete`, modeling an agent that
+    /// stays mid-turn while explicitly invoking checkpoint tools.
+    HoldOpen,
+    /// For self-heal turns (`SHADOW GATE FAILURE:`), wait until the given path exists on disk
+    /// before emitting `result` (`TurnComplete`); other turns complete immediately.
+    WaitForFile(PathBuf),
+}
+
+/// Create a mock stream-json CLI executable that:
+/// 1. Records every CLI argument (one per line) to `args_log`.
+/// 2. Emits valid NDJSON events on stdout (`agy` speaks the real `agy 1.6.3` `event`-tagged
+///    protocol: `init`, `step_update`, `result`; `claude` speaks `type`-tagged stream-json).
+/// 3. Reads lines continuously from stdin, validating the vendor user-turn envelope
+///    (`"event":"user"` for `agy`, `"type":"user"` for `claude`) and appending each received line
+///    to `stdin_log`.
+pub fn create_stdin_recording_mock_cli(
+    dir: &Path,
+    name: &str,
+    cli: &str,
+    args_log: &Path,
+    stdin_log: &Path,
+) -> PathBuf {
+    create_mock_cli_with_turn_control(dir, name, cli, args_log, stdin_log, MockTurnMode::Immediate)
+}
+
+/// Variant of [`create_stdin_recording_mock_cli`] with explicit control over `TurnComplete` timing.
+pub fn create_mock_cli_with_turn_control(
+    dir: &Path,
+    name: &str,
+    cli: &str,
+    args_log: &Path,
+    stdin_log: &Path,
+    turn_mode: MockTurnMode,
+) -> PathBuf {
+    let is_agy = cli.eq_ignore_ascii_case("agy") || cli.eq_ignore_ascii_case("antigravity");
+    let session_id = if is_agy {
+        format!("conv_mock_{name}_01")
+    } else {
+        format!("sess_mock_{name}_01")
+    };
+    let model = if is_agy {
+        "gemini-4-neon-high"
+    } else {
+        "sonnet"
+    };
+
+    let (init_line, ready_step, ready_result, ack_step, ack_result, expected_tag) = if is_agy {
+        (
+            format!(
+                r#"{{"event":"init","conversation_id":"{session_id}","init":{{"model":"{model}"}}}}"#
+            ),
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Mock agy ready"}}"#.to_string(),
+            format!(
+                r#"{{"event":"result","result":{{"conversation_id":"{session_id}","status":"SUCCESS","response":"Mock agy ready","usage":{{"input_tokens":100,"output_tokens":20}}}}}}"#
+            ),
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Mock agy received prompt"}}"#.to_string(),
+            format!(
+                r#"{{"event":"result","result":{{"conversation_id":"{session_id}","status":"SUCCESS","response":"ack","usage":{{"input_tokens":150,"output_tokens":30}}}}}}"#
+            ),
+            r#""event":"user""#,
+        )
+    } else {
+        (
+            format!(
+                r#"{{"type":"system","subtype":"init","session_id":"{session_id}","model":"{model}"}}"#
+            ),
+            format!(r#"{{"type":"assistant","text":"Mock {cli} ready"}}"#),
+            format!(
+                r#"{{"type":"result","session_id":"{session_id}","result":"Mock {cli} ready","is_error":false,"total_cost_usd":0.01,"usage":{{"input_tokens":100,"output_tokens":20}}}}"#
+            ),
+            format!(r#"{{"type":"assistant","text":"Mock {cli} received prompt"}}"#),
+            format!(
+                r#"{{"type":"result","session_id":"{session_id}","result":"ack","is_error":false,"total_cost_usd":0.01,"usage":{{"input_tokens":50,"output_tokens":10}}}}"#
+            ),
+            r#""type":"user""#,
+        )
+    };
+
+    #[cfg(windows)]
+    {
+        let ps1_path = dir.join(format!("mock_{name}.ps1"));
+        let stdin_escaped = stdin_log.to_string_lossy().replace('\'', "''");
+        let turn_completion_block = match &turn_mode {
+            MockTurnMode::Immediate => {
+                format!("        [Console]::Out.WriteLine('{ack_result}')\r\n")
+            }
+            MockTurnMode::HoldOpen => String::new(),
+            MockTurnMode::WaitForFile(release_path) => {
+                let rel_escaped = release_path.to_string_lossy().replace('\'', "''");
+                format!(
+                    "        [Console]::Out.Flush()\r\n\
+                     if ($line.Contains('SHADOW GATE FAILURE:')) {{\r\n\
+                         while (-not (Test-Path -LiteralPath '{rel_escaped}')) {{ Start-Sleep -Milliseconds 20 }}\r\n\
+                     }}\r\n\
+                     [Console]::Out.WriteLine('{ack_result}')\r\n"
+                )
+            }
+        };
+        let ps1 = format!(
+            "$stdinLog = '{stdin_escaped}'\r\n\
+             [Console]::Out.WriteLine('{init_line}')\r\n\
+             [Console]::Out.WriteLine('{ready_step}')\r\n\
+             [Console]::Out.WriteLine('{ready_result}')\r\n\
+             [Console]::Out.Flush()\r\n\
+             while ($null -ne ($line = [Console]::In.ReadLine())) {{\r\n\
+                 if ($line.Contains('{expected_tag}')) {{\r\n\
+                     [System.IO.File]::AppendAllText($stdinLog, $line + \"`n\")\r\n\
+                     [Console]::Out.WriteLine('{ack_step}')\r\n\
+             {turn_completion_block}\
+                 }} else {{\r\n\
+                     [Console]::Out.WriteLine('{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"{session_id}\",\"status\":\"ERROR\",\"error\":{{\"message\":\"unexpected stdin envelope\"}}}}}}')\r\n\
+                 }}\r\n\
+                 [Console]::Out.Flush()\r\n\
+             }}\r\n"
+        );
+        fs::write(&ps1_path, ps1).expect("write mock .ps1");
+
+        let cmd_path = dir.join(format!("mock_{name}.cmd"));
+        let args_str = args_log.to_string_lossy();
+        let ps1_str = ps1_path.to_string_lossy();
+        let cmd = format!(
+            "@echo off\r\n\
+             :argloop\r\n\
+             if \"%~1\"==\"\" goto argdone\r\n\
+             >> \"{args_str}\" echo.%~1\r\n\
+             shift\r\n\
+             goto argloop\r\n\
+             :argdone\r\n\
+             powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{ps1_str}\"\r\n"
+        );
+        fs::write(&cmd_path, cmd).expect("write mock .cmd");
+        cmd_path
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sh_path = dir.join(format!("mock_{name}.sh"));
+        let args_str = args_log.to_string_lossy();
+        let stdin_str = stdin_log.to_string_lossy();
+        let turn_completion_block = match &turn_mode {
+            MockTurnMode::Immediate => format!("      printf '%s\\n' '{ack_result}'\n"),
+            MockTurnMode::HoldOpen => String::new(),
+            MockTurnMode::WaitForFile(release_path) => {
+                let rel_str = release_path.to_string_lossy();
+                format!(
+                    "      case \"$line\" in\n\
+                             *'SHADOW GATE FAILURE:'*)\n\
+                               while [ ! -f \"{rel_str}\" ]; do sleep 0.02; done\n\
+                               ;;\n\
+                           esac\n\
+                           printf '%s\\n' '{ack_result}'\n"
+                )
+            }
+        };
+        let sh = format!(
+            "#!/usr/bin/env sh\n\
+             for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{args_str}\"; done\n\
+             printf '%s\\n' '{init_line}'\n\
+             printf '%s\\n' '{ready_step}'\n\
+             printf '%s\\n' '{ready_result}'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'{expected_tag}'*)\n\
+                   printf '%s\\n' \"$line\" >> \"{stdin_str}\"\n\
+                   printf '%s\\n' '{ack_step}'\n\
+             {turn_completion_block}\
+                   ;;\n\
+                 *)\n\
+                   printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"{session_id}\",\"status\":\"ERROR\",\"error\":{{\"message\":\"unexpected stdin envelope\"}}}}}}'\n\
+                   ;;\n\
+               esac\n\
+             done\n"
+        );
+        fs::write(&sh_path, sh).expect("write mock .sh");
+        let mut perms = fs::metadata(&sh_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&sh_path, perms).expect("chmod +x");
+        sh_path
+    }
+}
+
+/// Decode all text prompts written to a mock agent's `stdin_log` (NDJSON user turns).
+pub fn decode_mock_stdin_prompts(stdin_log: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(stdin_log) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(arr) = val
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+            {
+                let mut parts = Vec::new();
+                for item in arr {
+                    if let Some(t) = item.get("text").and_then(Value::as_str) {
+                        parts.push(t);
+                    }
+                }
+                if !parts.is_empty() {
+                    out.push(parts.join("\n"));
+                    continue;
+                }
+            }
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}

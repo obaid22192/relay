@@ -4,23 +4,31 @@ use std::time::Duration;
 
 use reqwest::{header, Client, Response, StatusCode};
 use rly_core::{
-    daemon_lock_path, AgentMessage, ApiComputeRequest, ApiErrorBody, ApiHandoffRequest,
-    BusMessagesQuery, BusSendRequest, CheckpointApiRequest, CheckpointApiResponse, DaemonLockInfo,
-    DaemonStatusResponse, ForkApiRequest, GateRunOutcome, GateStatus, HandoffOutcome,
-    HealthResponse, HookPreEditRequest, HookPreEditResponse, JsonRpcRequest, JsonRpcResponse,
-    PendingApproval, PromptAgentRequest, ResolveApprovalRequest, ResolveApprovalResponse, Result,
-    RewindApiRequest, RewindApiResponse, RlyError, RuntimeAgentInfo, SpawnAgentRequest,
-    TeamBlueprint, TeamControlRequest, TeamControlResponse, TeamUpRequest, TeamUpResponse,
-    TelemetryIngestRequest, TelemetryIngestResponse, WorkspaceRecord, ROUTE_AGENTS,
-    ROUTE_AGENTS_SPAWN, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS,
-    ROUTE_FORK, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT, ROUTE_REWIND,
-    ROUTE_RPC, ROUTE_SHUTDOWN, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL,
+    daemon_lock_path, AgentMessage, AlertsQuery, ApiComputeRequest, ApiErrorBody,
+    ApiHandoffRequest, BusMessagesQuery, BusSendRequest, CheckpointApiRequest,
+    CheckpointApiResponse, DaemonLockInfo, DaemonStatusResponse, ForkApiRequest, GateRunOutcome,
+    GateStatus, HandoffOutcome, HealthResponse, HookPreEditRequest, HookPreEditResponse,
+    JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseReleaseResponse, LeaseTouchRequest,
+    LeaseTouchResponse, LeasesQuery, LeasesResponse, PendingApproval, PromptAgentRequest,
+    ResolveApprovalRequest, ResolveApprovalResponse, Result, RewindApiRequest, RewindApiResponse,
+    RlyError, RuntimeAgentInfo, SelfHealResponse, SemanticAlert, SpawnAgentRequest, TeamBlueprint,
+    TeamControlRequest, TeamControlResponse, TeamUpRequest, TeamUpResponse, TelemetryIngestRequest,
+    TelemetryIngestResponse, WorkspaceRecord, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS,
+    ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_FORK,
+    ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT,
+    ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_REWIND, ROUTE_RPC,
+    ROUTE_SHUTDOWN, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Snapshotting a large workspace can outlast the default; giving up early invites a duplicate.
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// A gate run lasts as long as the verification command, which has no time limit by default.
+const GATE_RUN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Thin authenticated HTTP client communicating with `rlyd` over `127.0.0.1:<port>`.
 #[derive(Debug, Clone)]
@@ -31,8 +39,14 @@ pub struct DaemonHttpClient {
 
 impl DaemonHttpClient {
     pub fn from_lock(lock: DaemonLockInfo) -> Self {
+        Self::from_lock_with_timeout(lock, Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+    }
+
+    /// Like [`Self::from_lock`] with a custom total per-request timeout (CLI hooks use a short
+    /// one so a hung daemon never stalls an agent's edit).
+    pub fn from_lock_with_timeout(lock: DaemonLockInfo, timeout: Duration) -> Self {
         let http = Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+            .timeout(timeout)
             .build()
             .unwrap_or_else(|_| Client::new());
         Self { lock, http }
@@ -41,6 +55,39 @@ impl DaemonHttpClient {
     pub fn from_repo_root(repo_root: &Path) -> Result<Self> {
         let lock = read_daemon_lock(repo_root)?;
         Ok(Self::from_lock(lock))
+    }
+
+    /// Client for the live daemon, or `None` when it is safe to use the store directly because no
+    /// daemon is running. A daemon that holds the lock but does not answer in time is an error:
+    /// it may still be using `.relay/shadow`.
+    pub async fn connect_if_live(repo_root: &Path) -> Result<Option<Self>> {
+        match read_daemon_lock(repo_root) {
+            Ok(lock) => Self::probe(lock, LIVE_PROBE_TIMEOUT).await,
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn probe(lock: DaemonLockInfo, timeout: Duration) -> Result<Option<Self>> {
+        let client = Self::from_lock(lock);
+        let health = client
+            .http
+            .get(client.url(ROUTE_HEALTH))
+            .header(header::AUTHORIZATION, client.auth_header_value())
+            .timeout(timeout)
+            .send()
+            .await;
+        match health {
+            Ok(resp) if resp.status().is_success() => Ok(Some(client)),
+            Err(err) if err.is_timeout() => Err(RlyError::Daemon(format!(
+                "rlyd (pid {}) at {} is not answering, so nothing was changed. If this shell is \
+                 sandboxed without network access, run the command outside the sandbox; if rlyd \
+                 is hung, stop it first",
+                client.lock.pid,
+                client.base_url()
+            ))),
+            // Refused, or answered by something that is not this repository's daemon: stale lock.
+            _ => Ok(None),
+        }
     }
 
     pub fn lock_info(&self) -> &DaemonLockInfo {
@@ -96,17 +143,6 @@ impl DaemonHttpClient {
             .post(self.url(route))
             .header(header::AUTHORIZATION, self.auth_header_value())
             .json(body)
-            .send()
-            .await
-            .map_err(|e| RlyError::Daemon(format!("POST {route} failed: {e}")))?;
-        parse_json_response(resp, route).await
-    }
-
-    async fn post_empty_for_json<T: DeserializeOwned>(&self, route: &str) -> Result<T> {
-        let resp = self
-            .http
-            .post(self.url(route))
-            .header(header::AUTHORIZATION, self.auth_header_value())
             .send()
             .await
             .map_err(|e| RlyError::Daemon(format!("POST {route} failed: {e}")))?;
@@ -231,7 +267,16 @@ impl DaemonHttpClient {
     }
 
     pub async fn checkpoint(&self, req: &CheckpointApiRequest) -> Result<CheckpointApiResponse> {
-        self.post_json(ROUTE_CHECKPOINTS, req).await
+        let resp = self
+            .http
+            .post(self.url(ROUTE_CHECKPOINTS))
+            .header(header::AUTHORIZATION, self.auth_header_value())
+            .timeout(CHECKPOINT_TIMEOUT)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| RlyError::Daemon(format!("POST {ROUTE_CHECKPOINTS} failed: {e}")))?;
+        parse_json_response(resp, ROUTE_CHECKPOINTS).await
     }
 
     pub async fn rewind(&self, req: &RewindApiRequest) -> Result<RewindApiResponse> {
@@ -243,7 +288,15 @@ impl DaemonHttpClient {
     }
 
     pub async fn gate_run(&self) -> Result<GateRunOutcome> {
-        self.post_empty_for_json(ROUTE_GATE_RUN).await
+        let resp = self
+            .http
+            .post(self.url(ROUTE_GATE_RUN))
+            .header(header::AUTHORIZATION, self.auth_header_value())
+            .timeout(GATE_RUN_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| RlyError::Daemon(format!("POST {ROUTE_GATE_RUN} failed: {e}")))?;
+        parse_json_response(resp, ROUTE_GATE_RUN).await
     }
 
     pub async fn gate_status(&self) -> Result<GateStatus> {
@@ -252,6 +305,31 @@ impl DaemonHttpClient {
 
     pub async fn hook_pre_edit(&self, req: &HookPreEditRequest) -> Result<HookPreEditResponse> {
         self.post_json(ROUTE_HOOK_PRE_EDIT, req).await
+    }
+
+    /// List active soft leases (`GET /api/v1/leases`).
+    pub async fn leases(&self, query: &LeasesQuery) -> Result<LeasesResponse> {
+        self.get_json_with_query(ROUTE_LEASES, query).await
+    }
+
+    /// Re-index one workspace file now and refresh its soft leases.
+    pub async fn lease_touch(&self, req: &LeaseTouchRequest) -> Result<LeaseTouchResponse> {
+        self.post_json(ROUTE_LEASES_TOUCH, req).await
+    }
+
+    /// Release a workspace's soft leases (all of them, or those on one file).
+    pub async fn lease_release(&self, req: &LeaseReleaseRequest) -> Result<LeaseReleaseResponse> {
+        self.post_json(ROUTE_LEASES_RELEASE, req).await
+    }
+
+    /// List delivered soft-lease alerts (`GET /api/v1/alerts`).
+    pub async fn alerts(&self, query: &AlertsQuery) -> Result<Vec<SemanticAlert>> {
+        self.get_json_with_query(ROUTE_ALERTS, query).await
+    }
+
+    /// Closed-loop self-heal state per agent (`GET /api/v1/gate/heal`).
+    pub async fn gate_heal(&self) -> Result<SelfHealResponse> {
+        self.get_json(ROUTE_GATE_HEAL).await
     }
 
     pub async fn team_control(&self, req: &TeamControlRequest) -> Result<TeamControlResponse> {
@@ -417,6 +495,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_tells_live_stale_and_unresponsive_daemons_apart() {
+        let probe = |port| {
+            DaemonHttpClient::probe(sample_lock(port, "tok"), Duration::from_secs(5))
+        };
+
+        let (port, _server) = spawn_mock_http_server("200 OK", "{}".to_string()).await;
+        assert!(probe(port).await.unwrap().is_some());
+
+        let (port, _server) = spawn_mock_http_server("401 Unauthorized", "{}".to_string()).await;
+        assert!(probe(port).await.unwrap().is_none());
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert!(probe(port).await.unwrap().is_none());
+
+        // Accepts connections (kernel backlog) but never answers.
+        let hung = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lock = sample_lock(hung.local_addr().unwrap().port(), "tok");
+        let err = DaemonHttpClient::probe(lock, Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not answering"), "{err}");
+
+        let no_lock = tempdir().unwrap();
+        assert!(DaemonHttpClient::connect_if_live(no_lock.path())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn health_attaches_bearer_token_and_parses_response() {
         let body = serde_json::to_string(&HealthResponse {
             status: "ok".to_string(),
@@ -489,6 +599,105 @@ mod tests {
         assert_eq!(resp.result, Some(json!({ "status": "ok" })));
         let raw_req = server.await.unwrap();
         assert!(raw_req.starts_with("POST /rpc HTTP/1.1"));
+    }
+
+    fn sample_lease() -> rly_core::SemanticLease {
+        rly_core::SemanticLease {
+            id: "01JLEASE".to_string(),
+            workspace_id: "ws-auth".to_string(),
+            agent_id: "worker-auth".to_string(),
+            file_path: "src/auth/session.ts".to_string(),
+            symbol_name: "UserSession".to_string(),
+            symbol_kind: "interface".to_string(),
+            acquired_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn leases_sends_only_set_filters_as_query() {
+        let expected = LeasesResponse {
+            leases: vec![sample_lease()],
+        };
+        let (port, server) =
+            spawn_mock_http_server("200 OK", serde_json::to_string(&expected).unwrap()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let resp = client
+            .leases(&LeasesQuery {
+                workspace: Some("ws-auth".to_string()),
+                agent_id: None,
+                file_path: Some("src/auth/session.ts".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp, expected);
+
+        let raw_req = server.await.unwrap();
+        assert!(
+            raw_req.starts_with(
+                "GET /api/v1/leases?workspace=ws-auth&file_path=src%2Fauth%2Fsession.ts HTTP/1.1"
+            ),
+            "{raw_req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_touch_and_release_post_typed_bodies() {
+        let touched = LeaseTouchResponse {
+            leases: vec![sample_lease()],
+            alerts: Vec::new(),
+        };
+        let (port, server) =
+            spawn_mock_http_server("200 OK", serde_json::to_string(&touched).unwrap()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let resp = client
+            .lease_touch(&LeaseTouchRequest {
+                workspace: "ws-auth".to_string(),
+                file_path: "src/auth/session.ts".to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp, touched);
+        let raw_req = server.await.unwrap();
+        assert!(raw_req.starts_with("POST /api/v1/leases/touch HTTP/1.1"));
+
+        let (port, server) =
+            spawn_mock_http_server("200 OK", r#"{"released":3}"#.to_string()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let resp = client
+            .lease_release(&LeaseReleaseRequest {
+                workspace: "ws-auth".to_string(),
+                file_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.released, 3);
+        let raw_req = server.await.unwrap();
+        assert!(raw_req.starts_with("POST /api/v1/leases/release HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn alerts_and_gate_heal_hit_their_routes() {
+        let (port, server) = spawn_mock_http_server("200 OK", "[]".to_string()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let alerts = client
+            .alerts(&AlertsQuery {
+                agent_id: Some("worker-checkout".to_string()),
+                since_id: Some("01JALERT".to_string()),
+            })
+            .await
+            .unwrap();
+        assert!(alerts.is_empty());
+        let raw_req = server.await.unwrap();
+        assert!(raw_req
+            .starts_with("GET /api/v1/alerts?agent_id=worker-checkout&since_id=01JALERT HTTP/1.1"));
+
+        let body = r#"{"auto_run":true,"self_heal":true,"max_attempts":3,"agents":[]}"#;
+        let (port, server) = spawn_mock_http_server("200 OK", body.to_string()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let heal = client.gate_heal().await.unwrap();
+        assert_eq!(heal.max_attempts, 3);
+        let raw_req = server.await.unwrap();
+        assert!(raw_req.starts_with("GET /api/v1/gate/heal HTTP/1.1"));
     }
 
     #[test]

@@ -328,6 +328,8 @@ struct MockGitInner {
     /// Deterministic merge outcomes keyed by `(base, ours, theirs)`.
     /// If not explicitly registered, synthesizes `Clean { tree_sha: "merged_<ours>+<theirs>" }`.
     merge_rules: HashMap<(String, String, String), MergeTreeOutcome>,
+    /// Optional forced merge errors keyed by `theirs` tree SHA.
+    merge_errors: HashMap<String, String>,
     merge_calls: Vec<MergeCall>,
     materialize_calls: Vec<MaterializeCall>,
     commits: Vec<RecordedCommit>,
@@ -357,6 +359,7 @@ impl MockGitPlumbing {
                 refs,
                 tree_files: HashMap::new(),
                 merge_rules: HashMap::new(),
+                merge_errors: HashMap::new(),
                 merge_calls: Vec::new(),
                 materialize_calls: Vec::new(),
                 commits: Vec::new(),
@@ -382,6 +385,18 @@ impl MockGitPlumbing {
             (base.to_string(), ours.to_string(), theirs.to_string()),
             outcome,
         );
+    }
+
+    fn set_merge_error(&self, theirs: &str, message: Option<&str>) {
+        let mut g = self.inner.lock().unwrap();
+        match message {
+            Some(msg) => {
+                g.merge_errors.insert(theirs.to_string(), msg.to_string());
+            }
+            None => {
+                g.merge_errors.remove(theirs);
+            }
+        }
     }
 
     fn set_head(&self, commit_sha: &str, tree_sha: &str) {
@@ -525,6 +540,15 @@ impl GitPlumbing for MockGitPlumbing {
                 ours: ours_tree.to_string(),
                 theirs: theirs_tree.to_string(),
             });
+            if let Some(err_msg) = g.merge_errors.get(theirs_tree).cloned() {
+                drop(g);
+                self.active_merges.fetch_sub(1, Ordering::SeqCst);
+                return Err(RlyError::Git {
+                    command: "git merge-tree".to_string(),
+                    exit_code: Some(128),
+                    stderr: err_msg,
+                });
+            }
             if let Some(rule) = g
                 .merge_rules
                 .get(&(
@@ -1719,4 +1743,129 @@ fn promote_strips_refs_heads_prefix_and_sets_default_team_blueprint() {
     assert_eq!(commits[0].tree_sha, "tree_ready");
     assert!(commits[0].message.contains("Team-Blueprint: default\n"));
     assert!(commits[0].message.contains("Verified-By: shadow-gate\n"));
+}
+
+#[test]
+fn run_queue_returns_partial_outcome_on_mid_queue_error_and_errs_when_nothing_processed() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
+
+    store
+        .insert_workspace(&make_workspace("ws-a", "ws-a", "tree_head_0"))
+        .unwrap();
+    store
+        .insert_workspace(&make_workspace("ws-b", "ws-b", "tree_head_0"))
+        .unwrap();
+    store
+        .insert_workspace(&make_workspace("ws-c", "ws-c", "tree_head_0"))
+        .unwrap();
+
+    // Case 1: error on the very first candidate (nothing processed) returns Err.
+    store
+        .insert_state_node(&make_node(
+            "S_first_err",
+            "ws-a",
+            "agent-a",
+            "claude",
+            "tree_err_first",
+            vec![],
+            100,
+            true,
+            VerificationState::Unverified,
+        ))
+        .unwrap();
+    git.set_merge_error("tree_err_first", Some("transient git failure"));
+
+    let engine = ShadowGateEngine::new(
+        &repo_root,
+        store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+
+    let err = engine.run_queue().unwrap_err();
+    assert!(matches!(err, RlyError::Git { .. }));
+    // Failed-to-process candidate remains pending in the queue for the next run.
+    assert_eq!(
+        store.get_state_node("S_first_err").unwrap().unwrap().verification,
+        VerificationState::Queued
+    );
+
+    // Case 2: clear the first error, add two more candidates where the second errors mid-queue.
+    git.set_merge_error("tree_err_first", None);
+    git.add_merge_rule(
+        "tree_head_0",
+        "tree_head_0",
+        "tree_err_first",
+        MergeTreeOutcome::Conflict {
+            conflicts: vec![ConflictDetail {
+                file_path: "src/a.rs".to_string(),
+                message: "conflict".to_string(),
+                conflict_markers: None,
+            }],
+            raw_output: "CONFLICT in src/a.rs".to_string(),
+        },
+    );
+    store
+        .insert_state_node(&make_node(
+            "S_mid_err",
+            "ws-b",
+            "agent-b",
+            "claude",
+            "tree_err_mid",
+            vec![],
+            200,
+            true,
+            VerificationState::Unverified,
+        ))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S_tail",
+            "ws-c",
+            "agent-c",
+            "agy",
+            "tree_tail",
+            vec![],
+            300,
+            true,
+            VerificationState::Unverified,
+        ))
+        .unwrap();
+    git.set_merge_error("tree_err_mid", Some("mid-queue git failure"));
+
+    let partial = engine
+        .run_queue()
+        .expect("mid-queue error after processing >=1 candidate must return Ok partial outcome");
+    assert_eq!(partial.processed.len(), 1);
+    assert_eq!(partial.processed[0].state_node_id, "S_first_err");
+    assert!(matches!(
+        partial.processed[0].state,
+        VerificationState::Conflict(_)
+    ));
+
+    // Unprocessed candidates stay pending in the queue for the next run.
+    // (The mock store returns the queue in arbitrary HashMap order, so sort before comparing.)
+    let mut remaining_ids: Vec<String> = store
+        .list_ready_queue()
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    remaining_ids.sort();
+    assert_eq!(remaining_ids, vec!["S_mid_err", "S_tail"]);
+
+    // Next run once the transient error clears processes both remaining candidates cleanly.
+    git.set_merge_error("tree_err_mid", None);
+    let follow_up = engine.run_queue().unwrap();
+    let follow_up_ids: Vec<&str> = follow_up
+        .processed
+        .iter()
+        .map(|r| r.state_node_id.as_str())
+        .collect();
+    assert_eq!(follow_up_ids, vec!["S_mid_err", "S_tail"]);
+    assert!(store.list_ready_queue().unwrap().is_empty());
 }

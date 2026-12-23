@@ -1,12 +1,12 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    read_file_utf8, resolve_workspace_path, run_rly_ok, write_file_utf8, FixtureOptions, TestRepo,
+    create_stdin_recording_mock_cli, decode_mock_stdin_prompts, read_file_utf8,
+    resolve_workspace_path, run_rly_ok, write_file_utf8, FixtureOptions, TestRepo,
 };
 use reqwest::StatusCode;
 use rly_core::{
@@ -20,62 +20,6 @@ use rly_core::{
 use rly_daemon::{start_daemon, DaemonConfig};
 use rly_runtime::is_pid_alive;
 use tempfile::TempDir;
-
-fn create_mock_cli_script(dir: &Path, cli: &str, log_file: &Path) -> PathBuf {
-    let log_str = log_file.to_string_lossy();
-    #[cfg(windows)]
-    {
-        let script_path = dir.join(format!("mock_{cli}.cmd"));
-        let session_id = if cli == "claude" {
-            "sess_mock_claude_01"
-        } else {
-            "conv_mock_agy_01"
-        };
-        let model = if cli == "claude" {
-            "sonnet"
-        } else {
-            "gemini-4-neon-high"
-        };
-        let content = format!(
-            "@echo off\r\n\
-             echo INVOCATION ARGS: %* >> \"{log_str}\"\r\n\
-             echo {{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{session_id}\",\"model\":\"{model}\"}}\r\n\
-             echo {{\"type\":\"assistant\",\"text\":\"Mock {cli} turn started\"}}\r\n\
-             echo {{\"type\":\"result\",\"session_id\":\"{session_id}\",\"result\":\"Mock {cli} turn complete\",\"is_error\":false,\"total_cost_usd\":0.01,\"usage\":{{\"input_tokens\":500,\"output_tokens\":100}}}}\r\n\
-             ping -n 30 127.0.0.1 > nul\r\n"
-        );
-        fs::write(&script_path, content).expect("write Windows mock .cmd script");
-        script_path
-    }
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let script_path = dir.join(format!("mock_{cli}.sh"));
-        let session_id = if cli == "claude" {
-            "sess_mock_claude_01"
-        } else {
-            "conv_mock_agy_01"
-        };
-        let model = if cli == "claude" {
-            "sonnet"
-        } else {
-            "gemini-4-neon-high"
-        };
-        let content = format!(
-            "#!/usr/bin/env sh\n\
-             printf 'INVOCATION ARGS: %s\\n' \"$*\" >> \"{log_str}\"\n\
-             echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{session_id}\",\"model\":\"{model}\"}}'\n\
-             echo '{{\"type\":\"assistant\",\"text\":\"Mock {cli} turn started\"}}'\n\
-             echo '{{\"type\":\"result\",\"session_id\":\"{session_id}\",\"result\":\"Mock {cli} turn complete\",\"is_error\":false,\"total_cost_usd\":0.01,\"usage\":{{\"input_tokens\":500,\"output_tokens\":100}}}}'\n\
-             sleep 30\n"
-        );
-        fs::write(&script_path, content).expect("write Unix mock .sh script");
-        let mut perms = fs::metadata(&script_path).expect("metadata").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script_path, perms).expect("chmod +x");
-        script_path
-    }
-}
 
 fn build_cross_vendor_blueprint(name: &str, mode: GovernanceMode) -> TeamBlueprint {
     TeamBlueprint {
@@ -119,19 +63,18 @@ fn build_cross_vendor_blueprint(name: &str, mode: GovernanceMode) -> TeamBluepri
     }
 }
 
-fn wait_for_log_contains(log_path: &Path, needle: &str, timeout: Duration) -> String {
+fn wait_for_stdin_prompt_contains(stdin_log: &Path, needle: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(contents) = fs::read_to_string(log_path) {
-            if contents.contains(needle) {
-                return contents;
-            }
+        let prompts = decode_mock_stdin_prompts(stdin_log);
+        if let Some(found) = prompts.into_iter().find(|p| p.contains(needle)) {
+            return found;
         }
         if Instant::now() >= deadline {
-            let current = fs::read_to_string(log_path).unwrap_or_default();
+            let seen = decode_mock_stdin_prompts(stdin_log);
             panic!(
-                "timed out waiting for `{needle}` in {}; current contents:\n{current}",
-                log_path.display()
+                "timed out waiting for `{needle}` in stdin prompts at {}; seen:\n{seen:#?}",
+                stdin_log.display()
             );
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -148,9 +91,23 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
 
     let mock_dir = TempDir::new().expect("mock scripts dir");
     let claude_log = mock_dir.path().join("claude_invocations.log");
+    let claude_stdin = mock_dir.path().join("claude_stdin.log");
     let agy_log = mock_dir.path().join("agy_invocations.log");
-    let mock_claude = create_mock_cli_script(mock_dir.path(), "claude", &claude_log);
-    let mock_agy = create_mock_cli_script(mock_dir.path(), "agy", &agy_log);
+    let agy_stdin = mock_dir.path().join("agy_stdin.log");
+    let mock_claude = create_stdin_recording_mock_cli(
+        mock_dir.path(),
+        "s2_claude",
+        "claude",
+        &claude_log,
+        &claude_stdin,
+    );
+    let mock_agy = create_stdin_recording_mock_cli(
+        mock_dir.path(),
+        "s2_agy",
+        "agy",
+        &agy_log,
+        &agy_stdin,
+    );
 
     let mut cfg = DaemonConfig::new(&repo.root);
     cfg.port = 0;
@@ -366,11 +323,13 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
         escalation.brief.id
     );
 
-    // Verify respawned agy process received HandoffBrief + #team-decisions in its fresh context
-    let agy_args_log = wait_for_log_contains(&agy_log, "RELAY HANDOFF BRIEF", Duration::from_secs(5));
+    // Verify respawned agy process received HandoffBrief + #team-decisions in its first user turn
+    // on stdin (agy folds append_system_prompt into the first user turn using `event: "user"`).
+    let agy_prompt =
+        wait_for_stdin_prompt_contains(&agy_stdin, "RELAY HANDOFF BRIEF", Duration::from_secs(5));
     assert!(
-        agy_args_log.contains(invariant) || agy_args_log.contains("DECISION-01"),
-        "respawned agy process must receive #team-decisions in its context:\n{agy_args_log}"
+        agy_prompt.contains(invariant) || agy_prompt.contains("DECISION-01"),
+        "respawned agy process must receive #team-decisions in its folded first turn:\n{agy_prompt}"
     );
 
     // 6. Clean daemon shutdown reaps all spawned processes and removes .relay/daemon.json
@@ -409,9 +368,23 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
 
     let mock_dir = TempDir::new().expect("mock scripts dir");
     let claude_log = mock_dir.path().join("claude_sup.log");
+    let claude_stdin = mock_dir.path().join("claude_sup_stdin.log");
     let agy_log = mock_dir.path().join("agy_sup.log");
-    let mock_claude = create_mock_cli_script(mock_dir.path(), "claude", &claude_log);
-    let mock_agy = create_mock_cli_script(mock_dir.path(), "agy", &agy_log);
+    let agy_stdin = mock_dir.path().join("agy_sup_stdin.log");
+    let mock_claude = create_stdin_recording_mock_cli(
+        mock_dir.path(),
+        "s2_sup_claude",
+        "claude",
+        &claude_log,
+        &claude_stdin,
+    );
+    let mock_agy = create_stdin_recording_mock_cli(
+        mock_dir.path(),
+        "s2_sup_agy",
+        "agy",
+        &agy_log,
+        &agy_stdin,
+    );
 
     let mut cfg = DaemonConfig::new(&repo.root);
     cfg.port = 0;

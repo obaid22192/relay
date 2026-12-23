@@ -1,11 +1,16 @@
 pub mod auth;
 pub mod bus;
+pub mod leases;
 pub mod lock;
 pub mod routes;
+pub mod selfheal;
 pub mod server;
 pub mod state;
 pub mod telemetry;
+pub mod watcher;
 
+#[cfg(test)]
+mod slice3_tests;
 #[cfg(test)]
 mod tests;
 
@@ -53,6 +58,8 @@ pub struct DaemonHandle {
     state: Arc<DaemonState>,
     server_task: Option<JoinHandle<()>>,
     listener_task: Option<JoinHandle<()>>,
+    watcher_task: Option<JoinHandle<()>>,
+    gate_task: Option<JoinHandle<()>>,
 }
 
 impl DaemonHandle {
@@ -81,6 +88,13 @@ impl DaemonHandle {
         if let Some(handle) = self.listener_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
+        if let Some(handle) = self.watcher_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+        // Let a short verification finish and record its result; a long one is not waited for.
+        if let Some(handle) = self.gate_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        }
 
         let lock_res = lock::remove_lock_file(&self.state.repo_root, Some(self.lock_info.pid));
 
@@ -91,7 +105,8 @@ impl DaemonHandle {
 }
 
 /// Start `rlyd` in the background, bind strictly to `127.0.0.1:<port>` (recording the actual
-/// bound port when `port == 0`), write `.relay/daemon.json`, and spawn the telemetry listener.
+/// bound port when `port == 0`), write `.relay/daemon.json`, and spawn the telemetry listener,
+/// workspace watcher, and automatic gate worker.
 pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
     start_daemon_inner(config, None).await
 }
@@ -151,6 +166,8 @@ pub(crate) async fn start_daemon_inner(
     ));
 
     let listener_task = telemetry::spawn_stream_listener(Arc::clone(&state));
+    let watcher_task = watcher::spawn_workspace_watcher(Arc::clone(&state));
+    let gate_task = selfheal::spawn_gate_worker(Arc::clone(&state));
     let router = server::build_router(Arc::clone(&state));
     let server_task = tokio::spawn(async move {
         if let Err(err) = server::serve_until_shutdown(listener, router, shutdown_rx).await {
@@ -163,6 +180,8 @@ pub(crate) async fn start_daemon_inner(
         state,
         server_task: Some(server_task),
         listener_task: Some(listener_task),
+        watcher_task,
+        gate_task: Some(gate_task),
     };
 
     if let Some(team_name) = config.team {

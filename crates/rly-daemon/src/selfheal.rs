@@ -1,0 +1,547 @@
+//! Automated Shadow Gate runs and the closed self-heal loop:
+//!
+//! ready checkpoint → gate run → diagnostics routed to the offending worker (`dm:<agent>`,
+//! `#gate-events`, live prompt) → worker fixes and re-checkpoints (or `rlyd` does it when the
+//! worker's turn ends) → … → green, or escalation to the Lead after `max_self_heal_attempts`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rly_core::{
+    format_self_heal_prompt, load_team_blueprint, now_ms, AgentRole, AgentStatus, BusSendRequest,
+    CheckpointApiRequest, DaemonEvent, GateCandidateResult, GateDiagnostic, GateRunOutcome, Result,
+    RlyError, RuntimeAgentInfo, SelfHealPhase, SelfHealResponse, SelfHealStatus, ShadowGate,
+    VerificationReport, VerificationState, CHANNEL_GATE_EVENTS,
+};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::bus;
+use crate::leases;
+use crate::state::DaemonState;
+
+/// `from_agent` of self-heal bus messages.
+pub const SELF_HEAL_AGENT: &str = "self-heal";
+/// Tag opening every self-heal message on `#gate-events` (the gate engine posts its own).
+pub const SELF_HEAL_TAG: &str = "SELF-HEAL:";
+
+/// An agent that stopped reading stdin must not stall the gate.
+const PROMPT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Automatic retries when the gate itself errors (e.g. a transiently locked shadow workspace).
+const MAX_AUTO_RUN_RETRIES: u32 = 3;
+const AUTO_RUN_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// A self-heal prompt handed to a live agent whose fix has not been checkpointed yet.
+#[derive(Debug, Clone)]
+pub struct OpenPrompt {
+    pub agent_id: String,
+    pub failed_state_id: String,
+    pub attempt: u32,
+    pub max_attempts: u32,
+}
+
+/// Background worker running the Shadow Queue whenever `DaemonState::checkpoint` signals
+/// `gate_trigger`. `Notify` holds at most one permit, so any number of requests arriving during
+/// a run collapse into exactly one follow-up run.
+pub fn spawn_gate_worker(state: Arc<DaemonState>) -> JoinHandle<()> {
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        let mut retries = 0;
+        while !state.is_shutting_down() {
+            tokio::select! {
+                _ = shutdown_rx.changed() => continue,
+                _ = state.gate_trigger.notified() => {}
+            }
+
+            let Err(err) = run_gate(&state).await else {
+                retries = 0;
+                continue;
+            };
+            warn!(error = %err, retries, "automatic Shadow Gate run failed");
+            if retries < MAX_AUTO_RUN_RETRIES {
+                retries += 1;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {}
+                    _ = tokio::time::sleep(AUTO_RUN_RETRY_DELAY * retries) => {
+                        state.gate_trigger.notify_one();
+                    }
+                }
+            } else {
+                retries = 0;
+                post(
+                    &state,
+                    CHANNEL_GATE_EVENTS,
+                    None,
+                    format!(
+                        "{SELF_HEAL_TAG} automatic Shadow Gate run could not complete: {err}. \
+                         Queued checkpoints stay queued until the next ready checkpoint or \
+                         `rly gate run`."
+                    ),
+                );
+            }
+        }
+        debug!("gate worker shut down");
+    })
+}
+
+/// Run the Shadow Queue once (runs are serialized) and post-process its outcome.
+///
+/// The work is detached from the caller: a client that disconnects mid-run must not leave a
+/// finished run without its diagnostics routed.
+pub async fn run_gate(state: &Arc<DaemonState>) -> Result<GateRunOutcome> {
+    let state = Arc::clone(state);
+    let run = tokio::spawn(async move {
+        let _serial = state.gate_run_lock.lock().await;
+        let outcome = state.blocking(|state| state.gate.run_queue()).await?;
+
+        state.broadcast(DaemonEvent::GateUpdate {
+            outcome: outcome.clone(),
+        });
+        // Counters first: the worker's reaction to a routed prompt evaluates its handoff policy.
+        update_failure_counters(&state, &outcome).await;
+        post_process(&state, &outcome).await;
+
+        // A run that hits an error after its first result returns early with what it has. Go on
+        // with the rest; a run without any result reports the error itself.
+        if state.config.gate.auto_run
+            && !outcome.processed.is_empty()
+            && !state.store.list_ready_queue()?.is_empty()
+        {
+            state.gate_trigger.notify_one();
+        }
+        Ok(outcome)
+    });
+    run.await
+        .map_err(|err| RlyError::Daemon(format!("gate run task failed: {err}")))?
+}
+
+async fn update_failure_counters(state: &DaemonState, outcome: &GateRunOutcome) {
+    let mut telemetry = state.telemetry.write().await;
+    for candidate in &outcome.processed {
+        let Some(tel) = telemetry.get_mut(&candidate.agent_id) else {
+            continue;
+        };
+        match candidate.state {
+            VerificationState::Integrated(_) => tel.consecutive_gate_failures = 0,
+            VerificationState::Failed(_) | VerificationState::Conflict(_) => {
+                tel.consecutive_gate_failures = tel.consecutive_gate_failures.saturating_add(1);
+            }
+            VerificationState::Unverified | VerificationState::Queued => {}
+        }
+        tel.updated_at_ms = now_ms();
+    }
+}
+
+async fn post_process(state: &Arc<DaemonState>, outcome: &GateRunOutcome) {
+    for (index, candidate) in outcome.processed.iter().enumerate() {
+        match &candidate.state {
+            VerificationState::Integrated(_) => on_integrated(state, candidate).await,
+            VerificationState::Failed(report) | VerificationState::Conflict(report) => {
+                if state.config.gate.self_heal {
+                    // The same run already judged a newer checkpoint of this workspace: its own
+                    // result decides what the worker is prompted with.
+                    let superseded = outcome.processed[index + 1..]
+                        .iter()
+                        .any(|later| later.workspace_id == candidate.workspace_id);
+                    on_rejected(state, candidate, report, superseded).await;
+                }
+            }
+            VerificationState::Unverified | VerificationState::Queued => {}
+        }
+    }
+}
+
+async fn on_integrated(state: &Arc<DaemonState>, candidate: &GateCandidateResult) {
+    let workspace_id = candidate.workspace_id.clone();
+    if let Err(err) = state
+        .blocking(move |state| leases::release_integrated(state, &workspace_id))
+        .await
+    {
+        warn!(workspace = %candidate.workspace_id, error = %err, "failed to release leases");
+    }
+    state
+        .open_prompts
+        .write()
+        .await
+        .remove(&candidate.workspace_id);
+
+    let Some(mut status) = current_status(state, &candidate.workspace_id).await else {
+        return;
+    };
+    if status.phase == SelfHealPhase::Healed {
+        return;
+    }
+
+    post(
+        state,
+        CHANNEL_GATE_EVENTS,
+        Some(&candidate.state_node_id),
+        format!(
+            "{SELF_HEAL_TAG} HEALED: `{}` (workspace `{}`) is green again: checkpoint {} is \
+             VERIFIED_INTEGRATED after {} failed attempt(s).",
+            candidate.agent_id, candidate.workspace_id, candidate.state_node_id, status.attempts
+        ),
+    );
+    status.agent_id = candidate.agent_id.clone();
+    status.phase = SelfHealPhase::Healed;
+    status.attempts = 0;
+    status.healed_state_id = Some(candidate.state_node_id.clone());
+    status.updated_at_ms = now_ms();
+    record(state, status).await;
+}
+
+async fn on_rejected(
+    state: &Arc<DaemonState>,
+    candidate: &GateCandidateResult,
+    report: &VerificationReport,
+    superseded: bool,
+) {
+    let max_attempts = state.config.gate.max_self_heal_attempts;
+    let diagnostic = GateDiagnostic::from_report(
+        &candidate.state_node_id,
+        &candidate.workspace_id,
+        &candidate.agent_id,
+        candidate.state.status_label(),
+        report,
+    );
+
+    let streak = current_status(state, &candidate.workspace_id)
+        .await
+        .filter(|s| s.phase != SelfHealPhase::Healed);
+    let already_escalated = streak
+        .as_ref()
+        .is_some_and(|s| s.phase == SelfHealPhase::Exhausted);
+    let attempts = streak.map_or(0, |s| s.attempts).saturating_add(1);
+    // Whatever the previous prompt led to has now been judged.
+    state
+        .open_prompts
+        .write()
+        .await
+        .remove(&candidate.workspace_id);
+
+    let mut prompt_delivered = false;
+    let phase = if attempts <= max_attempts {
+        let prompt = format_self_heal_prompt(&diagnostic, attempts, max_attempts);
+        if !superseded {
+            prompt_delivered =
+                deliver_prompt(state, &diagnostic, attempts, max_attempts, &prompt).await;
+        }
+        post(
+            state,
+            &direct_channel(&candidate.agent_id),
+            Some(&candidate.state_node_id),
+            prompt,
+        );
+        post(
+            state,
+            CHANNEL_GATE_EVENTS,
+            Some(&candidate.state_node_id),
+            format!(
+                "{SELF_HEAL_TAG} routed {} diagnostics of checkpoint {} (workspace `{}`) to `{}` \
+                 (attempt {attempts}/{max_attempts}, {}).",
+                diagnostic.status,
+                candidate.state_node_id,
+                candidate.workspace_id,
+                candidate.agent_id,
+                if prompt_delivered {
+                    "prompted live agent"
+                } else {
+                    "DM only"
+                }
+            ),
+        );
+        SelfHealPhase::AwaitingFix
+    } else {
+        if !already_escalated {
+            escalate(state, &diagnostic, max_attempts).await;
+        }
+        SelfHealPhase::Exhausted
+    };
+
+    // Recorded last: whoever observes the new phase can rely on its messages being on the bus.
+    record(
+        state,
+        SelfHealStatus {
+            agent_id: candidate.agent_id.clone(),
+            workspace_id: candidate.workspace_id.clone(),
+            phase,
+            attempts,
+            max_attempts,
+            last_failed_state_id: Some(candidate.state_node_id.clone()),
+            last_diagnostic: Some(diagnostic),
+            healed_state_id: None,
+            prompt_delivered,
+            updated_at_ms: now_ms(),
+        },
+    )
+    .await;
+}
+
+/// The loop stops prompting the worker; the Lead decides what happens next.
+async fn escalate(state: &Arc<DaemonState>, diagnostic: &GateDiagnostic, max_attempts: u32) {
+    let headline = format!(
+        "{SELF_HEAL_TAG} EXHAUSTED: `{}` (workspace `{}`) is still failing the Shadow Gate after \
+         {max_attempts} self-heal attempt(s); automatic prompting stopped.",
+        diagnostic.agent_id, diagnostic.workspace_id
+    );
+    let state_id = Some(diagnostic.state_node_id.as_str());
+
+    if let Some(lead) = lead_agent(state).await {
+        let mut body = format!(
+            "{headline}\nLast checkpoint: {} [{}]\nVerification command: `{}` (exit code {})\n\
+             Summary: {}\n",
+            diagnostic.state_node_id,
+            diagnostic.status,
+            diagnostic.command,
+            diagnostic.exit_code,
+            diagnostic.summary
+        );
+        if !diagnostic.excerpt.trim().is_empty() {
+            body.push_str(&format!(
+                "Diagnostics:\n{}\n",
+                diagnostic.excerpt.trim_end()
+            ));
+        }
+        body.push_str(
+            "Intervene: advise the worker, escalate its compute (rly_team_control), or reassign \
+             the task.",
+        );
+        post(state, &direct_channel(&lead), state_id, body);
+    }
+    post(state, CHANNEL_GATE_EVENTS, state_id, headline);
+}
+
+/// Lead of the active team, else any live Lead agent spawned ad hoc.
+async fn lead_agent(state: &DaemonState) -> Option<String> {
+    let team = state.active_team.read().await.clone();
+    if let Some(name) = team {
+        match load_team_blueprint(&state.repo_root, &name) {
+            Ok(blueprint) => {
+                if let Some(lead) = blueprint.agents.iter().find(|a| a.role == AgentRole::Lead) {
+                    return Some(lead.name.clone());
+                }
+            }
+            Err(err) => warn!(team = %name, error = %err, "cannot resolve the active team's lead"),
+        }
+    }
+    state
+        .runtime
+        .list_agents()
+        .await
+        .into_iter()
+        .find(|a| a.role == AgentRole::Lead && is_live(a))
+        .map(|a| a.agent_id)
+}
+
+/// Close the loop for agents that cannot checkpoint themselves (no Relay MCP tools, sandboxed
+/// shell): when `agent_id` successfully ends a turn while a self-heal prompt is open, submit its
+/// workspace to the gate.
+///
+/// A turn that left the rejected tree unchanged keeps the prompt open for the next one. If the
+/// agent submitted a checkpoint itself, that one decides how the loop continues.
+pub async fn checkpoint_finished_turn(state: &Arc<DaemonState>, agent_id: &str) {
+    let open: Vec<(String, OpenPrompt)> = state
+        .open_prompts
+        .read()
+        .await
+        .iter()
+        .filter(|(_, prompt)| prompt.agent_id == agent_id)
+        .map(|(workspace_id, prompt)| (workspace_id.clone(), prompt.clone()))
+        .collect();
+
+    for (workspace_id, prompt) in open {
+        let attempt = format!("{}/{}", prompt.attempt, prompt.max_attempts);
+        let failed_state_id = prompt.failed_state_id.clone();
+        let req = CheckpointApiRequest {
+            workspace: workspace_id.clone(),
+            summary: format!("self-heal fix (attempt {attempt}), auto-checkpointed by rlyd"),
+            ready_for_gate: true,
+            agent_id: Some(agent_id.to_string()),
+            compute: None,
+        };
+        let recorded = state
+            .blocking(move |state| state.checkpoint_fix(req, &failed_state_id))
+            .await;
+        match recorded {
+            Ok(Some(node)) => {
+                close_prompt(state, &workspace_id, &prompt.failed_state_id).await;
+                post(
+                    state,
+                    CHANNEL_GATE_EVENTS,
+                    Some(&node.id),
+                    format!(
+                        "{SELF_HEAL_TAG} `{agent_id}` finished its turn; rlyd auto-checkpointed \
+                         workspace `{workspace_id}` as {} for the Shadow Gate (attempt {attempt}).",
+                        node.id
+                    ),
+                );
+            }
+            Ok(None) => debug!(agent_id, workspace_id, "turn left nothing new to verify"),
+            Err(err) => warn!(
+                agent_id,
+                workspace_id,
+                error = %err,
+                "self-heal auto-checkpoint failed"
+            ),
+        }
+    }
+}
+
+/// Close the prompt for `failed_state_id`, unless a newer one took its place.
+async fn close_prompt(state: &DaemonState, workspace_id: &str, failed_state_id: &str) {
+    let mut open = state.open_prompts.write().await;
+    if open
+        .get(workspace_id)
+        .is_some_and(|p| p.failed_state_id == failed_state_id)
+    {
+        open.remove(workspace_id);
+    }
+}
+
+/// A handoff replaces the agent's process, and with it the prompt it was working on: hand the
+/// open diagnostic to the respawned agent so the loop does not stall. Nothing to do when a fix is
+/// already waiting for its verdict.
+pub async fn redeliver_after_handoff(state: &DaemonState, agent_id: &str) {
+    let open = state
+        .self_heal
+        .read()
+        .await
+        .values()
+        .find(|s| s.agent_id == agent_id && s.phase == SelfHealPhase::AwaitingFix)
+        .cloned();
+    let Some(mut status) = open else {
+        return;
+    };
+    let Some(diagnostic) = &status.last_diagnostic else {
+        return;
+    };
+    let fix_submitted = state
+        .has_ready_checkpoint_after(&status.workspace_id, &diagnostic.state_node_id)
+        .unwrap_or_else(|err| {
+            warn!(agent_id, error = %err, "cannot check for a submitted fix");
+            false
+        });
+    if fix_submitted {
+        return;
+    }
+    let (attempts, max_attempts) = (status.attempts, status.max_attempts);
+    let prompt = format_self_heal_prompt(diagnostic, attempts, max_attempts);
+    let delivered = deliver_prompt(state, diagnostic, attempts, max_attempts, &prompt).await;
+
+    // A gate run may have moved the loop on while the prompt was being written.
+    let superseded = current_status(state, &status.workspace_id)
+        .await
+        .is_none_or(|now| now != status);
+    if !superseded {
+        status.prompt_delivered = delivered;
+        status.updated_at_ms = now_ms();
+        record(state, status).await;
+    }
+}
+
+pub async fn status(state: &DaemonState) -> SelfHealResponse {
+    let gate = &state.config.gate;
+    SelfHealResponse {
+        auto_run: gate.auto_run,
+        self_heal: gate.self_heal,
+        max_attempts: gate.max_self_heal_attempts,
+        agents: state.self_heal.read().await.values().cloned().collect(),
+    }
+}
+
+async fn current_status(state: &DaemonState, workspace_id: &str) -> Option<SelfHealStatus> {
+    state.self_heal.read().await.get(workspace_id).cloned()
+}
+
+async fn record(state: &DaemonState, status: SelfHealStatus) {
+    info!(
+        agent_id = %status.agent_id,
+        workspace = %status.workspace_id,
+        phase = status.phase.as_str(),
+        attempts = status.attempts,
+        "self-heal state changed"
+    );
+    state
+        .self_heal
+        .write()
+        .await
+        .insert(status.workspace_id.clone(), status.clone());
+    state.broadcast(DaemonEvent::SelfHeal { status });
+}
+
+fn direct_channel(agent_id: &str) -> String {
+    format!("dm:{agent_id}")
+}
+
+/// Bus trouble must never abort gate post-processing.
+fn post(state: &DaemonState, channel: &str, state_node_id: Option<&str>, body: String) {
+    let sent = bus::post_message(
+        state,
+        BusSendRequest {
+            channel: channel.to_string(),
+            body,
+            from_agent: Some(SELF_HEAL_AGENT.to_string()),
+            state_node_id: state_node_id.map(str::to_string),
+            pinned: false,
+        },
+    );
+    if let Err(err) = sent {
+        warn!(channel, error = %err, "failed to post self-heal message");
+    }
+}
+
+/// `Failed` covers an errored turn of a process that is still running, so liveness is the pid.
+fn is_live(agent: &RuntimeAgentInfo) -> bool {
+    agent.pid.is_some() && agent.status != AgentStatus::Stopped
+}
+
+/// Best-effort delivery to a live agent's stdin; the DM is the durable copy.
+async fn deliver_prompt(
+    state: &DaemonState,
+    diagnostic: &GateDiagnostic,
+    attempt: u32,
+    max_attempts: u32,
+    prompt: &str,
+) -> bool {
+    let agent_id = diagnostic.agent_id.as_str();
+    let workspace_id = diagnostic.workspace_id.as_str();
+    let failed_state_id = diagnostic.state_node_id.as_str();
+    match state.runtime.get_agent(agent_id).await {
+        Some(agent) if is_live(&agent) => {}
+        _ => {
+            close_prompt(state, workspace_id, failed_state_id).await;
+            return false;
+        }
+    }
+
+    // Opened before the write, so that not even an instant answer can be missed.
+    state.open_prompts.write().await.insert(
+        workspace_id.to_string(),
+        OpenPrompt {
+            agent_id: agent_id.to_string(),
+            failed_state_id: failed_state_id.to_string(),
+            attempt,
+            max_attempts,
+        },
+    );
+
+    // Spawned so that giving up on the wait cannot cut an NDJSON line in half.
+    let runtime = state.runtime.clone();
+    let (agent, text) = (agent_id.to_string(), prompt.to_string());
+    let write = tokio::spawn(async move { runtime.send_prompt(&agent, &text).await });
+    match tokio::time::timeout(PROMPT_DELIVERY_TIMEOUT, write).await {
+        Ok(Ok(Ok(()))) => return true,
+        Ok(Ok(Err(err))) => debug!(agent_id, error = %err, "self-heal prompt not delivered"),
+        Ok(Err(err)) => warn!(agent_id, error = %err, "self-heal prompt task failed"),
+        Err(_) => {
+            // Stays open: the write completes once the agent reads its input again.
+            warn!(
+                agent_id,
+                "agent is not reading stdin; self-heal prompt left pending"
+            );
+            return false;
+        }
+    }
+    close_prompt(state, workspace_id, failed_state_id).await;
+    false
+}

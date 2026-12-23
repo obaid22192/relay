@@ -9,7 +9,7 @@ mod tests;
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -191,6 +191,185 @@ impl ShadowGateEngine {
         };
         self.store.record_verification_run(&run)
     }
+    fn process_queue_candidate(
+        &self,
+        candidate: StateNode,
+        shadow_path: &Path,
+        shadow_main: &mut String,
+    ) -> Result<GateCandidateResult> {
+        if matches!(candidate.verification, VerificationState::Unverified) {
+            self.store
+                .update_state_verification(&candidate.id, &VerificationState::Queued)?;
+        }
+
+        let base_tree = self.compute_merge_base(&candidate)?;
+        let merge_start = Instant::now();
+        let merge_outcome =
+            self.git
+                .merge_trees_in_memory(&base_tree, shadow_main, &candidate.git_tree_sha)?;
+        let merge_duration_ms = merge_start.elapsed().as_millis() as u64;
+
+        match merge_outcome {
+            MergeTreeOutcome::Conflict {
+                conflicts,
+                raw_output,
+            } => {
+                let summary = format_conflict_summary(&candidate, &conflicts);
+                let report = VerificationReport {
+                    command: "git merge-tree".to_string(),
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: raw_output.clone(),
+                    duration_ms: merge_duration_ms,
+                    blamed_workspace_id: Some(candidate.workspace_id.clone()),
+                    blamed_state_id: Some(candidate.id.clone()),
+                    conflicts: conflicts.clone(),
+                    summary: summary.clone(),
+                };
+                let state = VerificationState::Conflict(report.clone());
+                self.store.update_state_verification(&candidate.id, &state)?;
+                self.record_run(&candidate, &base_tree, None, &state, report)?;
+                self.post_gate_event(
+                    &candidate.id,
+                    format_conflict_event(&candidate, &summary, &conflicts, &raw_output),
+                )?;
+
+                Ok(GateCandidateResult {
+                    state_node_id: candidate.id,
+                    workspace_id: candidate.workspace_id,
+                    agent_id: candidate.agent_id,
+                    state,
+                    shadow_tree_sha: None,
+                })
+            }
+
+            MergeTreeOutcome::Clean {
+                tree_sha: merged_tree_sha,
+            } => {
+                self.git
+                    .materialize_tree(SHADOW_INDEX_ID, shadow_path, &merged_tree_sha)?;
+                if let Err(err) =
+                    workspace::apply_workspace_extras(&self.repo_root, shadow_path, &self.config)
+                {
+                    let _ =
+                        self.git
+                            .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main);
+                    return Err(err);
+                }
+
+                let exec = match runner::run_verification_command(
+                    shadow_path,
+                    &self.config.verification.command,
+                    self.config.verification.timeout_secs,
+                    &self.config.workspace.shared_cache_env,
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ =
+                            self.git
+                                .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main);
+                        return Err(err);
+                    }
+                };
+
+                if exec.exit_code == 0 {
+                    self.git.update_ref(SHADOW_MAIN_REF, &merged_tree_sha)?;
+                    *shadow_main = merged_tree_sha.clone();
+
+                    let summary = format!(
+                        "VERIFIED_INTEGRATED: workspace `{}` (state {}, agent `{}`) passed in {}ms; shadow-main advanced to {}",
+                        candidate.workspace_id,
+                        candidate.id,
+                        candidate.agent_id,
+                        exec.duration_ms,
+                        merged_tree_sha
+                    );
+                    let report = VerificationReport {
+                        command: self.config.verification.command.clone(),
+                        exit_code: exec.exit_code,
+                        stdout: exec.stdout,
+                        stderr: exec.stderr,
+                        duration_ms: exec.duration_ms,
+                        blamed_workspace_id: None,
+                        blamed_state_id: None,
+                        conflicts: Vec::new(),
+                        summary: summary.clone(),
+                    };
+                    let state = VerificationState::Integrated(report.clone());
+                    self.store.update_state_verification(&candidate.id, &state)?;
+                    self.record_run(
+                        &candidate,
+                        &base_tree,
+                        Some(merged_tree_sha.clone()),
+                        &state,
+                        report,
+                    )?;
+                    self.post_gate_event(&candidate.id, summary)?;
+
+                    Ok(GateCandidateResult {
+                        state_node_id: candidate.id,
+                        workspace_id: candidate.workspace_id,
+                        agent_id: candidate.agent_id,
+                        state,
+                        shadow_tree_sha: Some(merged_tree_sha),
+                    })
+                } else {
+                    let summary = format!(
+                        "FAILED: workspace `{}` (state {}, agent `{}`) broke verification (exit {}) in {}ms",
+                        candidate.workspace_id,
+                        candidate.id,
+                        candidate.agent_id,
+                        exec.exit_code,
+                        exec.duration_ms
+                    );
+                    let report = VerificationReport {
+                        command: self.config.verification.command.clone(),
+                        exit_code: exec.exit_code,
+                        stdout: exec.stdout.clone(),
+                        stderr: exec.stderr.clone(),
+                        duration_ms: exec.duration_ms,
+                        blamed_workspace_id: Some(candidate.workspace_id.clone()),
+                        blamed_state_id: Some(candidate.id.clone()),
+                        conflicts: Vec::new(),
+                        summary: summary.clone(),
+                    };
+                    let state = VerificationState::Failed(report.clone());
+                    self.store.update_state_verification(&candidate.id, &state)?;
+                    self.record_run(
+                        &candidate,
+                        &base_tree,
+                        Some(merged_tree_sha),
+                        &state,
+                        report,
+                    )?;
+                    self.post_gate_event(
+                        &candidate.id,
+                        format_failure_event(
+                            &candidate,
+                            &summary,
+                            &self.config.verification.command,
+                            exec.exit_code,
+                            &exec.stdout,
+                            &exec.stderr,
+                        ),
+                    )?;
+
+                    // Restore `.relay/shadow/` back to the last green `shadow_main` tree,
+                    // leaving `refs/relay/shadow/main` untouched.
+                    self.git
+                        .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main)?;
+
+                    Ok(GateCandidateResult {
+                        state_node_id: candidate.id,
+                        workspace_id: candidate.workspace_id,
+                        agent_id: candidate.agent_id,
+                        state,
+                        shadow_tree_sha: None,
+                    })
+                }
+            }
+        }
+    }
 }
 
 impl ShadowGate for ShadowGateEngine {
@@ -249,171 +428,13 @@ impl ShadowGate for ShadowGateEngine {
         let mut processed = Vec::with_capacity(queue.len());
 
         for candidate in queue {
-            if matches!(candidate.verification, VerificationState::Unverified) {
-                self.store
-                    .update_state_verification(&candidate.id, &VerificationState::Queued)?;
-            }
-
-            let base_tree = self.compute_merge_base(&candidate)?;
-            let merge_start = Instant::now();
-            let merge_outcome =
-                self.git
-                    .merge_trees_in_memory(&base_tree, &shadow_main, &candidate.git_tree_sha)?;
-            let merge_duration_ms = merge_start.elapsed().as_millis() as u64;
-
-            match merge_outcome {
-                MergeTreeOutcome::Conflict {
-                    conflicts,
-                    raw_output,
-                } => {
-                    let summary = format_conflict_summary(&candidate, &conflicts);
-                    let report = VerificationReport {
-                        command: "git merge-tree".to_string(),
-                        exit_code: 1,
-                        stdout: String::new(),
-                        stderr: raw_output.clone(),
-                        duration_ms: merge_duration_ms,
-                        blamed_workspace_id: Some(candidate.workspace_id.clone()),
-                        blamed_state_id: Some(candidate.id.clone()),
-                        conflicts: conflicts.clone(),
-                        summary: summary.clone(),
-                    };
-                    let state = VerificationState::Conflict(report.clone());
-                    self.store.update_state_verification(&candidate.id, &state)?;
-                    self.record_run(&candidate, &base_tree, None, &state, report)?;
-                    self.post_gate_event(
-                        &candidate.id,
-                        format_conflict_event(&candidate, &summary, &conflicts, &raw_output),
-                    )?;
-
-                    processed.push(GateCandidateResult {
-                        state_node_id: candidate.id,
-                        workspace_id: candidate.workspace_id,
-                        agent_id: candidate.agent_id,
-                        state,
-                        shadow_tree_sha: None,
-                    });
-                }
-
-                MergeTreeOutcome::Clean {
-                    tree_sha: merged_tree_sha,
-                } => {
-                    self.git
-                        .materialize_tree(SHADOW_INDEX_ID, &shadow_path, &merged_tree_sha)?;
-                    workspace::apply_workspace_extras(&self.repo_root, &shadow_path, &self.config)?;
-
-                    let exec = match runner::run_verification_command(
-                        &shadow_path,
-                        &self.config.verification.command,
-                        self.config.verification.timeout_secs,
-                        &self.config.workspace.shared_cache_env,
-                    ) {
-                        Ok(res) => res,
-                        Err(err) => {
-                            let _ = self.git.materialize_tree(
-                                SHADOW_INDEX_ID,
-                                &shadow_path,
-                                &shadow_main,
-                            );
-                            return Err(err);
-                        }
-                    };
-
-                    if exec.exit_code == 0 {
-                        self.git.update_ref(SHADOW_MAIN_REF, &merged_tree_sha)?;
-                        shadow_main = merged_tree_sha.clone();
-
-                        let summary = format!(
-                            "VERIFIED_INTEGRATED: workspace `{}` (state {}, agent `{}`) passed in {}ms; shadow-main advanced to {}",
-                            candidate.workspace_id,
-                            candidate.id,
-                            candidate.agent_id,
-                            exec.duration_ms,
-                            merged_tree_sha
-                        );
-                        let report = VerificationReport {
-                            command: self.config.verification.command.clone(),
-                            exit_code: exec.exit_code,
-                            stdout: exec.stdout,
-                            stderr: exec.stderr,
-                            duration_ms: exec.duration_ms,
-                            blamed_workspace_id: None,
-                            blamed_state_id: None,
-                            conflicts: Vec::new(),
-                            summary: summary.clone(),
-                        };
-                        let state = VerificationState::Integrated(report.clone());
-                        self.store.update_state_verification(&candidate.id, &state)?;
-                        self.record_run(
-                            &candidate,
-                            &base_tree,
-                            Some(merged_tree_sha.clone()),
-                            &state,
-                            report,
-                        )?;
-                        self.post_gate_event(&candidate.id, summary)?;
-
-                        processed.push(GateCandidateResult {
-                            state_node_id: candidate.id,
-                            workspace_id: candidate.workspace_id,
-                            agent_id: candidate.agent_id,
-                            state,
-                            shadow_tree_sha: Some(merged_tree_sha),
-                        });
-                    } else {
-                        let summary = format!(
-                            "FAILED: workspace `{}` (state {}, agent `{}`) broke verification (exit {}) in {}ms",
-                            candidate.workspace_id,
-                            candidate.id,
-                            candidate.agent_id,
-                            exec.exit_code,
-                            exec.duration_ms
-                        );
-                        let report = VerificationReport {
-                            command: self.config.verification.command.clone(),
-                            exit_code: exec.exit_code,
-                            stdout: exec.stdout.clone(),
-                            stderr: exec.stderr.clone(),
-                            duration_ms: exec.duration_ms,
-                            blamed_workspace_id: Some(candidate.workspace_id.clone()),
-                            blamed_state_id: Some(candidate.id.clone()),
-                            conflicts: Vec::new(),
-                            summary: summary.clone(),
-                        };
-                        let state = VerificationState::Failed(report.clone());
-                        self.store.update_state_verification(&candidate.id, &state)?;
-                        self.record_run(
-                            &candidate,
-                            &base_tree,
-                            Some(merged_tree_sha),
-                            &state,
-                            report,
-                        )?;
-                        self.post_gate_event(
-                            &candidate.id,
-                            format_failure_event(
-                                &candidate,
-                                &summary,
-                                &self.config.verification.command,
-                                exec.exit_code,
-                                &exec.stdout,
-                                &exec.stderr,
-                            ),
-                        )?;
-
-                        // Restore `.relay/shadow/` back to the last green `shadow_main` tree,
-                        // leaving `refs/relay/shadow/main` untouched.
-                        self.git
-                            .materialize_tree(SHADOW_INDEX_ID, &shadow_path, &shadow_main)?;
-
-                        processed.push(GateCandidateResult {
-                            state_node_id: candidate.id,
-                            workspace_id: candidate.workspace_id,
-                            agent_id: candidate.agent_id,
-                            state,
-                            shadow_tree_sha: None,
-                        });
+            match self.process_queue_candidate(candidate, &shadow_path, &mut shadow_main) {
+                Ok(result) => processed.push(result),
+                Err(err) => {
+                    if processed.is_empty() {
+                        return Err(err);
                     }
+                    break;
                 }
             }
         }

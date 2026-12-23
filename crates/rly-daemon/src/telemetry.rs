@@ -9,6 +9,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::selfheal;
 use crate::state::{DaemonState, DeferredApprovalAction};
 
 const DEFAULT_WARN_AT: f32 = 0.75;
@@ -149,6 +150,17 @@ async fn handle_stream_event(state: &Arc<DaemonState>, agent_id: &str, event: St
 
     if let Some(tel) = updated_telemetry {
         state.broadcast(DaemonEvent::TelemetryUpdate { telemetry: tel });
+    }
+
+    // Before the policy: a handoff it triggers replaces the agent that just finished its fix.
+    if matches!(
+        event,
+        StreamEvent::TurnComplete {
+            is_error: false,
+            ..
+        }
+    ) {
+        selfheal::checkpoint_finished_turn(state, agent_id).await;
     }
 
     if should_evaluate_policy {
