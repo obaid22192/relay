@@ -244,6 +244,40 @@ impl StateStore for MockStateStore {
         Ok(g.leases.clone())
     }
 
+    fn replace_semantic_leases(
+        &self,
+        workspace_id: &str,
+        file_path: &str,
+        leases: &[SemanticLease],
+    ) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        g.leases
+            .retain(|l| !(l.workspace_id == workspace_id && l.file_path == file_path));
+        g.leases.extend(leases.iter().cloned());
+        Ok(())
+    }
+
+    fn delete_semantic_leases(&self, workspace_id: &str, file_path: Option<&str>) -> Result<usize> {
+        let mut g = self.inner.lock().unwrap();
+        let before = g.leases.len();
+        g.leases.retain(|l| {
+            !(l.workspace_id == workspace_id && file_path.is_none_or(|f| l.file_path == f))
+        });
+        Ok(before - g.leases.len())
+    }
+
+    fn insert_semantic_alert(&self, _alert: &rly_core::SemanticAlert) -> Result<()> {
+        Ok(())
+    }
+
+    fn list_semantic_alerts(
+        &self,
+        _target_agent_id: Option<&str>,
+        _since_id: Option<&str>,
+    ) -> Result<Vec<rly_core::SemanticAlert>> {
+        Ok(Vec::new())
+    }
+
     fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let g = self.inner.lock().unwrap();
         Ok(g.meta.get(key).cloned())

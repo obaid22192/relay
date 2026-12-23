@@ -82,6 +82,7 @@ pub fn handle_pre_edit_hook(
         alerts,
         team_decisions,
         injected_context,
+        collisions: Vec::new(),
     })
 }
 

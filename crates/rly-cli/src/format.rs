@@ -1028,6 +1028,7 @@ mod tests {
             alerts: Vec::new(),
             team_decisions: vec![msg],
             injected_context: String::new(),
+            collisions: Vec::new(),
         };
         let hook_text = format_hook_pre_edit(&hook);
         assert!(hook_text.contains("#team-decisions:"));

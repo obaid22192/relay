@@ -159,6 +159,7 @@ pub fn default_rust_fixture_config(verification_cmd: &str) -> RelayConfig {
         },
         workspace: WorkspaceConfig::default(),
         git: GitConfig::default(),
+        ..Default::default()
     }
 }
 

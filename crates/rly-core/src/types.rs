@@ -226,6 +226,9 @@ pub struct SemanticLease {
     pub agent_id: String,
     pub file_path: String,
     pub symbol_name: String,
+    /// `SymbolKind::as_str()` of the leased symbol; empty for whole-file (`*`) leases.
+    #[serde(default)]
+    pub symbol_kind: String,
     pub acquired_at_ms: u64,
 }
 
@@ -421,6 +424,67 @@ impl Default for GitConfig {
     }
 }
 
+/// `[semantic]` — Tier-1 soft-lease engine (Tree-sitter index + `notify` watcher) settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticConfig {
+    /// Master switch for the workspace watcher, soft leases, and `#ast-alerts`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Quiet window before a burst of filesystem events is re-indexed.
+    #[serde(default = "default_watch_debounce_ms")]
+    pub watch_debounce_ms: u64,
+    /// When true, `rly hook pre-edit` answers `allow = false` on a collision (hard block).
+    /// Default false: soft leases warn, they never block.
+    #[serde(default)]
+    pub block_on_collision: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_watch_debounce_ms() -> u64 {
+    250
+}
+
+impl Default for SemanticConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            watch_debounce_ms: default_watch_debounce_ms(),
+            block_on_collision: false,
+        }
+    }
+}
+
+/// `[gate]` — automated Shadow Gate trigger & closed-loop self-heal settings (`rlyd` only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateAutomationConfig {
+    /// Run the Shadow Queue automatically whenever `rlyd` records a `ready_for_gate` checkpoint.
+    #[serde(default = "default_true")]
+    pub auto_run: bool,
+    /// Route diagnostics of quarantined candidates back to the offending worker.
+    #[serde(default = "default_true")]
+    pub self_heal: bool,
+    /// Consecutive failed attempts before the loop stops and escalates to the Lead.
+    #[serde(default = "default_max_self_heal_attempts")]
+    pub max_self_heal_attempts: u32,
+}
+
+fn default_max_self_heal_attempts() -> u32 {
+    3
+}
+
+impl Default for GateAutomationConfig {
+    fn default() -> Self {
+        Self {
+            auto_run: true,
+            self_heal: true,
+            max_self_heal_attempts: default_max_self_heal_attempts(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayConfig {
     #[serde(default)]
@@ -429,6 +493,10 @@ pub struct RelayConfig {
     pub workspace: WorkspaceConfig,
     #[serde(default)]
     pub git: GitConfig,
+    #[serde(default)]
+    pub semantic: SemanticConfig,
+    #[serde(default)]
+    pub gate: GateAutomationConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

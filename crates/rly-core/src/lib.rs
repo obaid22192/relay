@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod git;
 pub mod runtime;
+pub mod semantic;
 pub mod store;
 pub mod traits;
 pub mod types;
@@ -17,6 +18,7 @@ pub use config::{
 pub use error::{Result, RlyError};
 pub use git::GitCliPlumbing;
 pub use runtime::*;
+pub use semantic::*;
 pub use store::SqliteStateStore;
 pub use traits::{
     GitPlumbing, PromoteCompiler, ShadowGate, StateStore, WorkspaceDriver, DAEMON_LOCK_FILE,

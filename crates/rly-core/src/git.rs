@@ -309,6 +309,15 @@ impl GitPlumbing for GitCliPlumbing {
         Ok(files)
     }
 
+    fn read_tree_file(&self, tree_sha: &str, file_path: &str) -> Result<Option<String>> {
+        let spec = format!("{tree_sha}:{}", file_path.replace('\\', "/"));
+        let output = self.run_repo_raw(&["cat-file", "blob", &spec])?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+    }
+
     fn checkpoint_tree(
         &self,
         workspace_id: &str,
@@ -680,6 +689,15 @@ mod tests {
 
         let git = GitCliPlumbing::new(root).unwrap();
         (dir, git)
+    }
+
+    #[test]
+    fn read_tree_file_returns_blob_or_none() {
+        let (_dir, git) = init_test_repo();
+        let tree = git.head_tree_sha().unwrap();
+        let content = git.read_tree_file(&tree, "src/lib.rs").unwrap().unwrap();
+        assert!(content.contains("pub fn a() -> i32 { 1 }"));
+        assert_eq!(git.read_tree_file(&tree, "src/missing.rs").unwrap(), None);
     }
 
     #[test]

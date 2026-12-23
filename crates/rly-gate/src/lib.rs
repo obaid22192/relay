@@ -1,3 +1,5 @@
+pub mod indexer;
+pub mod lease;
 mod promote;
 mod runner;
 mod workspace;
@@ -18,6 +20,8 @@ use rly_core::{
     VerificationRunRecord, VerificationState, SHADOW_MAIN_REF,
 };
 
+pub use indexer::TreeSitterIndexer;
+pub use lease::SoftLeaseEngine;
 pub use promote::PROMOTED_STATE_IDS_META_KEY;
 
 /// Bus channel where Shadow Gate publishes integration, conflict, and failure diagnostics.

@@ -20,6 +20,7 @@ pub fn safe_allow_response() -> HookPreEditResponse {
         alerts: Vec::new(),
         team_decisions: Vec::new(),
         injected_context: String::new(),
+        collisions: Vec::new(),
     }
 }
 
@@ -93,6 +94,8 @@ pub async fn run_hook_pre_edit(
         agent_id: agent_id.to_string(),
         file_path: file_path.map(ToString::to_string),
         tool_name: tool_name.map(ToString::to_string),
+        workspace: None,
+        symbols: Vec::new(),
     };
     client.hook_pre_edit(&req).await
 }
@@ -146,6 +149,7 @@ mod tests {
                 }],
                 injected_context: "Pinned #team-decisions:\n- Never mutate global config"
                     .to_string(),
+                collisions: Vec::new(),
             })
             .unwrap();
             let http = format!(

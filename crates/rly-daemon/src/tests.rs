@@ -465,6 +465,8 @@ async fn bus_auto_pin_ws_broadcast_since_id_and_pre_edit_hook() {
             agent_id: "worker-1".to_string(),
             file_path: Some("src/checkout.rs".to_string()),
             tool_name: Some("Edit".to_string()),
+            workspace: None,
+            symbols: Vec::new(),
         })
         .send()
         .await

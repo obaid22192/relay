@@ -1336,6 +1336,35 @@ mod tests {
             Ok(Vec::new())
         }
 
+        fn replace_semantic_leases(
+            &self,
+            _workspace_id: &str,
+            _file_path: &str,
+            _leases: &[SemanticLease],
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn delete_semantic_leases(
+            &self,
+            _workspace_id: &str,
+            _file_path: Option<&str>,
+        ) -> Result<usize> {
+            Ok(0)
+        }
+
+        fn insert_semantic_alert(&self, _alert: &rly_core::SemanticAlert) -> Result<()> {
+            Ok(())
+        }
+
+        fn list_semantic_alerts(
+            &self,
+            _target_agent_id: Option<&str>,
+            _since_id: Option<&str>,
+        ) -> Result<Vec<rly_core::SemanticAlert>> {
+            Ok(Vec::new())
+        }
+
         fn get_meta(&self, key: &str) -> Result<Option<String>> {
             Ok(self.meta.lock().unwrap().get(key).cloned())
         }

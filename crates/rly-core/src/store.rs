@@ -8,6 +8,7 @@ use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row};
 use crate::api::CHANNEL_TEAM_DECISIONS;
 use crate::error::{Result, RlyError};
 use crate::runtime::{ComputeEvent, HandoffTrigger};
+use crate::semantic::SemanticAlert;
 use crate::traits::StateStore;
 use crate::types::{
     AgentMessage, AgentRole, ComputeProfile, HandoffBrief, SemanticLease, StateNode, SymbolRef,
@@ -15,7 +16,7 @@ use crate::types::{
     WorkspaceRecord, WorkspaceStatus,
 };
 
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
 
 const MIGRATIONS_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -141,6 +142,16 @@ CREATE TABLE IF NOT EXISTS compute_events (
 
 CREATE INDEX IF NOT EXISTS idx_compute_events_agent
     ON compute_events (agent_id, timestamp_ms ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS semantic_alerts (
+    id              TEXT PRIMARY KEY,
+    target_agent_id TEXT NOT NULL,
+    alert_json      TEXT NOT NULL,
+    timestamp_ms    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_semantic_alerts_target
+    ON semantic_alerts (target_agent_id, timestamp_ms ASC, id ASC);
 "#;
 
 pub struct SqliteStateStore {
@@ -177,6 +188,19 @@ impl SqliteStateStore {
 
         let tx = conn.transaction()?;
         tx.execute_batch(MIGRATIONS_SQL)?;
+        // Schema v3: `semantic_leases.symbol_kind` (idempotent for v1/v2 databases).
+        let has_symbol_kind = {
+            let mut stmt = tx.prepare("PRAGMA table_info(semantic_leases)")?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            names.iter().any(|n| n == "symbol_kind")
+        };
+        if !has_symbol_kind {
+            tx.execute_batch(
+                "ALTER TABLE semantic_leases ADD COLUMN symbol_kind TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?1) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -207,6 +231,42 @@ impl SqliteStateStore {
         let conn = self.lock_conn()?;
         let enabled: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
         Ok(enabled != 0)
+    }
+}
+
+const INSERT_LEASE_SQL: &str = "INSERT OR REPLACE INTO semantic_leases ( \
+        id, workspace_id, agent_id, file_path, symbol_name, acquired_at_ms, symbol_kind \
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+
+fn lease_params(lease: &SemanticLease) -> (&str, &str, &str, &str, &str, i64, &str) {
+    (
+        lease.id.as_str(),
+        lease.workspace_id.as_str(),
+        lease.agent_id.as_str(),
+        lease.file_path.as_str(),
+        lease.symbol_name.as_str(),
+        lease.acquired_at_ms as i64,
+        lease.symbol_kind.as_str(),
+    )
+}
+
+impl SqliteStateStore {
+    fn list_semantic_alerts_all(
+        &self,
+        conn: &Connection,
+        target_agent_id: Option<&str>,
+    ) -> Result<Vec<SemanticAlert>> {
+        let mut stmt = conn.prepare(
+            "SELECT alert_json FROM semantic_alerts \
+             WHERE (?1 IS NULL OR target_agent_id = ?1) \
+             ORDER BY timestamp_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![target_agent_id], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str::<SemanticAlert>(&row?)?);
+        }
+        Ok(out)
     }
 }
 
@@ -379,6 +439,7 @@ fn row_to_semantic_lease(row: &Row<'_>) -> rusqlite::Result<SemanticLease> {
         agent_id: row.get(2)?,
         file_path: row.get(3)?,
         symbol_name: row.get(4)?,
+        symbol_kind: row.get(6)?,
         acquired_at_ms: acquired_raw.max(0) as u64,
     })
 }
@@ -968,26 +1029,96 @@ impl StateStore for SqliteStateStore {
 
     fn upsert_semantic_lease(&self, lease: &SemanticLease) -> Result<()> {
         let conn = self.lock_conn()?;
+        conn.execute(INSERT_LEASE_SQL, lease_params(lease))?;
+        Ok(())
+    }
+
+    fn replace_semantic_leases(
+        &self,
+        workspace_id: &str,
+        file_path: &str,
+        leases: &[SemanticLease],
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM semantic_leases WHERE workspace_id = ?1 AND file_path = ?2",
+            params![workspace_id, file_path],
+        )?;
+        for lease in leases {
+            tx.execute(INSERT_LEASE_SQL, lease_params(lease))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn delete_semantic_leases(&self, workspace_id: &str, file_path: Option<&str>) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let n = match file_path {
+            Some(file) => conn.execute(
+                "DELETE FROM semantic_leases WHERE workspace_id = ?1 AND file_path = ?2",
+                params![workspace_id, file],
+            )?,
+            None => conn.execute(
+                "DELETE FROM semantic_leases WHERE workspace_id = ?1",
+                params![workspace_id],
+            )?,
+        };
+        Ok(n)
+    }
+
+    fn insert_semantic_alert(&self, alert: &SemanticAlert) -> Result<()> {
+        let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT OR REPLACE INTO semantic_leases ( \
-                id, workspace_id, agent_id, file_path, symbol_name, acquired_at_ms \
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO semantic_alerts (id, target_agent_id, alert_json, timestamp_ms) \
+             VALUES (?1, ?2, ?3, ?4)",
             params![
-                lease.id,
-                lease.workspace_id,
-                lease.agent_id,
-                lease.file_path,
-                lease.symbol_name,
-                lease.acquired_at_ms as i64,
+                alert.id,
+                alert.target_agent_id,
+                serde_json::to_string(alert)?,
+                alert.timestamp_ms as i64,
             ],
         )?;
         Ok(())
     }
 
+    fn list_semantic_alerts(
+        &self,
+        target_agent_id: Option<&str>,
+        since_id: Option<&str>,
+    ) -> Result<Vec<SemanticAlert>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, alert_json FROM semantic_alerts \
+             WHERE (?1 IS NULL OR target_agent_id = ?1) \
+             ORDER BY timestamp_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![target_agent_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        let mut seen_since = since_id.is_none();
+        for row in rows {
+            let (id, json) = row?;
+            if !seen_since {
+                if Some(id.as_str()) == since_id {
+                    seen_since = true;
+                }
+                continue;
+            }
+            out.push(serde_json::from_str::<SemanticAlert>(&json)?);
+        }
+        // Unknown `since_id`: fall back to the full list rather than hiding alerts.
+        if !seen_since {
+            return self.list_semantic_alerts_all(&conn, target_agent_id);
+        }
+        Ok(out)
+    }
+
     fn list_semantic_leases(&self) -> Result<Vec<SemanticLease>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, workspace_id, agent_id, file_path, symbol_name, acquired_at_ms \
+            "SELECT id, workspace_id, agent_id, file_path, symbol_name, acquired_at_ms, symbol_kind \
              FROM semantic_leases \
              ORDER BY acquired_at_ms ASC, id ASC",
         )?;
@@ -1085,12 +1216,12 @@ mod tests {
 
         assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
         assert!(store.foreign_keys_enabled().unwrap());
-        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("2"));
+        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("3"));
 
         // Re-opening is idempotent.
         drop(store);
         let store2 = SqliteStateStore::open(&db_path).unwrap();
-        assert_eq!(store2.get_meta("schema_version").unwrap().as_deref(), Some("2"));
+        assert_eq!(store2.get_meta("schema_version").unwrap().as_deref(), Some("3"));
     }
 
     #[test]
@@ -1291,6 +1422,7 @@ mod tests {
             agent_id: "worker-1".to_string(),
             file_path: "src/auth.rs".to_string(),
             symbol_name: "Session".to_string(),
+            symbol_kind: "struct".to_string(),
             acquired_at_ms: 100,
         };
         store.upsert_semantic_lease(&l1).unwrap();
@@ -1301,7 +1433,62 @@ mod tests {
         };
         store.upsert_semantic_lease(&l1_updated).unwrap();
         let leases = store.list_semantic_leases().unwrap();
-        assert_eq!(leases, vec![l1_updated]);
+        assert_eq!(leases, vec![l1_updated.clone()]);
+
+        // Slice 3: atomic per-file replacement, release, and alerts.
+        let mk = |id: &str, file: &str, sym: &str| SemanticLease {
+            id: id.to_string(),
+            file_path: file.to_string(),
+            symbol_name: sym.to_string(),
+            ..l1_updated.clone()
+        };
+        store
+            .replace_semantic_leases(
+                "ws-1",
+                "src/auth.rs",
+                &[mk("a", "src/auth.rs", "Session"), mk("b", "src/auth.rs", "verify")],
+            )
+            .unwrap();
+        store.upsert_semantic_lease(&mk("c", "src/other.rs", "Other")).unwrap();
+        let names: Vec<String> = store
+            .list_semantic_leases()
+            .unwrap()
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(names, vec!["a", "b", "c"]);
+        assert_eq!(store.delete_semantic_leases("ws-1", Some("src/auth.rs")).unwrap(), 2);
+        assert_eq!(store.delete_semantic_leases("ws-1", None).unwrap(), 1);
+        assert!(store.list_semantic_leases().unwrap().is_empty());
+
+        let alert = |id: &str, target: &str, ts: u64| crate::semantic::SemanticAlert {
+            id: id.to_string(),
+            kind: crate::semantic::LeaseCollisionKind::ImportCoupled,
+            lease_id: "a".to_string(),
+            holder_agent_id: "worker-1".to_string(),
+            holder_workspace_id: "ws-1".to_string(),
+            target_agent_id: target.to_string(),
+            target_file: "src/checkout.rs".to_string(),
+            lease_file_path: "src/auth.rs".to_string(),
+            symbol_name: "Session".to_string(),
+            message: crate::semantic::format_semantic_alert("worker-1", "Session", "src/auth.rs"),
+            timestamp_ms: ts,
+        };
+        store.insert_semantic_alert(&alert("al1", "worker-2", 10)).unwrap();
+        store.insert_semantic_alert(&alert("al2", "worker-3", 20)).unwrap();
+        store.insert_semantic_alert(&alert("al3", "worker-2", 30)).unwrap();
+        let ids = |v: Vec<crate::semantic::SemanticAlert>| -> Vec<String> {
+            v.into_iter().map(|a| a.id).collect()
+        };
+        assert_eq!(ids(store.list_semantic_alerts(None, None).unwrap()), vec!["al1", "al2", "al3"]);
+        assert_eq!(
+            ids(store.list_semantic_alerts(Some("worker-2"), None).unwrap()),
+            vec!["al1", "al3"]
+        );
+        assert_eq!(
+            ids(store.list_semantic_alerts(Some("worker-2"), Some("al1")).unwrap()),
+            vec!["al3"]
+        );
 
         store.set_meta("shadow_base", "abc123").unwrap();
         assert_eq!(store.get_meta("shadow_base").unwrap().as_deref(), Some("abc123"));

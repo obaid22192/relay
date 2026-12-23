@@ -8,9 +8,10 @@ use crate::runtime::{
     AdapterMode, AgentStatus, HandoffOutcome, HandoffTrigger, RuntimeAgentInfo, StreamEvent,
     TokenUsage,
 };
+use crate::semantic::{LeaseCollision, SelfHealStatus, SemanticAlert};
 use crate::types::{
     AgentMessage, AgentRole, ComputeProfile, EffortLevel, GateRunOutcome, GateStatus,
-    GovernanceMode, StateNode, TeamBlueprint, WorkspaceRecord,
+    GovernanceMode, SemanticLease, StateNode, TeamBlueprint, WorkspaceRecord,
 };
 
 pub const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
@@ -40,6 +41,24 @@ pub const ROUTE_GATE_RUN: &str = "/api/v1/gate/run";
 pub const ROUTE_GATE_STATUS: &str = "/api/v1/gate/status";
 pub const ROUTE_HOOK_PRE_EDIT: &str = "/api/v1/hook/pre-edit";
 pub const ROUTE_TEAM_CONTROL: &str = "/api/v1/team/control";
+/// `GET` → [`LeasesResponse`] (query: [`LeasesQuery`]).
+pub const ROUTE_LEASES: &str = "/api/v1/leases";
+/// `POST` [`LeaseTouchRequest`] → [`LeaseTouchResponse`]: synchronously re-index one workspace
+/// file (same code path as the debounced watcher) and refresh its soft leases.
+pub const ROUTE_LEASES_TOUCH: &str = "/api/v1/leases/touch";
+/// `POST` [`LeaseReleaseRequest`] → [`LeaseReleaseResponse`].
+pub const ROUTE_LEASES_RELEASE: &str = "/api/v1/leases/release";
+/// `GET` → `Vec<SemanticAlert>` (query: [`AlertsQuery`]).
+pub const ROUTE_ALERTS: &str = "/api/v1/alerts";
+/// `GET` → [`SelfHealResponse`]: closed-loop self-heal state per agent.
+pub const ROUTE_GATE_HEAL: &str = "/api/v1/gate/heal";
+
+/// JSON-RPC 2.0 method names mirroring the Slice 3 REST routes on `POST /rpc`.
+pub const RPC_LEASES_LIST: &str = "leases.list";
+pub const RPC_LEASES_TOUCH: &str = "leases.touch";
+pub const RPC_LEASES_RELEASE: &str = "leases.release";
+pub const RPC_ALERTS_LIST: &str = "alerts.list";
+pub const RPC_GATE_HEAL: &str = "gate.heal";
 
 /// Written to `.relay/daemon.json` with user-only permissions while `rlyd` is running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +144,21 @@ pub enum DaemonEvent {
     },
     GateUpdate {
         outcome: GateRunOutcome,
+    },
+    /// Soft leases of `workspace_id` on `file_path` were replaced (empty = released).
+    LeaseUpdated {
+        workspace_id: String,
+        agent_id: String,
+        file_path: String,
+        leases: Vec<SemanticLease>,
+    },
+    /// A soft-lease collision alert was delivered (`#ast-alerts`).
+    SemanticAlert {
+        alert: SemanticAlert,
+    },
+    /// Closed-loop self-heal state changed (diagnostics routed / healed / exhausted).
+    SelfHeal {
+        status: SelfHealStatus,
     },
     DaemonShuttingDown {
         pid: u32,
@@ -386,18 +420,32 @@ pub struct ForkApiRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookPreEditRequest {
     pub agent_id: String,
+    /// Absolute path (inside the agent's workspace) or workspace-relative path about to be edited.
     #[serde(default)]
     pub file_path: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,
+    /// Workspace id or name of the editing agent; resolved from `agent_id` when omitted.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Optional symbol names the edit is known to touch (enables `DirectSymbol` collisions).
+    #[serde(default)]
+    pub symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookPreEditResponse {
+    /// False only when `[semantic] block_on_collision = true` and `collisions` is non-empty.
     pub allow: bool,
+    /// `#ast-alerts` bus messages relevant to this agent/edit.
     pub alerts: Vec<AgentMessage>,
     pub team_decisions: Vec<AgentMessage>,
+    /// Text pushed into the agent's tool context: `SEMANTIC ALERT: ...` lines for `collisions`
+    /// followed by pinned `#team-decisions`.
     pub injected_context: String,
+    /// Symbol/import-aware soft-lease collisions for `file_path` (leases held by *other* agents).
+    #[serde(default)]
+    pub collisions: Vec<LeaseCollision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,4 +479,65 @@ pub struct TeamControlResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointApiResponse {
     pub node: StateNode,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeasesQuery {
+    /// Workspace id or name.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeasesResponse {
+    pub leases: Vec<SemanticLease>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseTouchRequest {
+    /// Workspace id or name whose file changed.
+    pub workspace: String,
+    /// Absolute path inside the workspace, or workspace-relative path.
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseTouchResponse {
+    /// Leases now held by the workspace on `file_path` (empty when the file matches its base).
+    pub leases: Vec<SemanticLease>,
+    /// Alerts emitted because other agents' leases collide with this change.
+    pub alerts: Vec<SemanticAlert>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseReleaseRequest {
+    pub workspace: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseReleaseResponse {
+    pub released: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertsQuery {
+    /// Only alerts delivered to this agent.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub since_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfHealResponse {
+    pub auto_run: bool,
+    pub self_heal: bool,
+    pub max_attempts: u32,
+    pub agents: Vec<SelfHealStatus>,
 }

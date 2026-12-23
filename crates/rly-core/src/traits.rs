@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::runtime::ComputeEvent;
+use crate::semantic::SemanticAlert;
 use crate::types::{
     AgentMessage, ComputeProfile, GateRunOutcome, GateStatus, HandoffBrief, MergeTreeOutcome,
     PromoteRequest, PromoteResult, RelayConfig, SemanticLease, StateNode, VerificationRunRecord,
@@ -56,6 +57,26 @@ pub trait StateStore: Send + Sync {
 
     fn upsert_semantic_lease(&self, lease: &SemanticLease) -> Result<()>;
     fn list_semantic_leases(&self) -> Result<Vec<SemanticLease>>;
+    /// Atomically replace every lease held by `workspace_id` on `file_path` with `leases`
+    /// (an empty slice releases the file).
+    fn replace_semantic_leases(
+        &self,
+        workspace_id: &str,
+        file_path: &str,
+        leases: &[SemanticLease],
+    ) -> Result<()>;
+    /// Delete leases held by `workspace_id` (optionally only those on `file_path`).
+    /// Returns the number of leases released.
+    fn delete_semantic_leases(&self, workspace_id: &str, file_path: Option<&str>) -> Result<usize>;
+
+    fn insert_semantic_alert(&self, alert: &SemanticAlert) -> Result<()>;
+    /// List alerts in delivery order, optionally only those delivered to `target_agent_id`
+    /// and/or strictly after alert `since_id`.
+    fn list_semantic_alerts(
+        &self,
+        target_agent_id: Option<&str>,
+        since_id: Option<&str>,
+    ) -> Result<Vec<SemanticAlert>>;
 
     fn get_meta(&self, key: &str) -> Result<Option<String>>;
     fn set_meta(&self, key: &str, value: &str) -> Result<()>;
@@ -76,6 +97,13 @@ pub trait GitPlumbing: Send + Sync {
     fn update_ref(&self, ref_name: &str, object_sha: &str) -> Result<()>;
     fn delete_ref(&self, ref_name: &str) -> Result<()>;
     fn list_tracked_files(&self, tree_sha: &str) -> Result<Vec<String>>;
+
+    /// Read the UTF-8 (lossy) content of `file_path` (forward slashes, tree-relative) as
+    /// stored in `tree_sha`. Returns `Ok(None)` when the path does not exist in the tree.
+    /// Blob content is returned verbatim (typically LF line endings).
+    fn read_tree_file(&self, _tree_sha: &str, _file_path: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 
     /// Snapshot `work_tree` using a private `GIT_INDEX_FILE` under `.relay/indexes/<workspace_id>`,
     /// write the tree object, pin `refs/relay/nodes/<state_id>`, and return the tree SHA.
