@@ -2081,7 +2081,15 @@ mod tests {
         assert_eq!(forked.status, WorkspaceStatus::Forked);
 
         // Rewind ws-a back to n1 using prefix
-        let prefix = &n1.id[..12];
+        // Two ids minted in the same millisecond share their timestamp prefix, so take a
+        // prefix long enough to tell n1 from n2 (at least 12 characters).
+        let common = n1
+            .id
+            .chars()
+            .zip(n2.id.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let prefix = &n1.id[..(common + 1).max(12).min(n1.id.len())];
         let rw = rewind_with(
             &RewindArgs {
                 ws: "ws-a".to_string(),

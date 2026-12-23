@@ -1,16 +1,112 @@
 mod common;
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    fast_rust_verify_cmd, resolve_workspace_path, run_git_ok, run_rly_json, run_rly_ok,
-    write_file_utf8, TestRepo,
+    fast_rust_verify_cmd, resolve_workspace_path, run_git_ok, run_rly, run_rly_json, run_rly_ok,
+    write_file_utf8, CmdOutput, TestRepo,
 };
 use rly_core::{
-    daemon_lock_path, GateAutomationConfig, GateStatus, PromoteResult, RelayConfig, SemanticConfig,
-    VerificationConfig, ROUTE_GATE_STATUS,
+    daemon_lock_path, GateAutomationConfig, GateRunOutcome, GateStatus, PromoteResult, RelayConfig,
+    SemanticConfig, VerificationConfig, ROUTE_GATE_STATUS, SHADOW_MAIN_REF,
 };
 use rly_daemon::{start_daemon, DaemonConfig};
+
+fn rev(root: &Path, spec: &str) -> String {
+    run_git_ok(root, &["rev-parse", spec]).trim().to_string()
+}
+
+fn assert_refused(out: &CmdOutput) -> String {
+    let message = format!("{}{}", out.stdout, out.stderr);
+    assert!(!out.status.success(), "promote must be refused:\n{message}");
+    assert!(message.contains("Promote conflict"), "{message}");
+    message
+}
+
+/// `rly gate run` with nothing queued: the one result is the re-verification.
+fn reverified_tree(root: &Path) -> String {
+    let outcome: GateRunOutcome =
+        serde_json::from_value(run_rly_json(root, &["gate", "run", "--json"]))
+            .expect("parse GateRunOutcome");
+    assert_eq!(outcome.processed.len(), 1, "{outcome:?}");
+    let result = &outcome.processed[0];
+    assert!(result.state.is_integrated(), "{result:?}");
+    result.shadow_tree_sha.clone().expect("verified tree")
+}
+
+/// Without a daemon every `rly` command is its own process, so what a refused promote asks of
+/// the next gate run has to survive in the store.
+#[test]
+fn promote_onto_a_moved_checked_out_branch_goes_through_after_a_gate_run() {
+    let config = RelayConfig {
+        verification: VerificationConfig {
+            command: fast_rust_verify_cmd().to_string(),
+            timeout_secs: 60,
+            max_parallel_verifiers: 1,
+        },
+        ..Default::default()
+    };
+    let repo = TestRepo::new_rust_session_fixture(config);
+    run_rly_ok(&repo.root, &["init"]);
+    run_rly_ok(
+        &repo.root,
+        &[
+            "ws", "create", "ws-a", "--agent", "worker-a", "--cli", "claude",
+        ],
+    );
+    let ws_path = resolve_workspace_path(&repo.root, "ws-a");
+    write_file_utf8(&ws_path.join("FEATURE.md"), "from the worker\n");
+    run_rly_ok(
+        &repo.root,
+        &[
+            "checkpoint",
+            "ws-a",
+            "-m",
+            "add feature",
+            "--ready",
+            "--agent",
+            "worker-a",
+        ],
+    );
+    run_rly_ok(&repo.root, &["gate", "run"]);
+
+    write_file_utf8(
+        &repo.root.join("NOTES.md"),
+        "committed after the gate run\n",
+    );
+    run_git_ok(&repo.root, &["add", "NOTES.md"]);
+    run_git_ok(&repo.root, &["commit", "-m", "docs: after the gate run"]);
+    let tip = rev(&repo.root, "main");
+
+    let message = assert_refused(&run_rly(&repo.root, &["promote"]));
+    assert!(
+        message.contains("target branch `main` moved since verification"),
+        "{message}"
+    );
+    assert!(message.contains("`rly promote --branch main`"), "{message}");
+    assert_eq!(rev(&repo.root, "main"), tip);
+
+    let verified = reverified_tree(&repo.root);
+    let promoted: PromoteResult = serde_json::from_value(run_rly_json(
+        &repo.root,
+        &["promote", "--branch", "main", "--json"],
+    ))
+    .expect("parse PromoteResult");
+    assert_eq!(promoted.tree_sha, verified);
+    assert_eq!(rev(&repo.root, "main^{tree}"), verified);
+    assert_eq!(rev(&repo.root, "main^@"), tip);
+    for file in ["NOTES.md", "FEATURE.md"] {
+        assert!(
+            repo.root.join(file).is_file(),
+            "{file} missing after promote"
+        );
+    }
+    assert_eq!(
+        run_git_ok(&repo.root, &["status", "--porcelain"]).trim(),
+        ""
+    );
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn promote_to_non_checked_out_branch_preserves_shadow_main_for_subsequent_edits() {
@@ -202,19 +298,45 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
-    // 4. Promote the second edit onto `release` as well and verify the resulting file content.
+    // 4. `release` lacks the commit `main` gained, so the Gate never verified this combination:
+    //    promoting is refused, a gate run verifies it, and exactly that tree gets committed.
+    let release_tip = rev(&repo.root, "release");
+    let main_tip = rev(&repo.root, "main");
+    let shadow_before = rev(&repo.root, SHADOW_MAIN_REF);
+    let refused = run_rly(&repo.root, &["promote", "--branch", "release", "--json"]);
+    let message = assert_refused(&refused);
+    assert!(
+        message.contains("target branch `release` moved since verification"),
+        "{message}"
+    );
+    assert!(message.contains("run `rly gate run`"), "{message}");
+    assert_eq!(rev(&repo.root, "release"), release_tip);
+    assert_eq!(rev(&repo.root, SHADOW_MAIN_REF), shadow_before);
+
+    let verified = reverified_tree(&repo.root);
+    assert_eq!(rev(&repo.root, "release"), release_tip);
+
     let promote2: PromoteResult = serde_json::from_value(run_rly_json(
         &repo.root,
         &["promote", "--branch", "release", "--json"],
     ))
     .expect("parse PromoteResult 2");
     assert_eq!(promote2.branch, "release");
-    assert!(promote2.promoted_state_ids.contains(&ckpt2_id));
+    assert_eq!(promote2.promoted_state_ids, [ckpt2_id]);
+    assert_eq!(promote2.tree_sha, verified);
+    assert_eq!(rev(&repo.root, "release^{tree}"), verified);
+    assert_eq!(rev(&repo.root, "release^@"), release_tip);
     let release_checkout = run_git_ok(&repo.root, &["show", "release:src/checkout.rs"]);
     assert!(
         release_checkout.contains("saturating_add(25)"),
         "release branch must contain the second promoted edit, got:\n{release_checkout}"
     );
+    let release_files = run_git_ok(&repo.root, &["ls-tree", "--name-only", "release"]);
+    assert!(
+        !release_files.lines().any(|f| f == "NOTES.md"),
+        "main's own commit must not travel to release:\n{release_files}"
+    );
+    assert_eq!(rev(&repo.root, "main"), main_tip);
 
     handle.shutdown().await.expect("shutdown daemon");
     assert!(!daemon_lock_path(&repo.root).exists());

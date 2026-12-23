@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rly_core::{
     AgentMessage, AgentRole, ComputeEvent, ComputeProfile, ConflictDetail, EffortLevel,
@@ -674,6 +674,22 @@ fn fail_report(ws: &str, state: &str) -> VerificationReport {
         conflicts: Vec::new(),
         summary: "failed".to_string(),
     }
+}
+
+/// Record that a gate run passed on `tree`, for states built directly as `Integrated`.
+fn record_green(store: &dyn StateStore, state_id: &str, tree: &str) {
+    store
+        .record_verification_run(&VerificationRunRecord {
+            id: format!("run-{state_id}-{tree}"),
+            state_node_id: state_id.to_string(),
+            workspace_id: "ws".to_string(),
+            base_tree_sha: "tree_head_0".to_string(),
+            merged_tree_sha: Some(tree.to_string()),
+            status: "VERIFIED_INTEGRATED".to_string(),
+            report: ok_report("cargo check"),
+            timestamp_ms: 1,
+        })
+        .unwrap();
 }
 
 #[cfg(windows)]
@@ -1398,6 +1414,7 @@ fn promote_blocks_dirty_working_tree_on_current_branch_but_allows_other_branch()
             VerificationState::Integrated(ok_report("cargo check")),
         ))
         .unwrap();
+    record_green(store.as_ref(), "S1", "tree_verified_1");
 
     let engine = ShadowGateEngine::new(&repo_root, store, git.clone(), RelayConfig::default());
 
@@ -1490,6 +1507,8 @@ fn promote_writes_all_five_trailers_syncs_current_branch_and_persists_promoted_i
             VerificationState::Failed(fail_report("ws-c", "S_fail")),
         ))
         .unwrap();
+
+    record_green(store.as_ref(), "S1", "tree_shadow_final");
 
     let mut config = RelayConfig::default();
     config.verification.command = "cargo test".to_string();
@@ -1595,6 +1614,9 @@ fn promote_filters_by_workspace_id_and_respects_config_default_branch() {
             VerificationState::Integrated(ok_report("cargo check")),
         ))
         .unwrap();
+
+    record_green(store.as_ref(), "S_back", "tree_back_only");
+    record_green(store.as_ref(), "S_front", "tree_both_ws");
 
     let mut config = RelayConfig::default();
     config.git.default_branch = Some("release/v1".to_string());
@@ -1725,6 +1747,7 @@ fn promote_strips_refs_heads_prefix_and_sets_default_team_blueprint() {
             VerificationState::Integrated(ok_report("")),
         ))
         .unwrap();
+    record_green(store.as_ref(), "S_only", "tree_ready");
 
     let engine = ShadowGateEngine::new(&repo_root, store, git.clone(), RelayConfig::default());
     let res = engine
@@ -2539,14 +2562,29 @@ fn selective_promote_returns_promote_conflict_on_merge_conflict_and_excluded_dep
     );
 
     // Once `ws-other` (S_other) is promoted first, `ws-fork` no longer depends on an excluded
-    // unpromoted state and can be selectively promoted cleanly.
-    let res_other = engine
-        .promote(&PromoteRequest {
-            workspace_id: Some("ws-other".to_string()),
-            target_branch: Some("release".to_string()),
-            ..PromoteRequest::default()
-        })
-        .unwrap();
+    // unpromoted state and can be selectively promoted, once the gate has passed the tree.
+    let other = PromoteRequest {
+        workspace_id: Some("ws-other".to_string()),
+        target_branch: Some("release".to_string()),
+        ..PromoteRequest::default()
+    };
+    let unverified = engine.promote(&other).unwrap_err();
+    assert!(
+        matches!(unverified, RlyError::PromoteConflict(ref msg) if msg.contains("`release`")),
+        "got: {unverified:?}"
+    );
+    assert!(git.commits().is_empty());
+    record_green(
+        store.as_ref(),
+        "S_other",
+        "merged_tree_upstream_with_tree_ws_other",
+    );
+    record_green(
+        store.as_ref(),
+        "S_fork",
+        "merged_tree_upstream_with_tree_ws_fork",
+    );
+    let res_other = engine.promote(&other).unwrap();
     assert_eq!(res_other.promoted_state_ids, vec!["S_other"]);
 
     let res_fork = engine
@@ -2952,6 +2990,16 @@ impl RealRepo {
         })
     }
 
+    /// Promote everything where the work was not verified yet: refused, gate run, promote.
+    fn reverify_and_promote(&self, branch: &str) -> rly_core::PromoteResult {
+        let err = self.promote(None, branch).unwrap_err();
+        assert!(matches!(err, RlyError::PromoteConflict(_)), "got: {err:?}");
+        let run = self.engine.run_queue().unwrap();
+        assert_eq!(run.processed.len(), 1);
+        assert!(run.processed[0].state.is_integrated(), "got: {run:?}");
+        self.promote(None, branch).unwrap()
+    }
+
     fn commit_on_current_branch(&self, file: &str, content: &str) {
         fs::write(self.root.join(file), content).unwrap();
         run_git_cmd(&self.root, &["add", file]);
@@ -2992,7 +3040,7 @@ fn later_promote_to_checked_out_branch_neither_leaks_nor_forgets_release_work() 
     repo.promote(None, "release").unwrap();
 
     assert!(repo.integrate("ws-2", "S2", "b.txt", "from ws-2\n").is_integrated());
-    repo.promote(None, "main").unwrap();
+    repo.reverify_and_promote("main");
     assert_eq!(repo.show("main:b.txt"), "from ws-2");
     assert_eq!(repo.show("main:check.txt"), "GREEN 1");
     assert_eq!(
@@ -3007,8 +3055,10 @@ fn later_promote_to_checked_out_branch_neither_leaks_nor_forgets_release_work() 
     // S3 builds on work `main` does not have, so it cannot go there on its own.
     let err = repo.promote(None, "main").unwrap_err();
     assert!(matches!(err, RlyError::PromoteConflict(_)), "got: {err:?}");
-    repo.promote(None, "release").unwrap();
+    // `release` lacks what `main` gained, so the same work there is a tree of its own.
+    repo.reverify_and_promote("release");
     assert_eq!(repo.show("release:check.txt"), "GREEN 3");
+    assert!(!repo.has_path("release", "b.txt"));
 }
 
 #[test]
@@ -3017,7 +3067,7 @@ fn full_promote_after_selective_promote_to_release_leaves_that_work_off_main() {
     assert!(repo.integrate("ws-1", "S1", "a.txt", "from ws-1\n").is_integrated());
     assert!(repo.integrate("ws-2", "S2", "b.txt", "from ws-2\n").is_integrated());
     repo.promote(Some("ws-1"), "release").unwrap();
-    repo.promote(None, "main").unwrap();
+    repo.reverify_and_promote("main");
 
     assert_eq!(repo.show("main:b.txt"), "from ws-2");
     assert!(!repo.has_path("main", "a.txt"));
@@ -3028,7 +3078,7 @@ fn full_promote_keeps_commits_made_after_the_gate_run() {
     let repo = RealRepo::new();
     assert!(repo.integrate("ws-1", "S1", "check.txt", "GREEN 2\n").is_integrated());
     repo.commit_on_current_branch("docs.txt", "docs\n");
-    repo.promote(None, "main").unwrap();
+    repo.reverify_and_promote("main");
 
     assert_eq!(repo.show("main:check.txt"), "GREEN 2");
     assert_eq!(repo.show("main:docs.txt"), "docs");
@@ -3066,7 +3116,7 @@ fn work_promoted_to_two_branches_stays_separate_and_both_remain_in_shadow_main()
     assert!(repo.integrate("ws-1", "S1", "a.txt", "a1\n").is_integrated());
     repo.promote(None, "release-a").unwrap();
     assert!(repo.integrate("ws-2", "S2", "b.txt", "b1\n").is_integrated());
-    repo.promote(None, "release-b").unwrap();
+    repo.reverify_and_promote("release-b");
     assert!(!repo.has_path("release-b", "a.txt"));
 
     repo.commit_on_current_branch("docs.txt", "docs\n");
@@ -3075,6 +3125,415 @@ fn work_promoted_to_two_branches_stays_separate_and_both_remain_in_shadow_main()
     assert!(repo.integrate("ws-2", "S4", "b.txt", "b2\n").is_integrated());
     assert_eq!(repo.shadow("a.txt").as_deref(), Some("a2\n"));
     assert_eq!(repo.shadow("b.txt").as_deref(), Some("b2\n"));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: promote commits only trees the gate verified as a whole
+// ---------------------------------------------------------------------------
+
+/// Fails once `veto.txt` is in the tree, until `ok.txt` is too.
+#[cfg(windows)]
+const VETO_COMMAND: &str = "if exist veto.txt if not exist ok.txt (echo VETOED 1>&2 & exit /b 1)";
+#[cfg(not(windows))]
+const VETO_COMMAND: &str = "[ ! -f veto.txt ] || [ -f ok.txt ] || { echo VETOED >&2; exit 1; }";
+
+impl RealRepo {
+    fn rev(&self, spec: &str) -> String {
+        run_git_cmd(&self.root, &["rev-parse", spec])
+    }
+
+    /// Everything a refused promote or a failed re-verification must leave alone.
+    fn snapshot(&self) -> String {
+        let refs = run_git_cmd(
+            &self.root,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                SHADOW_MAIN_REF,
+            ],
+        );
+        let states: Vec<_> = self
+            .store
+            .list_state_nodes(None)
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.id, n.ready_for_gate, n.verification))
+            .collect();
+        let meta: Vec<_> = [
+            PROMOTED_STATE_IDS_META_KEY,
+            "promoted_branches",
+            "shadow_base_tree",
+        ]
+        .map(|key| self.store.get_meta(key).unwrap())
+        .into();
+        let status = run_git_cmd(&self.root, &["status", "--porcelain"]);
+        format!("{refs}\n{states:?}\n{meta:?}\n{status}")
+    }
+
+    /// Assert that promoting is refused without changing anything, and return the message.
+    fn refused(&self, ws: Option<&str>, branch: &str) -> String {
+        let before = self.snapshot();
+        let err = self.promote(ws, branch).unwrap_err();
+        assert_eq!(
+            self.snapshot(),
+            before,
+            "a refused promote changed something"
+        );
+        match err {
+            RlyError::PromoteConflict(message) => message,
+            other => panic!("expected PromoteConflict, got {other:?}"),
+        }
+    }
+
+    /// Run the gate with nothing queued and return the one re-verification result.
+    fn reverification(&self) -> rly_core::GateCandidateResult {
+        let mut processed = self.engine.run_queue().unwrap().processed;
+        assert_eq!(processed.len(), 1, "got: {processed:?}");
+        processed.remove(0)
+    }
+
+    fn verified_trees(&self) -> Vec<String> {
+        self.store
+            .list_verification_runs(None)
+            .unwrap()
+            .into_iter()
+            .filter(|run| run.report.exit_code == 0)
+            .filter_map(|run| run.merged_tree_sha)
+            .collect()
+    }
+
+    fn with_command(command: &str) -> Self {
+        let mut repo = Self::new();
+        let mut config = RelayConfig::default();
+        config.verification.command = command.to_string();
+        repo.engine =
+            ShadowGateEngine::new(&repo.root, repo.store.clone(), repo.git.clone(), config);
+        repo
+    }
+
+    fn commit_on_branch(&self, branch: &str, file: &str, content: &str) {
+        run_git_cmd(&self.root, &["switch", branch]);
+        self.commit_on_current_branch(file, content);
+        run_git_cmd(&self.root, &["switch", "main"]);
+    }
+}
+
+#[test]
+fn unchanged_target_gets_the_verified_tree_in_the_same_commit_as_before() {
+    let repo = RealRepo::with_command("exit 0");
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    let tip = repo.rev("main");
+    let shadow = repo.rev(SHADOW_MAIN_REF);
+
+    let result = repo
+        .engine
+        .promote(&PromoteRequest {
+            commit_message: Some("land it".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap();
+
+    assert_eq!(result.tree_sha, shadow);
+    assert_eq!(repo.rev("main^{tree}"), shadow);
+    assert_eq!(repo.rev("main^@"), tip);
+    assert_eq!(
+        run_git_cmd(&repo.root, &["log", "-1", "--format=%B", "main"]),
+        "land it\n\nAgent-Id: ws-1\nAgent-Cli: claude\nTeam-Blueprint: default\nVerified-By: shadow-gate (exit 0)\nRelay-State: S1"
+    );
+    assert_eq!(
+        repo.verified_trees(),
+        vec![shadow],
+        "nothing was re-verified"
+    );
+    assert!(repo.engine.run_queue().unwrap().processed.is_empty());
+}
+
+#[test]
+fn moved_checked_out_target_is_reverified_and_keeps_its_commits() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+    let tip = repo.rev("main");
+
+    let message = repo.refused(None, "main");
+    assert!(
+        message.contains("target branch `main` moved since verification"),
+        "{message}"
+    );
+    assert!(message.contains("run `rly gate run`"), "{message}");
+    assert!(message.contains("`rly promote --branch main`"), "{message}");
+
+    let result = repo.reverification();
+    assert!(result.state.is_integrated(), "got: {result:?}");
+    let verified = result.shadow_tree_sha.unwrap();
+    assert!(repo.verified_trees().contains(&verified));
+    assert_eq!(repo.rev(SHADOW_MAIN_REF), verified);
+    assert_eq!(
+        repo.store.get_meta("shadow_base_tree").unwrap(),
+        Some(repo.rev("main^{tree}"))
+    );
+    assert_eq!(repo.shadow("docs.txt").as_deref(), Some("docs\n"));
+    assert_eq!(repo.rev("main"), tip, "a gate run never moves the target");
+
+    let promoted = repo.promote(None, "main").unwrap();
+    assert_eq!(promoted.tree_sha, verified);
+    assert_eq!(repo.rev("main^{tree}"), verified);
+    assert_eq!(repo.rev("main^@"), tip);
+    assert_eq!(repo.show("main:docs.txt"), "docs");
+    assert_eq!(repo.show("main:check.txt"), "GREEN 2");
+    assert_eq!(
+        fs::read_to_string(repo.root.join("check.txt")).unwrap(),
+        "GREEN 2\n"
+    );
+}
+
+#[test]
+fn moved_other_target_is_reverified_and_keeps_its_commits() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "a.txt", "a1\n")
+        .is_integrated());
+    repo.promote(None, "release").unwrap();
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "b1\n")
+        .is_integrated());
+    repo.commit_on_branch("release", "hotfix.txt", "hotfix\n");
+    let tip = repo.rev("release");
+    let main = repo.rev("main");
+
+    let message = repo.refused(None, "release");
+    assert!(
+        message.contains("target branch `release` moved since verification"),
+        "{message}"
+    );
+
+    let verified = repo.reverification().shadow_tree_sha.unwrap();
+    // `release` holds everything shadow-main did, so shadow-main takes its commits in.
+    assert_eq!(repo.rev(SHADOW_MAIN_REF), verified);
+    assert_eq!(repo.shadow("hotfix.txt").as_deref(), Some("hotfix\n"));
+
+    let promoted = repo.promote(None, "release").unwrap();
+    assert_eq!(promoted.tree_sha, verified);
+    assert_eq!(repo.rev("release^@"), tip);
+    assert_eq!(repo.show("release:hotfix.txt"), "hotfix");
+    assert_eq!(repo.show("release:a.txt"), "a1");
+    assert_eq!(repo.show("release:b.txt"), "b1");
+    assert_eq!(repo.rev("main"), main);
+}
+
+#[test]
+fn failed_reverification_changes_nothing_and_a_fix_gets_through() {
+    let repo = RealRepo::with_command(VETO_COMMAND);
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.commit_on_current_branch("veto.txt", "veto\n");
+    repo.refused(None, "main");
+
+    let before = repo.snapshot();
+    let result = repo.reverification();
+    let VerificationState::Failed(report) = &result.state else {
+        panic!("expected Failed, got {result:?}");
+    };
+    assert!(report.stderr.contains("VETOED"), "{report:?}");
+    assert!(report.summary.contains("on top of `main`"), "{report:?}");
+    assert_eq!(result.shadow_tree_sha, None);
+    assert_eq!(repo.snapshot(), before);
+    assert_eq!(
+        repo.shadow("veto.txt"),
+        None,
+        "shadow workspace is put back"
+    );
+    assert!(repo
+        .store
+        .list_messages(Some(GATE_EVENTS_CHANNEL))
+        .unwrap()
+        .iter()
+        .any(|m| m.body.starts_with("REVERIFY FAILED")));
+    // One attempt per refused promote.
+    assert!(repo.engine.run_queue().unwrap().processed.is_empty());
+    repo.refused(None, "main");
+
+    // The fix passes on shadow-main, and the re-verification in the same run includes it.
+    assert!(repo
+        .integrate("ws-1", "S2", "ok.txt", "ok\n")
+        .is_integrated());
+    let promoted = repo.promote(None, "main").unwrap();
+    assert_eq!(promoted.promoted_state_ids, ["S1", "S2"]);
+    assert_eq!(repo.show("main:veto.txt"), "veto");
+    assert_eq!(repo.show("main:check.txt"), "GREEN 2");
+    assert_eq!(repo.show("main:ok.txt"), "ok");
+}
+
+#[test]
+fn conflicting_reverification_changes_nothing_and_the_advice_resolves_it() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.commit_on_current_branch("check.txt", "GREEN 9\n");
+
+    let message = repo.refused(None, "main");
+    assert!(
+        message.contains("conflicts with the work in: check.txt"),
+        "{message}"
+    );
+    let advice = format!("git checkout {SHADOW_MAIN_REF} -- <files>");
+    assert!(message.contains(&advice), "{message}");
+
+    let before = repo.snapshot();
+    let result = repo.reverification();
+    assert!(
+        matches!(result.state, VerificationState::Conflict(_)),
+        "got: {result:?}"
+    );
+    assert_eq!(repo.snapshot(), before);
+
+    run_git_cmd(
+        &repo.root,
+        &["checkout", SHADOW_MAIN_REF, "--", "check.txt"],
+    );
+    run_git_cmd(&repo.root, &["commit", "-m", "take the verified version"]);
+    repo.promote(None, "main").unwrap();
+    assert_eq!(repo.show("main:check.txt"), "GREEN 2");
+}
+
+#[test]
+fn selective_promote_of_an_unverified_subset_is_reverified_on_its_own() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "a.txt", "a1\n")
+        .is_integrated());
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "b1\n")
+        .is_integrated());
+
+    let message = repo.refused(Some("ws-2"), "main");
+    assert!(
+        message.contains("not verified workspace `ws-2` on its own on `main`"),
+        "{message}"
+    );
+    assert!(
+        message.contains("`rly promote --branch main --ws ws-2`"),
+        "{message}"
+    );
+
+    let shadow = repo.rev(SHADOW_MAIN_REF);
+    let result = repo.reverification();
+    assert_eq!(result.state_node_id, "S2");
+    let verified = result.shadow_tree_sha.unwrap();
+    assert_eq!(
+        repo.rev(SHADOW_MAIN_REF),
+        shadow,
+        "ws-1 stays in shadow-main"
+    );
+
+    let promoted = repo.promote(Some("ws-2"), "main").unwrap();
+    assert_eq!(promoted.tree_sha, verified);
+    assert_eq!(promoted.promoted_state_ids, ["S2"]);
+    assert!(!repo.has_path("main", "a.txt"));
+
+    // What is left was verified on exactly this: `main` with ws-2 on it.
+    repo.promote(None, "main").unwrap();
+    assert_eq!(repo.show("main:a.txt"), "a1");
+    assert_eq!(repo.show("main:b.txt"), "b1");
+}
+
+#[test]
+fn selective_promote_onto_a_moved_target_keeps_its_commits() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "a.txt", "a1\n")
+        .is_integrated());
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "b1\n")
+        .is_integrated());
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+
+    let message = repo.refused(Some("ws-1"), "main");
+    assert!(
+        message.contains("`main` moved since verification"),
+        "{message}"
+    );
+    let verified = repo.reverification().shadow_tree_sha.unwrap();
+    assert_eq!(
+        repo.promote(Some("ws-1"), "main").unwrap().tree_sha,
+        verified
+    );
+    assert_eq!(repo.show("main:docs.txt"), "docs");
+    assert!(!repo.has_path("main", "b.txt"));
+
+    repo.reverify_and_promote("main");
+    assert_eq!(repo.show("main:a.txt"), "a1");
+    assert_eq!(repo.show("main:b.txt"), "b1");
+    assert_eq!(repo.show("main:docs.txt"), "docs");
+}
+
+#[test]
+fn reverification_for_a_target_without_the_promoted_work_leaves_shadow_main_alone() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.promote(None, "release").unwrap();
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "b1\n")
+        .is_integrated());
+    repo.refused(None, "main");
+
+    let shadow = repo.rev(SHADOW_MAIN_REF);
+    let verified = repo.reverification().shadow_tree_sha.unwrap();
+    assert_ne!(verified, shadow);
+    assert_eq!(repo.rev(SHADOW_MAIN_REF), shadow);
+    // A checkpoint building on the work only `release` has still finds it.
+    assert!(repo
+        .integrate("ws-1", "S3", "check.txt", "GREEN 3\n")
+        .is_integrated());
+}
+
+#[test]
+fn cancelled_reverification_changes_nothing_and_stays_requested() {
+    let flags = TempDir::new().unwrap();
+    let go = flags.path().join("go");
+    let started = flags.path().join("started");
+    let (go_s, started_s) = (go.display(), started.display());
+    #[cfg(windows)]
+    let command = format!(
+        "if exist docs.txt if not exist \"{go_s}\" (echo x> \"{started_s}\" & ping -n 30 127.0.0.1 >NUL)"
+    );
+    #[cfg(not(windows))]
+    let command =
+        format!("[ ! -f docs.txt ] || [ -f '{go_s}' ] || {{ echo x > '{started_s}'; sleep 30; }}");
+    let repo = RealRepo::with_command(&command);
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+    repo.refused(None, "main");
+
+    let before = repo.snapshot();
+    let cancel = AtomicBool::new(false);
+    let outcome = thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !started.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            cancel.store(true, Ordering::SeqCst);
+        });
+        repo.engine.run_queue_with_cancel(&cancel).unwrap()
+    });
+    assert!(started.exists(), "the re-verification never ran");
+    assert!(outcome.processed.is_empty(), "got: {outcome:?}");
+    assert_eq!(repo.snapshot(), before);
+
+    fs::write(&go, "").unwrap();
+    assert!(repo.reverification().state.is_integrated());
 }
 
 // ---------------------------------------------------------------------------

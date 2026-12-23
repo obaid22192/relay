@@ -928,9 +928,14 @@ async fn conflicting_selective_promote_is_a_409() {
             .await,
         (StatusCode::CONFLICT, "promote_conflict".to_string())
     );
-    let other: PromoteResult = fx
-        .post(ROUTE_PROMOTE, &promote_onto("release", Some("worker-2")))
-        .await;
+    // `release` would start at `HEAD`, which moved since the gate run: refused until re-verified.
+    let onto_release = promote_onto("release", Some("worker-2"));
+    assert_eq!(
+        fx.error_of(ROUTE_PROMOTE, &onto_release).await,
+        (StatusCode::CONFLICT, "promote_conflict".to_string())
+    );
+    fx.state.gate_run().await.expect("re-verification");
+    let other: PromoteResult = fx.post(ROUTE_PROMOTE, &onto_release).await;
     assert_eq!(other.promoted_state_ids.len(), 1);
     fx.stop().await;
 }

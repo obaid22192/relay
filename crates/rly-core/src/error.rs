@@ -49,8 +49,10 @@ pub enum RlyError {
     #[error("Verification failed: {0}")]
     Verification(String),
 
-    /// A selective promote cannot be compiled because the chosen states conflict with, or
-    /// depend on, states left out of the promote.
+    /// A promote was refused: the tree it would commit has no green verification run (the
+    /// target branch moved since the gate ran, or a selective promote was only verified
+    /// together with other work), or the chosen states conflict with the target. Nothing is
+    /// committed; the next gate run re-verifies the exact tree.
     #[error("Promote conflict: {0}")]
     PromoteConflict(String),
 

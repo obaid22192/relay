@@ -2,6 +2,7 @@ mod ancestry;
 pub mod indexer;
 pub mod lease;
 mod promote;
+mod reverify;
 mod runner;
 mod workspace;
 
@@ -141,6 +142,7 @@ impl ShadowGateEngine {
         sort_chronologically(&mut queue);
 
         let mut processed = Vec::with_capacity(queue.len());
+        let mut queue_failed = false;
 
         for candidate in queue {
             if is_cancelled() {
@@ -158,8 +160,21 @@ impl ShadowGateEngine {
                     if processed.is_empty() {
                         return Err(err);
                     }
+                    queue_failed = true;
                     break;
                 }
+            }
+        }
+
+        // After the queue, so that fixes in it are part of what gets re-verified.
+        if !queue_failed && !is_cancelled() {
+            match self.reverify_for_promote(&shadow_path, &mut shadow_main, &is_cancelled) {
+                // A pass goes first: listed last, it would read as healing a rejection above.
+                Ok(Some(result)) if result.state.is_integrated() => processed.insert(0, result),
+                Ok(result) => processed.extend(result),
+                Err(err) if processed.is_empty() => return Err(err),
+                // The request stays for the next run.
+                Err(_) => {}
             }
         }
 
@@ -334,6 +349,58 @@ impl ShadowGateEngine {
         };
         self.store.record_verification_run(&run)
     }
+
+    /// Materialize `tree_sha` into `.relay/shadow/` and run the verification command there.
+    /// `None` when cancelled. Cancellation and errors put `shadow_main` back.
+    fn verify_in_shadow<F>(
+        &self,
+        shadow_path: &Path,
+        shadow_main: &str,
+        tree_sha: &str,
+        is_cancelled: &F,
+    ) -> Result<Option<runner::CommandExecution>>
+    where
+        F: Fn() -> bool,
+    {
+        let restore = || {
+            self.git
+                .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main)
+        };
+        self.git
+            .materialize_tree(SHADOW_INDEX_ID, shadow_path, tree_sha)?;
+        if let Err(err) =
+            workspace::apply_workspace_extras(&self.repo_root, shadow_path, &self.config)
+        {
+            let _ = restore();
+            return Err(err);
+        }
+
+        if is_cancelled() {
+            let _ = restore();
+            return Ok(None);
+        }
+
+        let exec = match runner::run_verification_command(
+            shadow_path,
+            &self.config.verification.command,
+            self.config.verification.timeout_secs,
+            &self.config.workspace.shared_cache_env,
+            is_cancelled,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = restore();
+                return Err(err);
+            }
+        };
+
+        if exec.cancelled {
+            let _ = restore();
+            return Ok(None);
+        }
+        Ok(Some(exec))
+    }
+
     fn process_queue_candidate<F>(
         &self,
         candidate: StateNode,
@@ -401,46 +468,15 @@ impl ShadowGateEngine {
             MergeTreeOutcome::Clean {
                 tree_sha: merged_tree_sha,
             } => {
-                self.git
-                    .materialize_tree(SHADOW_INDEX_ID, shadow_path, &merged_tree_sha)?;
-                if let Err(err) =
-                    workspace::apply_workspace_extras(&self.repo_root, shadow_path, &self.config)
-                {
-                    let _ =
-                        self.git
-                            .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main);
-                    return Err(err);
-                }
-
-                if is_cancelled() {
-                    let _ = self
-                        .git
-                        .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main);
-                    return Ok(CandidateOutcome::Cancelled);
-                }
-
-                let exec = match runner::run_verification_command(
+                let Some(exec) = self.verify_in_shadow(
                     shadow_path,
-                    &self.config.verification.command,
-                    self.config.verification.timeout_secs,
-                    &self.config.workspace.shared_cache_env,
+                    shadow_main,
+                    &merged_tree_sha,
                     is_cancelled,
-                ) {
-                    Ok(res) => res,
-                    Err(err) => {
-                        let _ =
-                            self.git
-                                .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main);
-                        return Err(err);
-                    }
-                };
-
-                if exec.cancelled {
-                    let _ = self
-                        .git
-                        .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main);
+                )?
+                else {
                     return Ok(CandidateOutcome::Cancelled);
-                }
+                };
 
                 if exec.exit_code == 0 {
                     self.git.update_ref(SHADOW_MAIN_REF, &merged_tree_sha)?;
