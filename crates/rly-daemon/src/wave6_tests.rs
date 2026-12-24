@@ -1095,9 +1095,19 @@ fn assert_private(file: &Path) {
         let output = output.expect("icacls").stdout;
         let output = String::from_utf8_lossy(&output).to_lowercase();
         let entries: Vec<&str> = output.lines().filter(|line| line.contains(":(")).collect();
-        assert_eq!(entries.len(), 1, "{output}");
-        assert!(entries[0].contains(&format!("{user}:(")), "{output}");
-        assert!(!entries[0].contains("(i)"), "{output}");
+        // An elevated account (a CI runner) also gets SYSTEM and Administrators from its default
+        // access list. Both can read any file anyway.
+        let known = [
+            format!("{user}:("),
+            "nt authority\\system:(".to_string(),
+            "builtin\\administrators:(".to_string(),
+        ];
+        assert!(
+            entries.iter().all(|e| known.iter().any(|k| e.contains(k))),
+            "{output}"
+        );
+        assert!(entries.iter().any(|e| e.contains(&known[0])), "{output}");
+        assert!(entries.iter().all(|e| !e.contains("(i)")), "{output}");
     }
 }
 

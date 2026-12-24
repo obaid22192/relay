@@ -357,11 +357,22 @@ async fn dashboard_agrees_with_the_detail_routes_and_truncates_reports() {
     );
 
     // JSON-RPC mirrors.
-    let rpc = daemon.rpc(RPC_DASHBOARD, Value::Null).await;
-    assert_eq!(rpc.error, None);
-    let mut via_rpc: DashboardSnapshot =
-        serde_json::from_value(rpc.result.expect("result")).expect("RPC DashboardSnapshot");
-    assert_eq!(leased(&via_rpc.leases), leased(&dash.leases));
+    // The file watcher can add a lease between two snapshots, so the leases are compared with a
+    // fresh list, a few times over.
+    let mut tries = 0;
+    let mut via_rpc: DashboardSnapshot = loop {
+        let rpc = daemon.rpc(RPC_DASHBOARD, Value::Null).await;
+        assert_eq!(rpc.error, None);
+        let via_rpc: DashboardSnapshot =
+            serde_json::from_value(rpc.result.expect("result")).expect("RPC DashboardSnapshot");
+        let now: LeasesResponse = daemon.get_json(ROUTE_LEASES).await;
+        if leased(&via_rpc.leases) == leased(&now.leases) {
+            break via_rpc;
+        }
+        tries += 1;
+        assert!(tries < 50, "{:?} != {:?}", via_rpc.leases, now.leases);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     via_rpc.generated_at_ms = dash.generated_at_ms;
     via_rpc.leases = dash.leases.clone();
     via_rpc.workspaces = by_id(via_rpc.workspaces);

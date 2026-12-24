@@ -52,7 +52,7 @@ impl PlatformGuard {
         let rc_term = unsafe { libc::killpg(pgid, libc::SIGTERM) };
         if rc_term != 0 {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ESRCH) {
+            if group_is_gone(&err) {
                 return Ok(());
             }
         }
@@ -61,8 +61,7 @@ impl PlatformGuard {
         while Instant::now() < deadline {
             // Signal 0 only checks whether the group still has members.
             let rc_probe = unsafe { libc::killpg(pgid, 0) };
-            if rc_probe != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
+            if rc_probe != 0 && group_is_gone(&std::io::Error::last_os_error()) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -71,13 +70,23 @@ impl PlatformGuard {
         let rc_kill = unsafe { libc::killpg(pgid, libc::SIGKILL) };
         if rc_kill != 0 {
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::ESRCH) {
+            if !group_is_gone(&err) {
                 return Err(RlyError::Runtime(format!(
                     "killpg(pgid={pgid}, SIGKILL) failed: {err}"
                 )));
             }
         }
         Ok(())
+    }
+}
+
+/// Whether a failed `killpg` means the group has nobody left to signal. Linux answers `ESRCH`.
+/// macOS answers `EPERM` when every member has exited and is only waiting to be reaped.
+fn group_is_gone(err: &std::io::Error) -> bool {
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => true,
+        Some(libc::EPERM) => cfg!(target_os = "macos"),
+        _ => false,
     }
 }
 
