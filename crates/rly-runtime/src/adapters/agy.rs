@@ -1,14 +1,118 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use rly_core::{
-    AdapterMode, AgentAdapter, CommandSpec, Result, SpawnConfig, StreamEvent,
+    load_config, AdapterMode, AgentAdapter, CommandSpec, Result, SpawnConfig, StreamEvent,
 };
 use serde_json::{json, Value};
+use tracing::warn;
 
-use super::parse::{
-    extract_content_text, first_str, parse_stream_json_value, parse_token_usage,
-};
+use super::ephemeral::{GUARDED_FOLDERS, MCP_JSON};
+use super::parse::{extract_content_text, first_str, parse_stream_json_value, parse_token_usage};
+
+/// Environment variable that turns off the confinement of `agy` agents when it is `off`, set in
+/// the spawn request or in the daemon's own environment. See [`is_confined`].
+pub const AGY_CONFINE_ENV: &str = "RLY_AGY_CONFINE";
 
 #[derive(Debug, Default, Clone)]
 pub struct AntigravityAdapter;
+
+/// Whether Relay confines this `agy` agent to its workspace (the default).
+///
+/// Headless `agy` starts in its `auto` mode, which writes outside the workspace into any
+/// version-controlled folder, the main checkout included, and approves its own requests to leave
+/// the terminal sandbox. Confinement is `accept-edits` plus the sandbox, set in the session
+/// settings by `materialize_ephemeral_configs`. It costs what the sandbox cannot do: commands
+/// have no network, and some build tools fail in it (`link.exe` on Windows), so the project's
+/// verification command alone may leave it.
+pub(crate) fn is_confined(env: &BTreeMap<String, String>) -> bool {
+    let value = env
+        .get(AGY_CONFINE_ENV)
+        .cloned()
+        .or_else(|| std::env::var(AGY_CONFINE_ENV).ok());
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false"
+        )
+    })
+}
+
+/// Characters that make a `command(...)` rule something else than one literal command: wildcards
+/// and the rule's own parentheses; chains and pipes, which `agy` matches part by part; and shell
+/// expansions and redirects, through which an agent could change what the line does.
+const RULE_SPECIALS: &[char] = &[
+    '*', '?', '(', ')', ';', '&', '|', '<', '>', '$', '`', '{', '}', '\r', '\n',
+];
+
+/// The `[verification] command` of the repository, if a confined agent may run it outside its
+/// sandbox: only when a rule can name it literally.
+pub(crate) fn verification_command(repo_root: &Path) -> Option<String> {
+    let config = match load_config(repo_root) {
+        Ok(config) => config,
+        Err(err) => {
+            warn!(%err, "relay.toml is unreadable; agy may not run the verification command outside its sandbox");
+            return None;
+        }
+    };
+    let command = config.verification.command.trim();
+    if command.contains(RULE_SPECIALS) || command.starts_with("regex:") {
+        warn!(
+            %command,
+            "no agy rule can name this verification command literally; agy agents will run it inside their sandbox"
+        );
+        return None;
+    }
+    Some(command.to_string()).filter(|command| !command.is_empty())
+}
+
+/// What goes in front of an `agy` agent's first turn, as `agy` has no system prompt flag.
+pub(crate) fn agy_system_prompt(repo_root: &Path, config: &SpawnConfig) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(prompt) = &config.append_system_prompt {
+        if !prompt.trim().is_empty() {
+            parts.push(prompt.trim_end().to_string());
+        }
+    }
+    if is_confined(&config.env) {
+        // Headless `agy` ends the turn without a reply on the first refusal, so say up front.
+        let mut note = format!(
+            "Relay confines this session to your workspace `{}`. Write files only inside it; its \
+             `{}` folders and `{MCP_JSON}` are read-only. Do not ask for more permissions or to \
+             bypass the sandbox: a refused action ends your turn without a reply. Terminal \
+             commands run in a sandbox without network access.",
+            config.workspace_path.display(),
+            GUARDED_FOLDERS.join("`, `")
+        );
+        if let Some(command) = verification_command(repo_root) {
+            note.push_str(&format!(
+                " One exception: you may run `{command}` with BypassSandbox set to true, exactly \
+                 as written, with nothing added to it."
+            ));
+        }
+        parts.push(note);
+    }
+    Some(parts.join("\n\n")).filter(|text| !text.is_empty())
+}
+
+/// Drop the options with which `agy` would approve by itself what confinement refuses.
+fn without_self_approval(args: &[String]) -> Vec<String> {
+    let mut kept = Vec::with_capacity(args.len());
+    let mut rest = args.iter().peekable();
+    while let Some(arg) = rest.next() {
+        let dropped = match arg.as_str() {
+            "--mode=auto" | "--dangerously-skip-permissions" => true,
+            "--mode" => rest.next_if(|value| value.as_str() == "auto").is_some(),
+            _ => false,
+        };
+        if dropped {
+            warn!(option = %arg, "a confined agy agent does not get this option; set {AGY_CONFINE_ENV}=off to allow it");
+        } else {
+            kept.push(arg.clone());
+        }
+    }
+    kept
+}
 
 impl AgentAdapter for AntigravityAdapter {
     fn cli_name(&self) -> &str {
@@ -52,6 +156,11 @@ impl AgentAdapter for AntigravityAdapter {
             }
         }
 
+        let confined = is_confined(&config.env);
+        if confined {
+            args.push("--sandbox".to_string());
+        }
+
         if let Some(settings_path) = &config.settings_path {
             args.push("--settings".to_string());
             args.push(settings_path.to_string_lossy().into_owned());
@@ -83,6 +192,9 @@ impl AgentAdapter for AntigravityAdapter {
         }
 
         args.extend(config.extra_args.iter().cloned());
+        if confined {
+            args = without_self_approval(&args);
+        }
 
         let mut env = config.env.clone();
         env.entry("RLY_AGENT_ID".to_string())
@@ -163,9 +275,7 @@ fn parse_agy_event(event: &str, val: &Value) -> Option<StreamEvent> {
         "step_update" => parse_agy_step(body),
         "result" => Some(StreamEvent::TurnComplete {
             session_id: first_str(body, &["conversation_id"]).map(ToString::to_string),
-            result_text: first_str(body, &["response"])
-                .map(ToString::to_string)
-                .or_else(|| body.get("error").map(error_text)),
+            result_text: result_text(body),
             usage: body
                 .get("usage")
                 .and_then(|usage| parse_token_usage(Some(usage), body)),
@@ -173,6 +283,32 @@ fn parse_agy_event(event: &str, val: &Value) -> Option<StreamEvent> {
         }),
         _ => None,
     }
+}
+
+/// The reply, plus what was refused: a refused action ends a headless turn with status
+/// `SUCCESS` and no reply, which would otherwise look like a turn that had nothing to say.
+fn result_text(body: &Value) -> Option<String> {
+    let reply = first_str(body, &["response"])
+        .map(ToString::to_string)
+        .or_else(|| body.get("error").map(error_text));
+    let denied: Vec<&str> = body
+        .get("denied_actions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|action| first_str(action, &["action"]))
+        .collect();
+    if denied.is_empty() {
+        return reply;
+    }
+    let refused = format!(
+        "agy refused permission for `{}` and ended the turn.",
+        denied.join("`, `")
+    );
+    Some(match reply.filter(|text| !text.trim().is_empty()) {
+        Some(text) => format!("{text}\n\n{refused}"),
+        None => refused,
+    })
 }
 
 /// Per-step `usage` is left to `StreamDecoder`.
@@ -318,9 +454,7 @@ fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {
                     }
                     "usage_update" | "usage" => {
                         let usage = parse_token_usage(
-                            update
-                                .get("usage")
-                                .or_else(|| update.get("usageMetadata")),
+                            update.get("usage").or_else(|| update.get("usageMetadata")),
                             update,
                         )?;
                         return Some(StreamEvent::Usage { usage });
@@ -331,7 +465,12 @@ fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {
             "session/init" | "session/created" => {
                 let session_id = first_str(
                     params,
-                    &["sessionId", "session_id", "conversationId", "conversation_id"],
+                    &[
+                        "sessionId",
+                        "session_id",
+                        "conversationId",
+                        "conversation_id",
+                    ],
                 )
                 .unwrap_or("unknown")
                 .to_string();
@@ -344,9 +483,7 @@ fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {
             }
             "session/usage" => {
                 let usage = parse_token_usage(
-                    params
-                        .get("usage")
-                        .or_else(|| params.get("usageMetadata")),
+                    params.get("usage").or_else(|| params.get("usageMetadata")),
                     params,
                 )?;
                 return Some(StreamEvent::Usage { usage });
@@ -354,15 +491,18 @@ fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {
             "session/prompt_complete" | "session/turn_complete" | "session/complete" => {
                 let session_id = first_str(
                     params,
-                    &["sessionId", "session_id", "conversationId", "conversation_id"],
+                    &[
+                        "sessionId",
+                        "session_id",
+                        "conversationId",
+                        "conversation_id",
+                    ],
                 )
                 .map(ToString::to_string);
-                let result_text = first_str(params, &["text", "result", "result_text"])
-                    .map(ToString::to_string);
+                let result_text =
+                    first_str(params, &["text", "result", "result_text"]).map(ToString::to_string);
                 let usage = parse_token_usage(
-                    params
-                        .get("usage")
-                        .or_else(|| params.get("usageMetadata")),
+                    params.get("usage").or_else(|| params.get("usageMetadata")),
                     params,
                 );
                 let is_error = params
@@ -394,8 +534,7 @@ fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {
                 let tool_name = first_str(params, &["name", "title", "tool_name"])
                     .unwrap_or("unknown_tool")
                     .to_string();
-                let tool_use_id =
-                    first_str(params, &["toolCallId", "id"]).map(ToString::to_string);
+                let tool_use_id = first_str(params, &["toolCallId", "id"]).map(ToString::to_string);
                 let input = params
                     .get("input")
                     .or_else(|| params.get("arguments"))
@@ -408,8 +547,7 @@ fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {
                 });
             }
             "tool/result" => {
-                let tool_use_id =
-                    first_str(params, &["toolCallId", "id"]).map(ToString::to_string);
+                let tool_use_id = first_str(params, &["toolCallId", "id"]).map(ToString::to_string);
                 let content = params
                     .get("content")
                     .or_else(|| params.get("output"))
@@ -436,15 +574,18 @@ fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {
         {
             let session_id = first_str(
                 result,
-                &["sessionId", "session_id", "conversationId", "conversation_id"],
+                &[
+                    "sessionId",
+                    "session_id",
+                    "conversationId",
+                    "conversation_id",
+                ],
             )
             .map(ToString::to_string);
-            let result_text = first_str(result, &["text", "result", "output"])
-                .map(ToString::to_string);
+            let result_text =
+                first_str(result, &["text", "result", "output"]).map(ToString::to_string);
             let usage = parse_token_usage(
-                result
-                    .get("usage")
-                    .or_else(|| result.get("usageMetadata")),
+                result.get("usage").or_else(|| result.get("usageMetadata")),
                 result,
             );
             let is_error = matches!(
@@ -464,7 +605,12 @@ fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {
 
         if let Some(session_id) = first_str(
             result,
-            &["sessionId", "session_id", "conversationId", "conversation_id"],
+            &[
+                "sessionId",
+                "session_id",
+                "conversationId",
+                "conversation_id",
+            ],
         ) {
             let model = first_str(result, &["model", "modelVersion"]).map(ToString::to_string);
             return Some(StreamEvent::SessionInit {
@@ -475,9 +621,7 @@ fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {
         }
 
         if let Some(usage) = parse_token_usage(
-            result
-                .get("usage")
-                .or_else(|| result.get("usageMetadata")),
+            result.get("usage").or_else(|| result.get("usageMetadata")),
             result,
         ) {
             return Some(StreamEvent::Usage { usage });

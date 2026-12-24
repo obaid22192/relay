@@ -2,14 +2,15 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::middleware;
-use axum::routing::{get, post};
+use axum::routing::{get, post, MethodRouter};
 use axum::Router;
 use rly_core::{
     Result, RlyError, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS,
-    ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_FORK, ROUTE_GATE_HEAL,
-    ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES,
-    ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC,
-    ROUTE_SHUTDOWN, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WS,
+    ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK,
+    ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT,
+    ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC,
+    ROUTE_SHUTDOWN, ROUTE_STATES, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL,
+    ROUTE_UI, ROUTE_WORKSPACES, ROUTE_WS,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -38,58 +39,80 @@ pub async fn bind_loopback_listener(host: &str, port: u16) -> Result<(TcpListene
     Ok((listener, local_addr))
 }
 
-/// Build the complete Axum router with:
-/// - Unauthenticated `GET /health`
-/// - Bearer-authenticated `/api/v1/*` and `POST /rpc`
-/// - Header-or-query-token-authenticated `GET /ws`
-pub fn build_router(state: Arc<DaemonState>) -> Router {
-    let protected_api = Router::new()
-        .route(ROUTE_STATUS, get(routes::status))
-        .route(ROUTE_SHUTDOWN, post(routes::shutdown))
-        .route(ROUTE_TEAMS, get(routes::list_teams))
-        .route(ROUTE_TEAMS_UP, post(routes::team_up))
-        .route(ROUTE_AGENTS, get(routes::list_agents))
-        .route(ROUTE_AGENTS_SPAWN, post(routes::spawn_agent))
-        .route("/api/v1/agents/:id", get(routes::get_agent))
-        .route("/api/v1/agents/:id/stop", post(routes::stop_agent))
-        .route("/api/v1/agents/:id/prompt", post(routes::prompt_agent))
-        .route("/api/v1/agents/:id/handoff", post(routes::handoff_agent))
-        .route("/api/v1/agents/:id/compute", post(routes::compute_agent))
-        .route(
+type Route = (&'static str, MethodRouter<Arc<DaemonState>>);
+
+/// Routes that answer without the `Authorization` header. `/ws` checks its token itself, because
+/// browsers can only send it in the query.
+pub(crate) fn open_routes() -> Vec<Route> {
+    vec![
+        (ROUTE_HEALTH, get(routes::health)),
+        (ROUTE_WS, get(routes::ws_handler)),
+        (ROUTE_UI, get(routes::ui)),
+        ("/ui/", get(routes::ui)),
+    ]
+}
+
+/// Routes behind the bearer token: `/api/v1/*` and `POST /rpc`.
+pub(crate) fn protected_routes() -> Vec<Route> {
+    vec![
+        (ROUTE_STATUS, get(routes::status)),
+        (ROUTE_DASHBOARD, get(routes::dashboard)),
+        (ROUTE_STATES, get(routes::list_states)),
+        ("/api/v1/states/:id", get(routes::get_state)),
+        (ROUTE_WORKSPACES, get(routes::list_workspaces)),
+        (ROUTE_SHUTDOWN, post(routes::shutdown)),
+        (ROUTE_TEAMS, get(routes::list_teams)),
+        (ROUTE_TEAMS_UP, post(routes::team_up)),
+        (ROUTE_AGENTS, get(routes::list_agents)),
+        (ROUTE_AGENTS_SPAWN, post(routes::spawn_agent)),
+        ("/api/v1/agents/:id", get(routes::get_agent)),
+        ("/api/v1/agents/:id/stop", post(routes::stop_agent)),
+        ("/api/v1/agents/:id/prompt", post(routes::prompt_agent)),
+        ("/api/v1/agents/:id/handoff", post(routes::handoff_agent)),
+        ("/api/v1/agents/:id/compute", post(routes::compute_agent)),
+        (
             "/api/v1/agents/:id/telemetry",
             post(routes::ingest_telemetry),
-        )
-        .route(ROUTE_APPROVALS, get(routes::list_approvals))
-        .route(
+        ),
+        (ROUTE_APPROVALS, get(routes::list_approvals)),
+        (
             "/api/v1/approvals/:id/resolve",
             post(routes::resolve_approval),
-        )
-        .route(ROUTE_BUS_SEND, post(routes::bus_send))
-        .route(ROUTE_BUS_MESSAGES, get(routes::bus_messages))
-        .route(ROUTE_CHECKPOINTS, post(routes::checkpoint))
-        .route(ROUTE_REWIND, post(routes::rewind))
-        .route(ROUTE_FORK, post(routes::fork))
-        .route(ROUTE_GATE_RUN, post(routes::gate_run))
-        .route(ROUTE_GATE_STATUS, get(routes::gate_status))
-        .route(ROUTE_GATE_HEAL, get(routes::gate_heal))
-        .route(ROUTE_PROMOTE, post(routes::promote))
-        .route(ROUTE_LEASES, get(routes::list_leases))
-        .route(ROUTE_LEASES_TOUCH, post(routes::touch_lease))
-        .route(ROUTE_LEASES_RELEASE, post(routes::release_leases))
-        .route(ROUTE_ALERTS, get(routes::list_alerts))
-        .route(ROUTE_HOOK_PRE_EDIT, post(routes::hook_pre_edit))
-        .route(ROUTE_TEAM_CONTROL, post(routes::team_control))
-        .route(ROUTE_RPC, post(routes::rpc_dispatch))
-        .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            require_bearer_auth,
-        ));
+        ),
+        (ROUTE_BUS_SEND, post(routes::bus_send)),
+        (ROUTE_BUS_MESSAGES, get(routes::bus_messages)),
+        (ROUTE_CHECKPOINTS, post(routes::checkpoint)),
+        (ROUTE_REWIND, post(routes::rewind)),
+        (ROUTE_FORK, post(routes::fork)),
+        (ROUTE_GATE_RUN, post(routes::gate_run)),
+        (ROUTE_GATE_STATUS, get(routes::gate_status)),
+        (ROUTE_GATE_HEAL, get(routes::gate_heal)),
+        (ROUTE_PROMOTE, post(routes::promote)),
+        (ROUTE_LEASES, get(routes::list_leases)),
+        (ROUTE_LEASES_TOUCH, post(routes::touch_lease)),
+        (ROUTE_LEASES_RELEASE, post(routes::release_leases)),
+        (ROUTE_ALERTS, get(routes::list_alerts)),
+        (ROUTE_HOOK_PRE_EDIT, post(routes::hook_pre_edit)),
+        (ROUTE_TEAM_CONTROL, post(routes::team_control)),
+        (ROUTE_RPC, post(routes::rpc_dispatch)),
+    ]
+}
 
-    Router::new()
-        .route(ROUTE_HEALTH, get(routes::health))
-        .route(ROUTE_WS, get(routes::ws_handler))
-        .merge(protected_api)
-        .with_state(state)
+/// Build the complete Axum router: [`open_routes`], and [`protected_routes`] behind the
+/// bearer-token check.
+pub fn build_router(state: Arc<DaemonState>) -> Router {
+    let collect = |routes: Vec<Route>| {
+        routes
+            .into_iter()
+            .fold(Router::new(), |router, (path, methods)| {
+                router.route(path, methods)
+            })
+    };
+    let protected = collect(protected_routes()).route_layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        require_bearer_auth,
+    ));
+    collect(open_routes()).merge(protected).with_state(state)
 }
 
 /// Serve the daemon router until the shutdown watch channel transitions to `true`.

@@ -224,7 +224,9 @@ function localHelper(): number {
         .iter()
         .find(|e| e.specifier == "./token" && e.imported_names.iter().any(|n| n == "Token"))
         .unwrap_or_else(|| panic!("expected ./token import edge: {:?}", ts_file.imports));
-    assert!(token_import.imported_names.contains(&"parseToken".to_string()));
+    assert!(token_import
+        .imported_names
+        .contains(&"parseToken".to_string()));
     assert!(token_import.resolved_files.is_empty());
 
     // TSX
@@ -244,7 +246,8 @@ export function SessionBanner({ session }: { session: UserSession }) {
     assert!(tsx_file
         .imports
         .iter()
-        .any(|e| e.specifier == "../auth/session" && e.imported_names.contains(&"UserSession".to_string())));
+        .any(|e| e.specifier == "../auth/session"
+            && e.imported_names.contains(&"UserSession".to_string())));
 
     // JavaScript with require()
     let js_src = r#"const { formatPrice } = require("./price");
@@ -335,7 +338,8 @@ def _internal_helper():
         py_file
             .imports
             .iter()
-            .any(|e| e.specifier.contains("session") && e.imported_names.contains(&"UserSession".to_string())),
+            .any(|e| e.specifier.contains("session")
+                && e.imported_names.contains(&"UserSession".to_string())),
         "expected relative Python import edge, got {:?}",
         py_file.imports
     );
@@ -459,7 +463,10 @@ fn treesitter_import_resolution_and_workspace_skip_dirs() {
 
     // Python files (relative + package __init__.py)
     write_file_utf8(&root.join("pypkg/__init__.py"), "");
-    write_file_utf8(&root.join("pypkg/session.py"), "class UserSession:\n    pass\n");
+    write_file_utf8(
+        &root.join("pypkg/session.py"),
+        "class UserSession:\n    pass\n",
+    );
     write_file_utf8(
         &root.join("pypkg/models/__init__.py"),
         "class Order:\n    pass\n",
@@ -609,7 +616,9 @@ fn treesitter_content_hash_stability_syntax_errors_and_unsupported_extensions() 
     let idx_crlf = idx
         .index_source("src/lib.rs", crlf_reformatted)
         .expect("crlf");
-    let idx_changed = idx.index_source("src/lib.rs", sig_changed).expect("changed");
+    let idx_changed = idx
+        .index_source("src/lib.rs", sig_changed)
+        .expect("changed");
 
     assert_eq!(
         find_sym(&idx_lf.symbols, "verify").content_hash,

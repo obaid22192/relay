@@ -152,7 +152,9 @@ fn extract_impl_type_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str
         "reference_type" | "pointer_type" => node
             .child_by_field_name("type")
             .and_then(|t| extract_impl_type_name(t, source)),
-        _ => node_text(node, source).map(str::trim).filter(|s| !s.is_empty()),
+        _ => node_text(node, source)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     }
 }
 

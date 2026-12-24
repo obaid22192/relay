@@ -30,7 +30,7 @@ use crate::slice3_tests::{
 use crate::tests::run_git;
 
 /// One model call: `context` tokens in the window, of which `cached` were resent from the cache.
-fn call(context: u64, cached: u64) -> TokenUsage {
+pub(crate) fn call(context: u64, cached: u64) -> TokenUsage {
     TokenUsage {
         input_tokens: context - cached - 500,
         output_tokens: 500,
@@ -68,13 +68,13 @@ fn windows(default: u64, configured: &[(&str, u64)]) -> RelayConfig {
     }
 }
 
-fn close(actual: f64, expected: f64) -> bool {
+pub(crate) fn close(actual: f64, expected: f64) -> bool {
     (actual - expected).abs() < 1e-6
 }
 
 impl Fixture {
     /// Emit stream events and wait until the daemon has handled all of them.
-    async fn stream(&self, agent: &str, events: impl IntoIterator<Item = StreamEvent>) {
+    pub(crate) async fn stream(&self, agent: &str, events: impl IntoIterator<Item = StreamEvent>) {
         let mut seen = self.state.events_tx.subscribe();
         for event in events {
             self.mock.emit_stream(agent, event);
@@ -93,7 +93,7 @@ impl Fixture {
         .await;
     }
 
-    async fn telemetry(&self, agent: &str) -> rly_core::AgentTelemetry {
+    pub(crate) async fn telemetry(&self, agent: &str) -> rly_core::AgentTelemetry {
         let map = self.state.telemetry.read().await;
         map.get(agent).cloned().expect("telemetry")
     }
@@ -114,23 +114,27 @@ impl Fixture {
         self.mock.handoff_calls.read().await.len()
     }
 
-    fn rows(&self, namespace: &str) -> Vec<(String, String)> {
+    pub(crate) fn rows(&self, namespace: &str) -> Vec<(String, String)> {
         let rows = self.state.store.list_daemon_state(namespace);
         rows.expect("list daemon state")
     }
 
     /// Stop this daemon and start another one with `config` on the same repo.
-    async fn restart_with(self, config: &RelayConfig) -> Self {
+    pub(crate) async fn restart_with(self, config: &RelayConfig) -> Self {
         let repo = self.stop().await;
         replace_config(repo.path(), config);
         Self::start_in(repo).await
     }
 
-    async fn restart(self) -> Self {
+    pub(crate) async fn restart(self) -> Self {
         Self::start_in(self.stop().await).await
     }
 
-    async fn error_of<B: serde::Serialize>(&self, route: &str, body: &B) -> (StatusCode, String) {
+    pub(crate) async fn error_of<B: serde::Serialize>(
+        &self,
+        route: &str,
+        body: &B,
+    ) -> (StatusCode, String) {
         let res = self.post_raw(route, body).await;
         let status = res.status();
         let error: ApiErrorBody = res.json().await.expect("error body");
@@ -139,7 +143,7 @@ impl Fixture {
 }
 
 /// `write_default_config` leaves an existing file alone.
-fn replace_config(repo_root: &Path, config: &RelayConfig) {
+pub(crate) fn replace_config(repo_root: &Path, config: &RelayConfig) {
     fs::remove_file(repo_root.join(RELAY_CONFIG_FILE)).expect("remove config");
     write_default_config(repo_root, config).expect("write config");
 }
@@ -703,7 +707,7 @@ async fn leftover_queue_is_run_once_on_start() {
 }
 
 /// Writes its pid to `pid_file`, then takes a minute.
-fn slow_check(pid_file: &Path) -> String {
+pub(crate) fn slow_check(pid_file: &Path) -> String {
     let file = pid_file.display();
     if cfg!(windows) {
         format!(
@@ -823,7 +827,7 @@ async fn pre_edit_only_shows_alerts_about_the_edited_file() {
 // Promotion
 // ---------------------------------------------------------------------------------------------
 
-fn promote_onto(branch: &str, workspace: Option<&str>) -> PromoteApiRequest {
+pub(crate) fn promote_onto(branch: &str, workspace: Option<&str>) -> PromoteApiRequest {
     PromoteApiRequest {
         workspace: workspace.map(str::to_string),
         target_branch: Some(branch.to_string()),

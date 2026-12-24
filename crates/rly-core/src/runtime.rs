@@ -444,7 +444,10 @@ pub fn format_handoff_system_prompt(
 
     let mut decisions: Vec<String> = brief.pinned_decisions.clone();
     for msg in team_decisions {
-        if !decisions.iter().any(|existing| existing.contains(&msg.body)) {
+        if !decisions
+            .iter()
+            .any(|existing| existing.contains(&msg.body))
+        {
             decisions.push(format!("[{}] {}", msg.from_agent, msg.body));
         }
     }
@@ -485,7 +488,9 @@ mod tests {
             ..TokenUsage::default()
         };
         // Three model calls of one turn, each resending most of the same context.
-        for (input, cache_read, output) in [(20_000, 0, 100), (500, 20_100, 200), (300, 20_800, 136)] {
+        for (input, cache_read, output) in
+            [(20_000, 0, 100), (500, 20_100, 200), (300, 20_800, 136)]
+        {
             total.accumulate(&TokenUsage {
                 input_tokens: input,
                 cache_read_tokens: cache_read,
@@ -528,14 +533,28 @@ mod tests {
     #[test]
     fn context_window_resolution_prefers_reported_then_longest_prefix_then_default() {
         let mut cfg = TelemetryConfig::default();
-        assert_eq!(cfg.resolve_context_window("anything", None), DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(
+            cfg.resolve_context_window("anything", None),
+            DEFAULT_CONTEXT_WINDOW
+        );
         cfg.default_context_window = 128_000;
-        cfg.context_windows.insert("gemini-4".to_string(), 1_000_000);
-        cfg.context_windows.insert("Gemini-4-Neon".to_string(), 2_000_000);
+        cfg.context_windows
+            .insert("gemini-4".to_string(), 1_000_000);
+        cfg.context_windows
+            .insert("Gemini-4-Neon".to_string(), 2_000_000);
         cfg.context_windows.insert("broken".to_string(), 0);
-        assert_eq!(cfg.resolve_context_window("gemini-4-neon-high", None), 2_000_000);
-        assert_eq!(cfg.resolve_context_window("gemini-4-carbon-low", Some(0)), 1_000_000);
-        assert_eq!(cfg.resolve_context_window("gemini-4-neon-high", Some(400_000)), 400_000);
+        assert_eq!(
+            cfg.resolve_context_window("gemini-4-neon-high", None),
+            2_000_000
+        );
+        assert_eq!(
+            cfg.resolve_context_window("gemini-4-carbon-low", Some(0)),
+            1_000_000
+        );
+        assert_eq!(
+            cfg.resolve_context_window("gemini-4-neon-high", Some(400_000)),
+            400_000
+        );
         assert_eq!(cfg.resolve_context_window("claude-opus-5-6", None), 128_000);
         assert_eq!(cfg.resolve_context_window("broken-model", None), 128_000);
     }

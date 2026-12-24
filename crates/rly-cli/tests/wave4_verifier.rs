@@ -26,7 +26,15 @@ fn gate_run_does_not_wait_for_a_background_child_of_the_verifier() {
     run_rly_ok(&repo.root, &["init"]);
     run_rly_ok(
         &repo.root,
-        &["ws", "create", "ws-bg", "--agent", "worker-bg", "--cli", "claude"],
+        &[
+            "ws",
+            "create",
+            "ws-bg",
+            "--agent",
+            "worker-bg",
+            "--cli",
+            "claude",
+        ],
     );
     write_file_utf8(
         &resolve_workspace_path(&repo.root, "ws-bg").join("src/unrelated.rs"),
@@ -34,9 +42,21 @@ fn gate_run_does_not_wait_for_a_background_child_of_the_verifier() {
     );
     let checkpoint = run_rly_json(
         &repo.root,
-        &["checkpoint", "ws-bg", "-m", "bg child", "--ready", "--agent", "worker-bg", "--json"],
+        &[
+            "checkpoint",
+            "ws-bg",
+            "-m",
+            "bg child",
+            "--ready",
+            "--agent",
+            "worker-bg",
+            "--json",
+        ],
     );
-    let id = checkpoint["id"].as_str().expect("checkpoint id").to_string();
+    let id = checkpoint["id"]
+        .as_str()
+        .expect("checkpoint id")
+        .to_string();
 
     let started = Instant::now();
     run_rly_ok(&repo.root, &["gate", "run"]);

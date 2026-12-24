@@ -3,19 +3,27 @@
 //! Utilization is the context gauge of the latest model call over the model's context window;
 //! billing counters only add up to session totals. Usage reported while a turn is running updates
 //! the numbers, but handoffs are decided when the turn ends.
+//!
+//! An agent's telemetry is saved to the store, so that its bill, handoff count and gate-failure
+//! count go on after a restart of `rlyd`. Its context gauge does not: the process it measured is
+//! gone, so the gauge reads zero until the agent's next process reports one.
 
+use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rly_core::{
     now_ms, AgentStatus, AgentTelemetry, ApprovalKind, ComputeProfile, ContextPolicy, DaemonEvent,
     GovernanceMode, HandoffOutcome, HandoffRequest, HandoffTrigger, PendingApproval, Result,
     RlyError, StreamEvent, TelemetryConfig, TelemetryIngestRequest, TelemetryIngestResponse,
-    TokenUsage,
+    TokenUsage, DAEMON_NS_TELEMETRY,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::{Mutex, Notify, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::leases::lock;
 use crate::selfheal;
@@ -25,6 +33,134 @@ const DEFAULT_WARN_AT: f32 = 0.75;
 const DEFAULT_COMPACT_AT: f32 = 0.85;
 const DEFAULT_STRATEGY: &str = "auto_handoff_respawn";
 const CONSECUTIVE_GATE_FAILURE_THRESHOLD: u32 = 2;
+
+/// Changes are saved right away, but not more often than this. A killed daemon loses at most the
+/// changes of one interval.
+const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Telemetry by agent id. Every write wakes the saver (see [`spawn_saver`]).
+#[derive(Default)]
+pub struct TelemetryMap {
+    agents: RwLock<BTreeMap<String, AgentTelemetry>>,
+    changed: Notify,
+    /// The rows as last written to the store.
+    saved: Mutex<BTreeMap<String, String>>,
+}
+
+impl TelemetryMap {
+    pub async fn read(&self) -> RwLockReadGuard<'_, BTreeMap<String, AgentTelemetry>> {
+        self.agents.read().await
+    }
+
+    pub async fn write(&self) -> TelemetryWriteGuard<'_> {
+        TelemetryWriteGuard {
+            agents: self.agents.write().await,
+            changed: &self.changed,
+        }
+    }
+}
+
+pub struct TelemetryWriteGuard<'a> {
+    agents: RwLockWriteGuard<'a, BTreeMap<String, AgentTelemetry>>,
+    changed: &'a Notify,
+}
+
+impl Deref for TelemetryWriteGuard<'_> {
+    type Target = BTreeMap<String, AgentTelemetry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.agents
+    }
+}
+
+impl DerefMut for TelemetryWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.agents
+    }
+}
+
+impl Drop for TelemetryWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.changed.notify_one();
+    }
+}
+
+/// Background task that keeps the saved telemetry up to date until the daemon shuts down.
+pub fn spawn_saver(state: Arc<DaemonState>) -> JoinHandle<()> {
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        while !state.is_shutting_down() {
+            tokio::select! {
+                _ = shutdown_rx.changed() => continue,
+                _ = state.telemetry.changed.notified() => save(&state).await,
+            }
+            // Changes made in the meantime are waiting as one permit.
+            tokio::select! {
+                _ = shutdown_rx.changed() => {}
+                _ = tokio::time::sleep(SAVE_INTERVAL) => {}
+            }
+        }
+    })
+}
+
+/// Write the telemetry that changed since the last call.
+pub async fn save(state: &Arc<DaemonState>) {
+    let mut saved = state.telemetry.saved.lock().await;
+    let mut changed = Vec::new();
+    for (agent_id, tel) in state.telemetry.read().await.iter() {
+        match serde_json::to_string(tel) {
+            Ok(row) if saved.get(agent_id) != Some(&row) => changed.push((agent_id.clone(), row)),
+            Ok(_) => {}
+            Err(err) => warn!(agent_id, error = %err, "cannot serialize telemetry"),
+        }
+    }
+    if changed.is_empty() {
+        return;
+    }
+    let written = state
+        .blocking(move |state| {
+            for (agent_id, row) in &changed {
+                state
+                    .store
+                    .put_daemon_state(DAEMON_NS_TELEMETRY, agent_id, row)?;
+            }
+            Ok(changed)
+        })
+        .await;
+    match written {
+        Ok(rows) => saved.extend(rows),
+        Err(err) => warn!(error = %err, "failed to save telemetry"),
+    }
+}
+
+/// Go on with the totals of previous daemons. Must run before any agent starts.
+pub async fn restore(state: &Arc<DaemonState>) -> Result<()> {
+    let rows = state
+        .blocking(|state| state.store.list_daemon_state(DAEMON_NS_TELEMETRY))
+        .await?;
+    let mut agents = state.telemetry.write().await;
+    for (agent_id, row) in rows {
+        let mut tel: AgentTelemetry = match serde_json::from_str(&row) {
+            Ok(tel) => tel,
+            Err(err) => {
+                warn!(agent_id, error = %err, "unreadable telemetry row");
+                continue;
+            }
+        };
+        // No agent process outlives its daemon.
+        tel.status = AgentStatus::Stopped;
+        tel.pid = None;
+        tel.session_id = None;
+        let window = new_session(&mut tel, None);
+        lock(&state.session_windows).insert(agent_id.clone(), window);
+        refresh_utilization(state, &mut tel);
+        agents.insert(agent_id, tel);
+    }
+    if !agents.is_empty() {
+        info!(agents = agents.len(), "continuing agent telemetry");
+    }
+    Ok(())
+}
 
 /// What the daemon knows about the context window of an agent's current process.
 #[derive(Debug, Clone, Default)]
@@ -545,23 +681,14 @@ async fn evaluate_policy_and_act(
         governance_mode == GovernanceMode::Autonomous && strategy == "auto_handoff_respawn";
 
     if should_auto_execute {
-        // Prevent duplicate concurrent automatic handoffs for the same agent.
-        {
-            let mut in_flight = state.handoff_in_flight.write().await;
-            if !in_flight.insert(agent_id.to_string()) {
-                return Ok((None, None));
-            }
-        }
-        let result = state
-            .execute_handoff_now(
+        let outcome = state
+            .handoff_unless_running(
                 handoff_req,
                 policy_record.cli_binary_override,
                 policy_record.dry_run,
             )
-            .await;
-        state.handoff_in_flight.write().await.remove(agent_id);
-        let outcome = result?;
-        return Ok((Some(outcome), None));
+            .await?;
+        return Ok((outcome, None));
     }
 
     // Supervised mode or `supervised_handoff` strategy: avoid duplicating an already-pending
@@ -586,11 +713,11 @@ async fn evaluate_policy_and_act(
             trigger_reason,
             None,
             Some(trigger_kind),
-            Some(DeferredApprovalAction::Handoff {
+            DeferredApprovalAction::Handoff {
                 request: handoff_req,
                 cli_binary_override: policy_record.cli_binary_override,
                 dry_run: policy_record.dry_run,
-            }),
+            },
         )
         .await;
 

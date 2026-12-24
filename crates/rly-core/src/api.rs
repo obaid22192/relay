@@ -11,7 +11,7 @@ use crate::runtime::{
 use crate::semantic::{LeaseCollision, SelfHealStatus, SemanticAlert};
 use crate::types::{
     AgentMessage, AgentRole, ComputeProfile, EffortLevel, GateRunOutcome, GateStatus,
-    GovernanceMode, SemanticLease, StateNode, TeamBlueprint, WorkspaceRecord,
+    GovernanceMode, PromoteResult, SemanticLease, StateNode, TeamBlueprint, WorkspaceRecord,
 };
 
 pub const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
@@ -57,6 +57,28 @@ pub const ROUTE_GATE_HEAL: &str = "/api/v1/gate/heal";
 pub const ROUTE_PROMOTE: &str = "/api/v1/promote";
 /// JSON-RPC 2.0 mirror of [`ROUTE_PROMOTE`] (same params and result).
 pub const RPC_PROMOTE: &str = "promote";
+
+/// `GET` -> [`DashboardSnapshot`]: everything an operator surface (`rly tui`, the web page)
+/// needs to draw itself, in one authenticated call. Verification reports in it are
+/// truncated to [`LIST_REPORT_TAIL_BYTES`].
+pub const ROUTE_DASHBOARD: &str = "/api/v1/dashboard";
+/// `GET` -> [`StatesResponse`] (query: [`StatesQuery`]), reports truncated like the dashboard.
+/// `GET /api/v1/states/:id` (id or unique prefix) -> the full [`StateNode`], 404 when unknown.
+pub const ROUTE_STATES: &str = "/api/v1/states";
+/// `GET` -> `Vec<WorkspaceRecord>`.
+pub const ROUTE_WORKSPACES: &str = "/api/v1/workspaces";
+/// `GET` -> the static operator web page (HTML with inline CSS and JS, no secrets in it).
+/// Served **without** authentication; the page asks for the bearer token and sends it with
+/// every API call. Sub-paths (`/ui/...`) are reserved for its assets.
+pub const ROUTE_UI: &str = "/ui";
+/// JSON-RPC 2.0 mirrors of [`ROUTE_DASHBOARD`] and [`ROUTE_STATES`].
+pub const RPC_DASHBOARD: &str = "dashboard";
+pub const RPC_STATES_LIST: &str = "states.list";
+
+/// `stdout` / `stderr` bytes kept per verification report in list routes.
+pub const LIST_REPORT_TAIL_BYTES: usize = 4096;
+/// State nodes returned by [`ROUTE_STATES`] and [`ROUTE_DASHBOARD`] when no limit is given.
+pub const DEFAULT_STATES_LIMIT: usize = 200;
 
 /// JSON-RPC 2.0 method names mirroring the Slice 3 REST routes on `POST /rpc`.
 pub const RPC_LEASES_LIST: &str = "leases.list";
@@ -164,6 +186,26 @@ pub enum DaemonEvent {
     /// Closed-loop self-heal state changed (diagnostics routed / healed / exhausted).
     SelfHeal {
         status: SelfHealStatus,
+    },
+    /// A checkpoint was recorded (any workspace, ready for the gate or not).
+    StateNodeCreated {
+        node: StateNode,
+    },
+    /// A workspace was created, forked, rewound or had its compute profile changed.
+    WorkspaceUpdated {
+        workspace: WorkspaceRecord,
+    },
+    /// The Shadow Gate started working through these queued states, in this order.
+    /// `GateUpdate` follows when the run ends with an outcome. A run that ends in an error
+    /// sends nothing more, so clients take the idle state from `GateActivity` in the next
+    /// snapshot, not from `GateUpdate` alone. A run over an empty queue has no ids.
+    GateRunStarted {
+        state_ids: Vec<String>,
+        started_at_ms: u64,
+    },
+    /// `rly promote` committed verified states to a branch.
+    Promoted {
+        result: PromoteResult,
     },
     DaemonShuttingDown {
         pid: u32,
@@ -559,4 +601,51 @@ pub struct PromoteApiRequest {
     pub team_blueprint: Option<String>,
     #[serde(default)]
     pub commit_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatesQuery {
+    /// Workspace id or name; every workspace when omitted. Unknown workspaces are a 404.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Return only the newest `limit` nodes ([`DEFAULT_STATES_LIMIT`] when omitted, `0` = all).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatesResponse {
+    /// Oldest first. `parents` may name nodes that the limit cut off.
+    pub nodes: Vec<StateNode>,
+    /// Number of nodes that match the query before the limit was applied.
+    pub total: usize,
+}
+
+/// What the Shadow Gate is doing right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateActivity {
+    pub running: bool,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    /// States of the run in progress, in queue order (empty when idle).
+    #[serde(default)]
+    pub state_ids: Vec<String>,
+}
+
+/// One consistent picture of the daemon for operator surfaces. Clients fetch it on start
+/// and after a reconnect, then keep it current from `DaemonEvent`s on `/ws` (or simply
+/// fetch it again when an event arrives).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DashboardSnapshot {
+    pub generated_at_ms: u64,
+    pub status: DaemonStatusResponse,
+    pub workspaces: Vec<WorkspaceRecord>,
+    /// The newest [`DEFAULT_STATES_LIMIT`] state nodes of all workspaces, oldest first.
+    pub nodes: Vec<StateNode>,
+    pub nodes_total: usize,
+    pub gate_activity: GateActivity,
+    pub self_heal: SelfHealResponse,
+    pub leases: Vec<SemanticLease>,
+    /// The branch `rly promote` would commit to by default.
+    pub promote_target_branch: String,
 }

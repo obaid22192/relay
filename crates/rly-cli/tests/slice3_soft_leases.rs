@@ -213,8 +213,7 @@ export function createSession(userId: string, token: string): UserSession {
         "expected DaemonEvent::LeaseUpdated for UserSession over /ws"
     );
 
-    let expected_alert =
-        format_semantic_alert("worker-auth", "UserSession", "src/auth/session.ts");
+    let expected_alert = format_semantic_alert("worker-auth", "UserSession", "src/auth/session.ts");
     assert_eq!(
         expected_alert,
         "SEMANTIC ALERT: 'worker-auth' holds an active lease on 'UserSession' \
@@ -619,7 +618,10 @@ export function createSession(userId: string, token: string): UserSession {
     );
 
     // 10. Revert src/auth/session.ts -> lease released
-    write_file_utf8(&ws_auth_path.join("src/auth/session.ts"), &original_session_ts);
+    write_file_utf8(
+        &ws_auth_path.join("src/auth/session.ts"),
+        &original_session_ts,
+    );
     let revert_resp: LeaseTouchResponse = client
         .post(format!("{base}{ROUTE_LEASES_TOUCH}"))
         .bearer_auth(&lock.token)
@@ -838,13 +840,15 @@ pub fn verify_session(session: &UserSession) -> bool {
     assert_eq!(touch_resp.status(), StatusCode::OK);
     let touched: LeaseTouchResponse = touch_resp.json().await.expect("parse touch");
     assert!(
-        touched.leases.iter().any(|l| l.symbol_name == "UserSession"),
+        touched
+            .leases
+            .iter()
+            .any(|l| l.symbol_name == "UserSession"),
         "expected UserSession lease on src/auth/session.rs, got {:?}",
         touched.leases
     );
 
-    let expected_alert =
-        format_semantic_alert("worker-auth", "UserSession", "src/auth/session.rs");
+    let expected_alert = format_semantic_alert("worker-auth", "UserSession", "src/auth/session.rs");
 
     // worker-checkout pre-edits src/checkout.rs -> ImportCoupled collision AND allow = false
     let resp = client

@@ -1,9 +1,9 @@
 mod common;
 
 use common::{
-    checkpoint_and_get_state, git_branches, git_log_oneline, git_status_porcelain, list_state_nodes,
-    read_file_utf8, resolve_workspace_path, run_git_ok, run_rly_ok, write_file_utf8, FixtureOptions,
-    TestRepo,
+    checkpoint_and_get_state, git_branches, git_log_oneline, git_status_porcelain,
+    list_state_nodes, read_file_utf8, resolve_workspace_path, run_git_ok, run_rly_ok,
+    write_file_utf8, FixtureOptions, TestRepo,
 };
 
 #[test]
@@ -37,7 +37,9 @@ fn canonical_git_remains_unpolluted_across_agent_vcs_lifecycle() {
     // 2. rly ws create
     run_rly_ok(
         &repo.root,
-        &["ws", "create", "ws-alpha", "--agent", "worker-a", "--cli", "claude"],
+        &[
+            "ws", "create", "ws-alpha", "--agent", "worker-a", "--cli", "claude",
+        ],
     );
     let ws_alpha = resolve_workspace_path(&repo.root, "ws-alpha");
     assert!(ws_alpha.exists(), "workspace directory should exist");

@@ -1,6 +1,8 @@
+mod browser;
 mod cli;
 mod commands;
 mod format;
+mod tui;
 
 use std::process::ExitCode;
 

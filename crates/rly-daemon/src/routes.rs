@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
@@ -11,9 +11,9 @@ use rly_core::{
     BusSendRequest, CheckpointApiRequest, CheckpointApiResponse, ForkApiRequest, HealthResponse,
     HookPreEditRequest, JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseTouchRequest,
     LeasesQuery, PromoteApiRequest, PromptAgentRequest, ResolveApprovalRequest, RewindApiRequest,
-    RlyError, SpawnAgentRequest, TeamControlRequest, TeamUpRequest, TelemetryIngestRequest,
-    RPC_ALERTS_LIST, RPC_GATE_HEAL, RPC_LEASES_LIST, RPC_LEASES_RELEASE, RPC_LEASES_TOUCH,
-    RPC_PROMOTE,
+    RlyError, SpawnAgentRequest, StatesQuery, TeamControlRequest, TeamUpRequest,
+    TelemetryIngestRequest, RPC_ALERTS_LIST, RPC_DASHBOARD, RPC_GATE_HEAL, RPC_LEASES_LIST,
+    RPC_LEASES_RELEASE, RPC_LEASES_TOUCH, RPC_PROMOTE, RPC_STATES_LIST,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth::{extract_bearer_header, is_valid_token, unauthorized_response};
 use crate::bus;
+use crate::dashboard;
 use crate::leases;
 use crate::selfheal;
 use crate::state::DaemonState;
@@ -42,6 +43,7 @@ impl IntoResponse for ApiError {
             RlyError::AgentNotFound(_) => (StatusCode::NOT_FOUND, "agent_not_found"),
             RlyError::WorkspaceNotFound(_) => (StatusCode::NOT_FOUND, "workspace_not_found"),
             RlyError::StateNodeNotFound(_) => (StatusCode::NOT_FOUND, "state_node_not_found"),
+            RlyError::AmbiguousStateNode(_) => (StatusCode::BAD_REQUEST, "ambiguous_state_node"),
             RlyError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "invalid_argument"),
             RlyError::Config(_) => (StatusCode::BAD_REQUEST, "config_error"),
             RlyError::WorkspaceAlreadyExists(_) => (StatusCode::CONFLICT, "workspace_exists"),
@@ -49,6 +51,7 @@ impl IntoResponse for ApiError {
             RlyError::NothingToPromote(_) => (StatusCode::CONFLICT, "nothing_to_promote"),
             RlyError::DirtyWorkingTree(_) => (StatusCode::CONFLICT, "dirty_working_tree"),
             RlyError::PromoteConflict(_) => (StatusCode::CONFLICT, "promote_conflict"),
+            RlyError::CheckoutNotSynced(_) => (StatusCode::CONFLICT, "checkout_not_synced"),
             RlyError::NotInitialized(_) => (StatusCode::PRECONDITION_FAILED, "not_initialized"),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         };
@@ -76,8 +79,73 @@ pub async fn health(State(state): State<Arc<DaemonState>>) -> Json<HealthRespons
     })
 }
 
+/// The operator page, compiled into the binary. It is public, so nothing may be filled in here.
+const UI_PAGE: &str = include_str!("../ui/index.html");
+
+/// Inline script and style only, and no connection to anything but this daemon.
+const UI_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; \
+    style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'";
+
+const UI_HEADERS: [(HeaderName, &str); 6] = [
+    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+    (header::CACHE_CONTROL, "no-store"),
+    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (header::REFERRER_POLICY, "no-referrer"),
+    (header::X_FRAME_OPTIONS, "DENY"),
+    (header::CONTENT_SECURITY_POLICY, UI_CONTENT_SECURITY_POLICY),
+];
+
+/// `GET /ui` — the static operator page, unauthenticated.
+pub async fn ui() -> Response {
+    (UI_HEADERS, UI_PAGE).into_response()
+}
+
+/// `GET /api/v1/dashboard`
+pub async fn dashboard(
+    State(state): State<Arc<DaemonState>>,
+) -> ApiResult<rly_core::DashboardSnapshot> {
+    Ok(Json(dashboard::snapshot(&state).await?))
+}
+
+/// `GET /api/v1/states`
+pub async fn list_states(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<StatesQuery>,
+) -> ApiResult<rly_core::StatesResponse> {
+    let resp = state
+        .blocking(move |state| dashboard::states(state, &query))
+        .await?;
+    Ok(Json(resp))
+}
+
+/// `GET /api/v1/states/:id`
+pub async fn get_state(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> ApiResult<rly_core::StateNode> {
+    let node = state
+        .blocking(move |state| {
+            let node = state.store.get_state_node(&id)?;
+            node.ok_or(RlyError::StateNodeNotFound(id))
+        })
+        .await?;
+    Ok(Json(node))
+}
+
+/// `GET /api/v1/workspaces`
+pub async fn list_workspaces(
+    State(state): State<Arc<DaemonState>>,
+) -> ApiResult<Vec<rly_core::WorkspaceRecord>> {
+    let workspaces = state
+        .blocking(|state| state.store.list_workspaces())
+        .await?;
+    Ok(Json(workspaces))
+}
+
 /// `GET /api/v1/status`
-pub async fn status(State(state): State<Arc<DaemonState>>) -> ApiResult<rly_core::DaemonStatusResponse> {
+pub async fn status(
+    State(state): State<Arc<DaemonState>>,
+) -> ApiResult<rly_core::DaemonStatusResponse> {
     let resp = state.status().await?;
     Ok(Json(resp))
 }
@@ -259,9 +327,7 @@ pub async fn gate_run(
 }
 
 /// `GET /api/v1/gate/status`
-pub async fn gate_status(
-    State(state): State<Arc<DaemonState>>,
-) -> ApiResult<rly_core::GateStatus> {
+pub async fn gate_status(State(state): State<Arc<DaemonState>>) -> ApiResult<rly_core::GateStatus> {
     let status = state.gate_status().await?;
     Ok(Json(status))
 }
@@ -456,8 +522,9 @@ pub async fn rpc_dispatch(
             .and_then(|v| Ok(serde_json::to_value(v)?))
             .map_err(|e| (-32000, e.to_string())),
 
-        "agents.list" => serde_json::to_value(state.list_agents().await)
-            .map_err(|e| (-32000, e.to_string())),
+        "agents.list" => {
+            serde_json::to_value(state.list_agents().await).map_err(|e| (-32000, e.to_string()))
+        }
 
         "agents.handoff" => match serde_json::from_value::<RpcHandoffParams>(req.params) {
             Ok(params) => state
@@ -493,6 +560,15 @@ pub async fn rpc_dispatch(
                 .map_err(|e| (-32000, e.to_string())),
             Err(e) => Err((-32602, format!("invalid params for hook.pre_edit: {e}"))),
         },
+
+        RPC_DASHBOARD => dashboard::snapshot(&state)
+            .await
+            .and_then(|v| Ok(serde_json::to_value(v)?))
+            .map_err(|e| (-32000, e.to_string())),
+
+        RPC_STATES_LIST => {
+            rpc_blocking(&state, RPC_STATES_LIST, req.params, dashboard::states).await
+        }
 
         RPC_LEASES_LIST => rpc_blocking(&state, RPC_LEASES_LIST, req.params, leases::list).await,
 

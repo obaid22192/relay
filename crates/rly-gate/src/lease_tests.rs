@@ -154,7 +154,8 @@ fn check_edit_detects_all_three_collision_kinds_respects_imports_and_excludes_se
     let session_mod = "export interface UserSession {\n    id: string;\n    orgId: string;\n}\n\nexport interface AuditLog {\n    ts: number;\n    actor: string;\n}\n";
     let checkout_src = "import { UserSession } from './auth/session';\nexport function runCheckout(s: UserSession) { return s.id; }\n";
     let audit_src = "import { AuditLog } from './auth/session';\nexport function log(a: AuditLog) { return a.ts; }\n";
-    let wildcard_src = "import * as auth from './auth/session';\nexport function dump() { return auth; }\n";
+    let wildcard_src =
+        "import * as auth from './auth/session';\nexport function dump() { return auth; }\n";
     let unrelated_src = "export function unrelated() { return 42; }\n";
 
     write_file(root, "src/auth/session.ts", session_mod);
@@ -440,12 +441,7 @@ fn file_creation_deletion_and_three_tier_collision_ordering() {
 
     // Deleting a file (`current = None`) acquires leases on the removed symbols.
     let deleted = engine
-        .record_file_change(
-            &ws_b,
-            "src/old_mod.rs",
-            Some("pub struct Legacy;\n"),
-            None,
-        )
+        .record_file_change(&ws_b, "src/old_mod.rs", Some("pub struct Legacy;\n"), None)
         .unwrap();
     assert_eq!(deleted.len(), 1);
     assert_eq!(deleted[0].symbol_name, "Legacy");
@@ -456,10 +452,13 @@ fn soft_leases_detect_collisions_through_ts_index_barrel_and_aliased_exports() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
 
-    let session_base = "function makeSession() { return 1; }\nexport { makeSession as UserSession };\n";
-    let session_mod = "function makeSession() { return 2; }\nexport { makeSession as UserSession };\n";
+    let session_base =
+        "function makeSession() { return 1; }\nexport { makeSession as UserSession };\n";
+    let session_mod =
+        "function makeSession() { return 2; }\nexport { makeSession as UserSession };\n";
     let barrel_src = "export { UserSession as AuthSession } from './session';\n";
-    let checkout_src = "import { AuthSession } from './auth';\nexport const run = () => AuthSession();\n";
+    let checkout_src =
+        "import { AuthSession } from './auth';\nexport const run = () => AuthSession();\n";
 
     write_file(root, "src/auth/session.ts", session_mod);
     write_file(root, "src/auth/index.ts", barrel_src);
@@ -508,8 +507,14 @@ fn soft_leases_handle_bom_crlf_oversized_python_parent_and_go_test_coupling() {
     assert_eq!(bom_leases[0].symbol_name, "edit");
 
     // 2. Oversized (> 4 MiB) source falls back to whole-file `*` lease without blowing up.
-    let big_base = format!("pub fn f() {{}}\n// {}", "a".repeat(MAX_INDEXED_FILE_BYTES as usize));
-    let big_curr = format!("pub fn f() {{}}\n// {}", "b".repeat(MAX_INDEXED_FILE_BYTES as usize));
+    let big_base = format!(
+        "pub fn f() {{}}\n// {}",
+        "a".repeat(MAX_INDEXED_FILE_BYTES as usize)
+    );
+    let big_curr = format!(
+        "pub fn f() {{}}\n// {}",
+        "b".repeat(MAX_INDEXED_FILE_BYTES as usize)
+    );
     let big_leases = engine
         .record_file_change(&ws_a, "src/big.rs", Some(&big_base), Some(&big_curr))
         .unwrap();
@@ -540,7 +545,11 @@ fn soft_leases_handle_bom_crlf_oversized_python_parent_and_go_test_coupling() {
 
     // 4. Go `_test.go` importing package under test collides when package file is leased.
     write_file(root, "go.mod", "module example.com/testapp\n\ngo 1.22\n");
-    write_file(root, "auth/session.go", "package auth\ntype Session struct{ V int }\n");
+    write_file(
+        root,
+        "auth/session.go",
+        "package auth\ntype Session struct{ V int }\n",
+    );
     write_file(
         root,
         "auth/session_test.go",

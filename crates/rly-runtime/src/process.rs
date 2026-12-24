@@ -149,7 +149,10 @@ impl ManagedChild {
 
     /// Take an async stdin writer for the child process.
     pub fn take_stdin(&mut self) -> Option<ChildStdinWriter> {
-        self.child.stdin.take().map(ChildStdinWriter::from_child_stdin)
+        self.child
+            .stdin
+            .take()
+            .map(ChildStdinWriter::from_child_stdin)
     }
 
     /// Take an async line reader over the child's stdout.

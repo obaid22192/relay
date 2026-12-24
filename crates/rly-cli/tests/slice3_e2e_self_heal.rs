@@ -116,6 +116,7 @@ async fn slice3_exit_criteria_soft_lease_warnings_and_closed_loop_self_heal() {
         },
         agents: vec![
             TeamAgentSpec {
+                permission_mode: None,
                 name: "lead-architect".to_string(),
                 role: AgentRole::Lead,
                 cli: "agy".to_string(),
@@ -127,6 +128,7 @@ async fn slice3_exit_criteria_soft_lease_warnings_and_closed_loop_self_heal() {
                 context_policy: manual_policy(),
             },
             TeamAgentSpec {
+                permission_mode: None,
                 name: "worker-auth".to_string(),
                 role: AgentRole::Worker,
                 cli: "agy".to_string(),
@@ -138,6 +140,7 @@ async fn slice3_exit_criteria_soft_lease_warnings_and_closed_loop_self_heal() {
                 context_policy: manual_policy(),
             },
             TeamAgentSpec {
+                permission_mode: None,
                 name: "worker-checkout".to_string(),
                 role: AgentRole::Worker,
                 cli: "claude".to_string(),
@@ -155,13 +158,8 @@ async fn slice3_exit_criteria_soft_lease_warnings_and_closed_loop_self_heal() {
     let mock_dir = TempDir::new().expect("mock dir");
     let agy_args = mock_dir.path().join("agy_args.log");
     let agy_stdin = mock_dir.path().join("agy_stdin.log");
-    let mock_agy = create_stdin_recording_mock_cli(
-        mock_dir.path(),
-        "heal_agy",
-        "agy",
-        &agy_args,
-        &agy_stdin,
-    );
+    let mock_agy =
+        create_stdin_recording_mock_cli(mock_dir.path(), "heal_agy", "agy", &agy_args, &agy_stdin);
 
     let checkout_args = mock_dir.path().join("checkout_args.log");
     let checkout_stdin = mock_dir.path().join("checkout_stdin.log");
@@ -269,8 +267,7 @@ pub fn verify_session(session: &UserSession) -> bool {
         "watcher must automatically register worker-auth's UserSession lease"
     );
 
-    let expected_alert =
-        format_semantic_alert("worker-auth", "UserSession", "src/auth/session.rs");
+    let expected_alert = format_semantic_alert("worker-auth", "UserSession", "src/auth/session.rs");
 
     // worker-checkout's pre-edit hook on coupled src/checkout.rs receives the soft-lease warning
     let pre_edit: HookPreEditResponse = client
@@ -418,15 +415,11 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
     );
 
     // Verify the LIVE mock agent actually received the self-heal prompt on stdin
-    let received_prompt_1 = wait_for_stdin_prompt(
-        &checkout_stdin,
-        Duration::from_secs(10),
-        |p| {
-            p.contains(SELF_HEAL_PROMPT_PREFIX)
-                && p.contains("attempt 1/3")
-                && (p.contains("E0061") || p.contains("verify_session"))
-        },
-    );
+    let received_prompt_1 = wait_for_stdin_prompt(&checkout_stdin, Duration::from_secs(10), |p| {
+        p.contains(SELF_HEAL_PROMPT_PREFIX)
+            && p.contains("attempt 1/3")
+            && (p.contains("E0061") || p.contains("verify_session"))
+    });
     assert!(received_prompt_1.contains(&ckpt1.node.id));
 
     // -----------------------------------------------------------------------
@@ -476,15 +469,11 @@ pub fn process_checkout(_session: &UserSession, amount_cents: u64) -> Result<u64
     );
     assert!(heal2.prompt_delivered);
 
-    let received_prompt_2 = wait_for_stdin_prompt(
-        &checkout_stdin,
-        Duration::from_secs(10),
-        |p| {
-            p.contains(SELF_HEAL_PROMPT_PREFIX)
-                && p.contains("attempt 2/3")
-                && (p.contains("E0308") || p.contains("mismatched types"))
-        },
-    );
+    let received_prompt_2 = wait_for_stdin_prompt(&checkout_stdin, Duration::from_secs(10), |p| {
+        p.contains(SELF_HEAL_PROMPT_PREFIX)
+            && p.contains("attempt 2/3")
+            && (p.contains("E0308") || p.contains("mismatched types"))
+    });
     assert!(received_prompt_2.contains(&ckpt2.node.id));
 
     // -----------------------------------------------------------------------
@@ -635,6 +624,7 @@ async fn slice3_self_heal_exhaustion_escalates_to_lead_and_stops_prompting() {
         },
         agents: vec![
             TeamAgentSpec {
+                permission_mode: None,
                 name: "lead-architect".to_string(),
                 role: AgentRole::Lead,
                 cli: "agy".to_string(),
@@ -646,6 +636,7 @@ async fn slice3_self_heal_exhaustion_escalates_to_lead_and_stops_prompting() {
                 context_policy: manual_policy(),
             },
             TeamAgentSpec {
+                permission_mode: None,
                 name: "worker-b".to_string(),
                 role: AgentRole::Worker,
                 cli: "claude".to_string(),
@@ -936,7 +927,10 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
         |s| s.phase == SelfHealPhase::AwaitingFix && s.attempts == 1,
     )
     .await;
-    assert_eq!(heal.last_failed_state_id.as_deref(), Some(broken_id.as_str()));
+    assert_eq!(
+        heal.last_failed_state_id.as_deref(),
+        Some(broken_id.as_str())
+    );
     let diag = heal
         .last_diagnostic
         .as_ref()
@@ -1040,6 +1034,7 @@ async fn slice3_auto_checkpoint_heals_when_worker_finishes_turn_without_checkpoi
             mode: GovernanceMode::Autonomous,
         },
         agents: vec![TeamAgentSpec {
+            permission_mode: None,
             name: "worker-auto".to_string(),
             role: AgentRole::Worker,
             cli: "claude".to_string(),

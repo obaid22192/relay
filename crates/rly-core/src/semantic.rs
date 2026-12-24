@@ -212,9 +212,7 @@ impl WorkspaceIndex {
             .values()
             .filter(|f| {
                 f.file_path != target
-                    && f.imports
-                        .iter()
-                        .any(|e| e.resolved_files.contains(&target))
+                    && f.imports.iter().any(|e| e.resolved_files.contains(&target))
             })
             .collect()
     }
@@ -299,7 +297,11 @@ pub struct SemanticAlert {
 ///
 /// `SEMANTIC ALERT: 'worker-auth' holds an active lease on 'UserSession' (modified in
 /// src/auth/session.ts). Check rly-bus or coordinate before editing.`
-pub fn format_semantic_alert(holder_agent_id: &str, symbol_name: &str, lease_file_path: &str) -> String {
+pub fn format_semantic_alert(
+    holder_agent_id: &str,
+    symbol_name: &str,
+    lease_file_path: &str,
+) -> String {
     format!(
         "{SEMANTIC_ALERT_PREFIX} '{holder_agent_id}' holds an active lease on '{symbol_name}' \
          (modified in {lease_file_path}). Check rly-bus or coordinate before editing."
@@ -417,7 +419,12 @@ pub fn format_self_heal_prompt(diag: &GateDiagnostic, attempt: u32, max_attempts
          (self-heal attempt {attempt}/{max_attempts}).\n\
          Verification command: `{}` (exit code {})\n\
          Summary: {}\n",
-        diag.state_node_id, diag.workspace_id, diag.status, diag.command, diag.exit_code, diag.summary
+        diag.state_node_id,
+        diag.workspace_id,
+        diag.status,
+        diag.command,
+        diag.exit_code,
+        diag.summary
     );
     if !diag.conflicts.is_empty() {
         out.push_str("Conflicting files:\n");
@@ -444,13 +451,28 @@ mod tests {
 
     #[test]
     fn language_detection_and_path_normalization() {
-        assert_eq!(SourceLanguage::from_path("src/a.rs"), Some(SourceLanguage::Rust));
-        assert_eq!(SourceLanguage::from_path("a/b.TSX"), Some(SourceLanguage::Tsx));
-        assert_eq!(SourceLanguage::from_path("x.mjs"), Some(SourceLanguage::JavaScript));
-        assert_eq!(SourceLanguage::from_path("m.py"), Some(SourceLanguage::Python));
+        assert_eq!(
+            SourceLanguage::from_path("src/a.rs"),
+            Some(SourceLanguage::Rust)
+        );
+        assert_eq!(
+            SourceLanguage::from_path("a/b.TSX"),
+            Some(SourceLanguage::Tsx)
+        );
+        assert_eq!(
+            SourceLanguage::from_path("x.mjs"),
+            Some(SourceLanguage::JavaScript)
+        );
+        assert_eq!(
+            SourceLanguage::from_path("m.py"),
+            Some(SourceLanguage::Python)
+        );
         assert_eq!(SourceLanguage::from_path("m.go"), Some(SourceLanguage::Go));
         assert_eq!(SourceLanguage::from_path("README.md"), None);
-        assert_eq!(normalize_rel_path(".\\src\\auth\\session.ts"), "src/auth/session.ts");
+        assert_eq!(
+            normalize_rel_path(".\\src\\auth\\session.ts"),
+            "src/auth/session.ts"
+        );
         assert_eq!(normalize_rel_path("./a/b.rs"), "a/b.rs");
     }
 
@@ -458,7 +480,10 @@ mod tests {
     fn rel_path_under_handles_relative_absolute_and_foreign_paths() {
         let root = std::env::temp_dir().join("rly-root");
         let inside = root.join("src").join("Auth.rs");
-        assert_eq!(rel_path_under(&root, &inside).as_deref(), Some("src/Auth.rs"));
+        assert_eq!(
+            rel_path_under(&root, &inside).as_deref(),
+            Some("src/Auth.rs")
+        );
         assert_eq!(
             rel_path_under(&root, Path::new("src\\x.ts")).as_deref(),
             Some("src/x.ts")
@@ -514,7 +539,10 @@ mod tests {
             summary: "verification failed".into(),
         };
         let diag = GateDiagnostic::from_report("S1", "ws", "worker-a", "FAILED", &report);
-        assert_eq!(diag.excerpt.chars().count(), MAX_GATE_DIAGNOSTIC_EXCERPT_CHARS);
+        assert_eq!(
+            diag.excerpt.chars().count(),
+            MAX_GATE_DIAGNOSTIC_EXCERPT_CHARS
+        );
         assert!(diag.excerpt.ends_with("error[E0061]: wrong args"));
         let prompt = format_self_heal_prompt(&diag, 1, 3);
         assert!(prompt.starts_with(SELF_HEAL_PROMPT_PREFIX));

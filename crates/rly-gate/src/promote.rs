@@ -29,8 +29,12 @@ pub(crate) struct PromotePlan {
     /// Parent of the new commit: the tip, or `HEAD` for a new branch.
     pub(crate) parent_commit: String,
     pub(crate) target_tree: String,
+    /// The tree shadow-main was built on.
+    shadow_base: Option<String>,
     /// The target no longer holds the tree the work was verified on.
     moved: bool,
+    /// `(base, work)` trees, when `tree` is that change merged onto the target.
+    delta: Option<(String, String)>,
     /// The tree to commit, or why the work does not apply to the target.
     pub(crate) tree: MergeTreeOutcome,
 }
@@ -85,7 +89,7 @@ pub(crate) fn plan_promote(
         .as_ref()
         .is_some_and(|base| *base != target_tree);
 
-    let tree = resolve_promote_tree(
+    let (tree, delta) = resolve_promote_tree(
         store,
         git,
         &candidates,
@@ -103,7 +107,9 @@ pub(crate) fn plan_promote(
         branch_tip,
         parent_commit,
         target_tree,
+        shadow_base,
         moved,
+        delta,
         tree,
     })
 }
@@ -146,8 +152,28 @@ pub fn execute_promote(
 ) -> Result<PromoteResult> {
     let workspace_id = resolve_workspace_filter(store, req.workspace_id.as_deref())?;
     let current_branch = git.current_branch()?;
-    let target_branch = determine_target_branch(req, config, &current_branch);
-    let is_current_branch = target_branch == current_branch;
+    let requested = determine_target_branch(req, config, &current_branch);
+    // No branch can be called `HEAD`; it is what `current_branch` returns on a detached one.
+    if requested == "HEAD" {
+        return Err(RlyError::InvalidArgument(
+            "there is no branch to promote to: `HEAD` is detached or was named as the target. \
+             Nothing was changed. Next: `rly promote --branch <name>`, or set `[git] \
+             default_branch` in relay.toml"
+                .to_string(),
+        ));
+    }
+    let root = git.repo_root();
+    let ignore_case = ancestry::ignores_case(root)?;
+    // `--branch Main` with `main` checked out moves `main`, so it needs the same care.
+    let target_branch = ancestry::existing_branch_name(root, &requested, ignore_case)?;
+    if let Some(path) = ancestry::checked_out_elsewhere(root, &target_branch, ignore_case)? {
+        return Err(RlyError::InvalidArgument(format!(
+            "branch `{target_branch}` is checked out in another worktree at `{path}`, which a \
+             promote would leave behind. Nothing was changed. Next: switch that worktree to another \
+             branch, or promote to another one with `--branch`"
+        )));
+    }
+    let is_current_branch = ancestry::same_branch(&target_branch, &current_branch, ignore_case);
 
     let plan = plan_promote(store, git, &target_branch, workspace_id.as_deref())?;
 
@@ -163,7 +189,15 @@ pub fn execute_promote(
         }
         refused => {
             reverify::request(store, &target_branch, workspace_id.as_deref())?;
+            // Only picks the wording, so a failure to diagnose leaves the general message.
+            let elsewhere = missing_dependency(store, git, &plan).unwrap_or_default();
+            let refusal = Refusal {
+                target: &target_branch,
+                current_branch: &current_branch,
+                workspace_id: workspace_id.as_deref(),
+            };
             return Err(RlyError::PromoteConflict(match refused {
+                _ if !elsewhere.is_empty() => refusal.missing_branches_message(&plan, &elsewhere),
                 MergeTreeOutcome::Clean { .. } => {
                     unverified_message(&plan, &target_branch, workspace_id.as_deref())
                 }
@@ -189,28 +223,28 @@ pub fn execute_promote(
         &commit_message,
     )?;
 
-    // A commit that reached the branch since it was read must not be dropped from it.
+    // A commit that reached the branch since the plan read it must not be dropped from it, so
+    // Git compares and swaps under its own ref lock (`None`: the branch must still not exist).
     let branch_ref = format!("refs/heads/{target_branch}");
-    if git.resolve_ref(&branch_ref)? != plan.branch_tip {
-        return Err(RlyError::PromoteConflict(format!(
-            "target branch `{target_branch}` moved while promoting. Nothing was changed; run the same `rly promote` command again"
+    if !git.update_ref_if(&branch_ref, &commit_sha, plan.branch_tip.as_deref())? {
+        reverify::request(store, &target_branch, workspace_id.as_deref())?;
+        return Err(RlyError::PromoteConflict(raced_message(
+            &target_branch,
+            workspace_id.as_deref(),
         )));
     }
-    git.update_ref(&branch_ref, &commit_sha)?;
 
-    if is_current_branch {
-        git.sync_head_worktree(&tree_sha)?;
-    }
+    // The branch has moved, so everything that says so is saved before the checkout is touched,
+    // promoted ids first: a failure from here on must not let the same work be promoted twice.
+    let newly_promoted_ids: Vec<String> = plan.candidates.iter().map(|n| n.id.clone()).collect();
+    let mut promoted_history = load_promoted_state_ids(store)?;
+    promoted_history.extend(newly_promoted_ids.iter().cloned());
+    save_promoted_state_ids(store, &promoted_history)?;
 
     // A selective promote takes its delta out of what a later full promote still has to carry.
     if !plan.full {
         advance_shadow_base(store, git, &plan.candidates, &plan.promoted_set)?;
     }
-
-    let newly_promoted_ids: Vec<String> = plan.candidates.iter().map(|n| n.id.clone()).collect();
-    let mut promoted_history = load_promoted_state_ids(store)?;
-    promoted_history.extend(newly_promoted_ids.iter().cloned());
-    save_promoted_state_ids(store, &promoted_history)?;
 
     let mut promoted_branches = load_promoted_branches(store)?;
     promoted_branches.insert(target_branch.clone(), commit_sha.clone());
@@ -219,6 +253,24 @@ pub fn execute_promote(
         &serde_json::to_string(&promoted_branches)?,
     )?;
     reverify::clear(store)?;
+
+    sync_checkout(
+        git,
+        &plan,
+        &tree_sha,
+        &target_branch,
+        is_current_branch,
+        ignore_case,
+    )
+    .map_err(|cause| {
+        RlyError::CheckoutNotSynced(format!(
+            "branch `{target_branch}` did move to `{commit_sha}` and the promote is recorded, \
+                 but the working tree was left as it was, because of local changes made meanwhile \
+                 or a locked index ({cause}). Do not commit before bringing it in line: run `git \
+                 status`, then, once local edits are saved, `git restore --staged --worktree \
+                 <files>` for the files the promote changed, or `git reset --hard`"
+        ))
+    })?;
 
     Ok(PromoteResult {
         commit_sha,
@@ -229,8 +281,191 @@ pub fn execute_promote(
     })
 }
 
-fn unverified_message(plan: &PromotePlan, target: &str, workspace_id: Option<&str>) -> String {
+/// Bring the checkout up to the commit just promoted onto `target_branch`, when that branch is
+/// what is checked out now. A file edited in the meantime is never overwritten.
+fn sync_checkout(
+    git: &dyn GitPlumbing,
+    plan: &PromotePlan,
+    tree_sha: &str,
+    target_branch: &str,
+    was_checked_out: bool,
+    ignore_case: bool,
+) -> Result<()> {
+    // Read again: after a `git switch` during the promote this is another branch's checkout.
+    if !ancestry::same_branch(&git.current_branch()?, target_branch, ignore_case) {
+        return Ok(());
+    }
+    match &plan.branch_tip {
+        Some(_) => git.sync_head_worktree_from(&plan.target_tree, tree_sha),
+        // An unborn checked-out branch had no tree to move from.
+        None if was_checked_out => git.sync_head_worktree(tree_sha),
+        None => Err(RlyError::Runtime(
+            "the new branch was checked out while promoting".to_string(),
+        )),
+    }
+}
+
+/// Promoted branches holding work that `parent` does not have, as `(branch, promoted commit)`.
+/// A promoted commit that is no longer on its branch does not count.
+pub(crate) fn branches_missing_from(
+    store: &dyn StateStore,
+    git: &dyn GitPlumbing,
+    parent: &str,
+) -> Result<Vec<(String, String)>> {
+    let root = git.repo_root();
+    let mut missing = Vec::new();
+    for (branch, promoted) in load_promoted_branches(store)? {
+        let Some(tip) = git.resolve_ref(&format!("refs/heads/{branch}"))? else {
+            continue;
+        };
+        if ancestry::is_ancestor(root, &promoted, &tip)?
+            && !ancestry::is_ancestor(root, &promoted, parent)?
+        {
+            missing.push((branch, promoted));
+        }
+    }
+    Ok(missing)
+}
+
+/// Tree of `parent` with `commits` merged into it, `None` when they conflict.
+fn tree_with(git: &dyn GitPlumbing, parent: &str, commits: &[&str]) -> Result<Option<String>> {
+    let mut head = parent.to_string();
+    let mut tree = None;
+    for commit in commits {
+        let Some(merged) = ancestry::merge_commits(git.repo_root(), &head, commit)? else {
+            return Ok(None);
+        };
+        // Unreferenced commit, so the next one merges over a real merge base.
+        head = git.commit_tree(&merged, &[head, commit.to_string()], "relay: diagnosis")?;
+        tree = Some(merged);
+    }
+    Ok(tree)
+}
+
+/// The promoted branches whose absence from the target is why this promote is refused, or empty.
+///
+/// A conflicting change needs them when it applies cleanly once they are merged in. For a clean
+/// one they are the reason when they are all the target lacks of what it was verified on.
+fn missing_dependency(
+    store: &dyn StateStore,
+    git: &dyn GitPlumbing,
+    plan: &PromotePlan,
+) -> Result<Vec<String>> {
+    if !plan.moved {
+        return Ok(Vec::new());
+    }
+    let missing = branches_missing_from(store, git, &plan.parent_commit)?;
+    let supplies_it = |commits: &[&str]| -> Result<bool> {
+        let Some(tree) = tree_with(git, &plan.parent_commit, commits)? else {
+            return Ok(false);
+        };
+        match (&plan.tree, &plan.delta) {
+            (MergeTreeOutcome::Clean { .. }, _) => Ok(plan.shadow_base.as_ref() == Some(&tree)),
+            (MergeTreeOutcome::Conflict { .. }, Some((base, work))) => Ok(matches!(
+                git.merge_trees_in_memory(base, &tree, work)?,
+                MergeTreeOutcome::Clean { .. }
+            )),
+            (MergeTreeOutcome::Conflict { .. }, None) => Ok(false),
+        }
+    };
+    // One branch if one is enough, otherwise all of them together.
+    for (branch, promoted) in &missing {
+        if supplies_it(&[promoted])? {
+            return Ok(vec![branch.clone()]);
+        }
+    }
+    let all: Vec<&str> = missing
+        .iter()
+        .map(|(_, promoted)| promoted.as_str())
+        .collect();
+    if all.len() > 1 && supplies_it(&all)? {
+        return Ok(missing.into_iter().map(|(branch, _)| branch).collect());
+    }
+    Ok(Vec::new())
+}
+
+/// The promote that was refused.
+struct Refusal<'a> {
+    target: &'a str,
+    current_branch: &'a str,
+    workspace_id: Option<&'a str>,
+}
+
+impl Refusal<'_> {
+    /// The target lacks the work of `branches`. A conflict shows that the change needs it; a
+    /// clean merge only shows that it was verified together with it.
+    fn missing_branches_message(&self, plan: &PromotePlan, branches: &[String]) -> String {
+        let target = self.target;
+        let only = self
+            .workspace_id
+            .map_or(String::new(), |ws| format!(" --ws {ws}"));
+        // A branch that does not exist yet would start at `HEAD`, so that is where to merge.
+        let into = match plan.branch_tip {
+            Some(_) => target,
+            None => self.current_branch,
+        };
+        let switch = if into == self.current_branch {
+            String::new()
+        } else {
+            format!("`git switch {into}`, ")
+        };
+        let names = branches
+            .iter()
+            .map(|b| format!("`{b}`"))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let merges = branches
+            .iter()
+            .map(|b| format!("`git merge {b}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let them = if branches.len() == 1 { "it" } else { "them" };
+        let merge = format!("merge {them} into `{into}` first ({switch}{merges})");
+        let instead = match branches {
+            [branch] => {
+                format!(" Or promote to `{branch}` instead: `rly promote --branch {branch}{only}`")
+            }
+            _ => String::new(),
+        };
+        match &plan.tree {
+            MergeTreeOutcome::Conflict { conflicts, .. } => format!(
+                "this work depends on work promoted to {names}, which `{target}` does not have \
+                 (without it these conflict: {}). Nothing was changed. Next: {merge}, then run \
+                 `rly promote --branch {target}{only}` again (after `rly gate run` if it asks for \
+                 one).{instead}",
+                conflicting_files(conflicts)
+            ),
+            MergeTreeOutcome::Clean { .. } => format!(
+                "`{target}` does not have the work promoted to {names}, which the Shadow Gate \
+                 verified this work on top of, so it has not verified it on what `{target}` holds. \
+                 Nothing was changed. {}. If it fails there, it needs that work: {merge}.{instead}",
+                next_step(target, self.workspace_id)
+            ),
+        }
+    }
+}
+
+fn conflicting_files(conflicts: &[ConflictDetail]) -> String {
+    let files: Vec<&str> = conflicts.iter().map(|c| c.file_path.as_str()).collect();
+    files.join(", ")
+}
+
+/// What to do after a refused promote that a gate run can re-verify.
+fn next_step(target: &str, workspace_id: Option<&str>) -> String {
     let only = workspace_id.map_or(String::new(), |ws| format!(" --ws {ws}"));
+    format!(
+        "Next: run `rly gate run` to re-verify against `{target}`, then `rly promote --branch {target}{only}` again"
+    )
+}
+
+fn raced_message(target: &str, workspace_id: Option<&str>) -> String {
+    format!(
+        "target branch `{target}` moved while promoting. Nothing was changed. {}",
+        next_step(target, workspace_id)
+    )
+}
+
+fn unverified_message(plan: &PromotePlan, target: &str, workspace_id: Option<&str>) -> String {
     let why = if plan.moved && plan.branch_tip.is_none() {
         format!(
             "new branch `{target}` would start at `HEAD`, which is not what the Shadow Gate verified this work on"
@@ -249,7 +484,8 @@ fn unverified_message(plan: &PromotePlan, target: &str, workspace_id: Option<&st
         )
     };
     format!(
-        "{why}. Nothing was changed. Next: run `rly gate run` to re-verify against `{target}`, then `rly promote --branch {target}{only}` again"
+        "{why}. Nothing was changed. {}",
+        next_step(target, workspace_id)
     )
 }
 
@@ -260,8 +496,7 @@ fn conflict_message(
     conflicts: &[ConflictDetail],
     raw_output: &str,
 ) -> String {
-    let files: Vec<&str> = conflicts.iter().map(|c| c.file_path.as_str()).collect();
-    let files = files.join(", ");
+    let files = conflicting_files(conflicts);
     // The verified version of a file: from shadow-main, or from the workspace being promoted.
     let source = match plan.candidates.last() {
         Some(latest) if !plan.full => latest.git_tree_sha.as_str(),
@@ -338,27 +573,30 @@ fn resolve_workspace_filter(
     Ok(Some(raw.to_string()))
 }
 
+/// The branch a promote goes to when the request names none: `[git] default_branch`, else the
+/// checked-out branch. Short name, without `refs/heads/`.
+pub fn default_promote_branch(config: &RelayConfig, current_branch: &str) -> String {
+    let configured = non_blank(config.git.default_branch.as_deref());
+    short_branch_name(configured.unwrap_or(current_branch))
+}
+
 fn determine_target_branch(
     req: &PromoteRequest,
     config: &RelayConfig,
     current_branch: &str,
 ) -> String {
-    let raw = req
-        .target_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            config
-                .git
-                .default_branch
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or(current_branch);
+    non_blank(req.target_branch.as_deref()).map_or_else(
+        || default_promote_branch(config, current_branch),
+        short_branch_name,
+    )
+}
 
-    raw.strip_prefix("refs/heads/").unwrap_or(raw).to_string()
+fn non_blank(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn short_branch_name(name: &str) -> String {
+    name.strip_prefix("refs/heads/").unwrap_or(name).to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,11 +609,15 @@ fn resolve_promote_tree(
     target_base_tree: &str,
     shadow_base: Option<&str>,
     is_full_shadow_promote: bool,
-) -> Result<MergeTreeOutcome> {
+) -> Result<(MergeTreeOutcome, Option<(String, String)>)> {
     let latest = candidates
         .last()
         .expect("candidates is non-empty when resolving promote tree");
-    let clean = |tree_sha: String| Ok(MergeTreeOutcome::Clean { tree_sha });
+    let clean = |tree_sha: String| Ok((MergeTreeOutcome::Clean { tree_sha }, None));
+    let merged = |base: &str, work: &str| {
+        let outcome = git.merge_trees_in_memory(base, target_base_tree, work)?;
+        Ok((outcome, Some((base.to_string(), work.to_string()))))
+    };
 
     if is_full_shadow_promote {
         let Some(shadow_tree) = git.resolve_ref(SHADOW_MAIN_REF)? else {
@@ -385,9 +627,7 @@ fn resolve_promote_tree(
         // branch, or commits made since), committing the shadow tree would carry that other
         // work over or revert those commits, so only the verified delta applies.
         return match shadow_base {
-            Some(base) if base != target_base_tree => {
-                git.merge_trees_in_memory(base, target_base_tree, &shadow_tree)
-            }
+            Some(base) if base != target_base_tree => merged(base, &shadow_tree),
             _ => clean(shadow_tree),
         };
     }
@@ -409,7 +649,7 @@ fn resolve_promote_tree(
         return clean(latest.git_tree_sha.clone());
     }
 
-    git.merge_trees_in_memory(&ws_base_tree, target_base_tree, &latest.git_tree_sha)
+    merged(&ws_base_tree, &latest.git_tree_sha)
 }
 
 /// Reject a selective promote when any selected candidate depends on an unpromoted state from

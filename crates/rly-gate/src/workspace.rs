@@ -94,11 +94,7 @@ fn copy_ignored_entries(
     Ok(copied)
 }
 
-fn copy_path_preserving_unrelated(
-    src: &Path,
-    dst: &Path,
-    copied: &mut Vec<PathBuf>,
-) -> Result<()> {
+fn copy_path_preserving_unrelated(src: &Path, dst: &Path, copied: &mut Vec<PathBuf>) -> Result<()> {
     if src.is_file() {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;

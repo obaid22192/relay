@@ -7,8 +7,23 @@ use std::str::FromStr;
 use crate::error::RlyError;
 
 /// Generate a new lexicographically sortable ULID string.
+///
+/// Ids made by one process are strictly increasing, also within one millisecond (a plain
+/// `Ulid::new()` orders those at random). Readers that ask for "everything after id X"
+/// (`since_id` on the bus and on alerts) depend on this, or they would skip a message
+/// written in the same millisecond as the last one they saw.
 pub fn new_ulid() -> String {
-    ulid::Ulid::new().to_string()
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    static GENERATOR: OnceLock<Mutex<ulid::Generator>> = OnceLock::new();
+    let mut generator = GENERATOR
+        .get_or_init(|| Mutex::new(ulid::Generator::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // `generate` fails only when the random part overflows within one millisecond.
+    generator
+        .generate()
+        .unwrap_or_else(|_| ulid::Ulid::new())
+        .to_string()
 }
 
 /// Current UTC epoch timestamp in milliseconds.
@@ -146,7 +161,46 @@ pub enum VerificationState {
     Failed(VerificationReport),
 }
 
+impl VerificationReport {
+    /// A copy whose `stdout` and `stderr` keep only their last `max_bytes` bytes (cut on a
+    /// character boundary, prefixed with a truncation note). List routes use this so that a
+    /// dashboard poll does not carry megabytes of build output.
+    pub fn truncated(&self, max_bytes: usize) -> Self {
+        let mut out = self.clone();
+        out.stdout = tail_bytes(&self.stdout, max_bytes);
+        out.stderr = tail_bytes(&self.stderr, max_bytes);
+        out
+    }
+}
+
+fn tail_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!(
+        "[... {} earlier bytes omitted ...]\n{}",
+        start,
+        &text[start..]
+    )
+}
+
 impl VerificationState {
+    /// See [`VerificationReport::truncated`].
+    pub fn with_truncated_report(&self, max_bytes: usize) -> Self {
+        match self {
+            VerificationState::Integrated(r) => {
+                VerificationState::Integrated(r.truncated(max_bytes))
+            }
+            VerificationState::Conflict(r) => VerificationState::Conflict(r.truncated(max_bytes)),
+            VerificationState::Failed(r) => VerificationState::Failed(r.truncated(max_bytes)),
+            other => other.clone(),
+        }
+    }
+
     pub fn status_label(&self) -> &'static str {
         match self {
             VerificationState::Unverified => "UNVERIFIED",
@@ -193,6 +247,15 @@ pub struct StateNode {
     pub ready_for_gate: bool,
     pub touched_symbols: Vec<SymbolRef>,
     pub verification: VerificationState,
+}
+
+impl StateNode {
+    /// A copy for list routes; see [`VerificationReport::truncated`].
+    pub fn with_truncated_report(&self, max_bytes: usize) -> Self {
+        let mut out = self.clone();
+        out.verification = self.verification.with_truncated_report(max_bytes);
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,7 +586,9 @@ impl TelemetryConfig {
         self.context_windows
             .iter()
             .filter(|(key, window)| {
-                **window > 0 && !key.trim().is_empty() && model.starts_with(&key.trim().to_ascii_lowercase())
+                **window > 0
+                    && !key.trim().is_empty()
+                    && model.starts_with(&key.trim().to_ascii_lowercase())
             })
             .max_by_key(|(key, _)| key.trim().len())
             .map(|(_, window)| *window)
@@ -584,6 +649,12 @@ pub struct TeamAgentSpec {
     pub persistent: bool,
     #[serde(default)]
     pub context_policy: Option<ContextPolicy>,
+    /// Opt-in permission mode for this agent's CLI (`accept-edits`, `auto` or `plan`), the
+    /// same values as `rly run --permission-mode`. `None` passes no mode: a headless
+    /// `claude` agent then cannot edit files, and an `agy` agent runs confined to its workspace
+    /// (Relay sets `accept-edits` in its session settings; `auto` is not passed to `agy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -611,6 +682,12 @@ pub struct GateCandidateResult {
     pub agent_id: String,
     pub state: VerificationState,
     pub shadow_tree_sha: Option<String>,
+    /// `Some(target branch)` when this result is a re-verification asked for by a refused
+    /// promote (the exact tree promote would commit, judged against that branch) rather than
+    /// a queued checkpoint. Such a verdict says nothing about the worker of `workspace_id`:
+    /// the daemon must not prompt that worker or count it toward a self-heal loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverify_target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -644,4 +721,32 @@ pub struct PromoteResult {
     pub tree_sha: String,
     pub promoted_state_ids: Vec<String>,
     pub trailers: Vec<(String, String)>,
+}
+
+#[cfg(test)]
+mod ulid_tests {
+    use super::new_ulid;
+
+    #[test]
+    fn ids_from_one_process_are_strictly_increasing() {
+        let ids: Vec<String> = (0..20_000).map(|_| new_ulid()).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn ids_from_several_threads_are_unique_and_ordered_per_thread() {
+        let threads: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(|| (0..5_000).map(|_| new_ulid()).collect::<Vec<_>>()))
+            .collect();
+        let mut all = Vec::new();
+        for thread in threads {
+            let ids = thread.join().unwrap();
+            assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+            all.extend(ids);
+        }
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), count);
+    }
 }

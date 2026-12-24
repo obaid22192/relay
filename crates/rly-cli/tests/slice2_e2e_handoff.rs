@@ -31,6 +31,7 @@ fn build_cross_vendor_blueprint(name: &str, mode: GovernanceMode) -> TeamBluepri
         },
         agents: vec![
             TeamAgentSpec {
+                permission_mode: None,
                 name: "lead-architect".to_string(),
                 role: AgentRole::Lead,
                 cli: "agy".to_string(),
@@ -46,6 +47,7 @@ fn build_cross_vendor_blueprint(name: &str, mode: GovernanceMode) -> TeamBluepri
                 }),
             },
             TeamAgentSpec {
+                permission_mode: None,
                 name: "worker-backend".to_string(),
                 role: AgentRole::Worker,
                 cli: "claude".to_string(),
@@ -141,13 +143,8 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
         &claude_stdin,
         MockTurnMode::HoldOpen,
     );
-    let mock_agy = create_stdin_recording_mock_cli(
-        mock_dir.path(),
-        "s2_agy",
-        "agy",
-        &agy_log,
-        &agy_stdin,
-    );
+    let mock_agy =
+        create_stdin_recording_mock_cli(mock_dir.path(), "s2_agy", "agy", &agy_log, &agy_stdin);
 
     let mut cfg = DaemonConfig::new(&repo.root);
     cfg.port = 0;
@@ -240,8 +237,10 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
         .await
         .expect("POST telemetry");
     assert_eq!(telemetry_resp.status(), StatusCode::OK);
-    let telemetry: TelemetryIngestResponse =
-        telemetry_resp.json().await.expect("parse TelemetryIngestResponse");
+    let telemetry: TelemetryIngestResponse = telemetry_resp
+        .json()
+        .await
+        .expect("parse TelemetryIngestResponse");
     assert!(
         telemetry.handoff.is_some(),
         "autonomous mode must trigger immediate HandoffOutcome on compact_at"
@@ -291,9 +290,13 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
             cli: "agy".to_string(),
             model: "gemini-4-neon-high".to_string(),
             effort: Some(EffortLevel::High),
-            summary: Some("Escalate worker-backend from claude/sonnet to agy/gemini-4-neon-high".to_string()),
+            summary: Some(
+                "Escalate worker-backend from claude/sonnet to agy/gemini-4-neon-high".to_string(),
+            ),
             ruled_out_paths: vec!["Fork S2a: in-memory HashMap token cache rejected".to_string()],
-            next_actions: vec!["Run cargo check and mark checkpoint ready_for_gate=true".to_string()],
+            next_actions: vec![
+                "Run cargo check and mark checkpoint ready_for_gate=true".to_string()
+            ],
             cli_binary_override: Some(mock_agy.clone()),
             force: true,
         })
@@ -349,7 +352,10 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
         .get_handoff_brief(&escalation.brief.id)
         .expect("get_handoff_brief")
         .expect("HandoffBrief must be persisted in SQLite");
-    assert_eq!(stored_brief.anchored_state_id, escalation.anchored_state_node.id);
+    assert_eq!(
+        stored_brief.anchored_state_id,
+        escalation.anchored_state_node.id
+    );
 
     let handoffs_resp = client
         .get(format!("{base}{ROUTE_BUS_MESSAGES}"))
@@ -422,13 +428,8 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
         &claude_stdin,
         MockTurnMode::HoldOpen,
     );
-    let mock_agy = create_stdin_recording_mock_cli(
-        mock_dir.path(),
-        "s2_sup_agy",
-        "agy",
-        &agy_log,
-        &agy_stdin,
-    );
+    let mock_agy =
+        create_stdin_recording_mock_cli(mock_dir.path(), "s2_sup_agy", "agy", &agy_log, &agy_stdin);
 
     let mut cfg = DaemonConfig::new(&repo.root);
     cfg.port = 0;
@@ -479,8 +480,10 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
         .await
         .expect("POST telemetry");
     assert_eq!(telemetry_resp.status(), StatusCode::OK);
-    let telemetry: TelemetryIngestResponse =
-        telemetry_resp.json().await.expect("parse TelemetryIngestResponse");
+    let telemetry: TelemetryIngestResponse = telemetry_resp
+        .json()
+        .await
+        .expect("parse TelemetryIngestResponse");
     assert!(
         telemetry.handoff.is_none(),
         "supervised mode must NOT execute handoff without approval"
@@ -499,8 +502,10 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
         .await
         .expect("resolve approval");
     assert_eq!(resolve_resp.status(), StatusCode::OK);
-    let resolved: ResolveApprovalResponse =
-        resolve_resp.json().await.expect("parse ResolveApprovalResponse");
+    let resolved: ResolveApprovalResponse = resolve_resp
+        .json()
+        .await
+        .expect("parse ResolveApprovalResponse");
     assert!(resolved.approval.resolved);
     assert_eq!(resolved.approval.approved, Some(true));
     assert!(

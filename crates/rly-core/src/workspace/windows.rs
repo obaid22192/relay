@@ -11,9 +11,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceW, GetVolumeInformationW, GetVolumePathNameW,
 };
-use windows_sys::Win32::System::Ioctl::{
-    DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-};
+use windows_sys::Win32::System::Ioctl::{DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use crate::error::{Result, RlyError};

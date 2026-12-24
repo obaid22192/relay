@@ -12,9 +12,7 @@ use rly_core::{
     EffortLevel, RuntimeAgentInfo, SpawnAgentRequest, SpawnConfig, ROUTE_AGENTS_SPAWN,
 };
 use rly_daemon::{start_daemon, DaemonConfig};
-use rly_runtime::{
-    is_pid_alive, materialize_ephemeral_configs, AntigravityAdapter, ClaudeAdapter,
-};
+use rly_runtime::{is_pid_alive, materialize_ephemeral_configs, AntigravityAdapter, ClaudeAdapter};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -42,21 +40,17 @@ fn collect_hook_commands(val: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn assert_claude_settings_has_hooks(
-    settings_json: &Value,
-    agent_id: &str,
-    workspace_id: &str,
-) {
+fn assert_claude_settings_has_hooks(settings_json: &Value, agent_id: &str, workspace_id: &str) {
     let hooks = settings_json
         .get("hooks")
         .unwrap_or_else(|| panic!("Claude settings JSON missing `hooks`: {settings_json}"));
 
-    let pre = hooks
-        .get("PreToolUse")
-        .unwrap_or_else(|| panic!("Claude settings JSON missing `hooks.PreToolUse`: {settings_json}"));
-    let post = hooks
-        .get("PostToolUse")
-        .unwrap_or_else(|| panic!("Claude settings JSON missing `hooks.PostToolUse`: {settings_json}"));
+    let pre = hooks.get("PreToolUse").unwrap_or_else(|| {
+        panic!("Claude settings JSON missing `hooks.PreToolUse`: {settings_json}")
+    });
+    let post = hooks.get("PostToolUse").unwrap_or_else(|| {
+        panic!("Claude settings JSON missing `hooks.PostToolUse`: {settings_json}")
+    });
 
     let mut pre_cmds = Vec::new();
     collect_hook_commands(pre, &mut pre_cmds);
@@ -86,19 +80,17 @@ fn assert_claude_settings_has_hooks(
     );
 }
 
-fn assert_agy_ephemeral_dir_has_hooks(
-    settings_path: &Path,
-    agent_id: &str,
-    workspace_id: &str,
-) {
+fn assert_agy_ephemeral_dir_has_hooks(settings_path: &Path, agent_id: &str, workspace_id: &str) {
     // Antigravity rejects unknown keys in `--settings`, so settings.json stays valid JSON
     // while hooks are materialized in `.relay/runtime/<agent>/.agents/hooks.json`
     // (or in settings.json if hooks are placed directly there).
-    let settings_json: Value = serde_json::from_str(
-        &fs::read_to_string(settings_path).expect("read agy settings.json"),
-    )
-    .expect("parse agy settings.json");
-    assert!(settings_json.is_object(), "agy settings.json must be a JSON object");
+    let settings_json: Value =
+        serde_json::from_str(&fs::read_to_string(settings_path).expect("read agy settings.json"))
+            .expect("parse agy settings.json");
+    assert!(
+        settings_json.is_object(),
+        "agy settings.json must be a JSON object"
+    );
 
     let hooks_path = settings_path
         .parent()
@@ -237,13 +229,18 @@ fn ephemeral_configs_for_claude_and_agy_contain_pre_and_post_hooks_and_stay_sand
     assert_eq!(claude_files.dir, expected_claude_dir);
     assert_eq!(agy_files.dir, expected_agy_dir);
     assert!(claude_files.settings_path.starts_with(&expected_claude_dir));
-    assert!(claude_files.mcp_config_path.starts_with(&expected_claude_dir));
+    assert!(claude_files
+        .mcp_config_path
+        .starts_with(&expected_claude_dir));
     assert!(agy_files.settings_path.starts_with(&expected_agy_dir));
     assert!(agy_files.mcp_config_path.starts_with(&expected_agy_dir));
 
     // Nothing written anywhere else in repo_root outside .relay/runtime/<agent>/
     let runtime_root = runtime_dir(repo_root);
-    for entry in walkdir::WalkDir::new(repo_root).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(repo_root)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if entry.file_type().is_file() {
             let p = entry.path();
             assert!(
@@ -430,7 +427,9 @@ async fn mock_cli_spawned_via_rlyd_receives_ephemeral_settings_with_hooks() {
     }
     panic!(
         "orphan mock processes still alive after shutdown: {:?}",
-        pids.into_iter().filter(|&p| is_pid_alive(p)).collect::<Vec<_>>()
+        pids.into_iter()
+            .filter(|&p| is_pid_alive(p))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -465,10 +464,9 @@ fn claude_ephemeral_hooks_use_args_vector_form_when_values_contain_spaces() {
 
     let files =
         materialize_ephemeral_configs(&repo_with_space, &cfg).expect("materialize claude configs");
-    let settings: Value = serde_json::from_str(
-        &fs::read_to_string(&files.settings_path).expect("read settings"),
-    )
-    .expect("parse settings");
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(&files.settings_path).expect("read settings"))
+            .expect("parse settings");
 
     // Both PreToolUse and PostToolUse must use the shell-free `args` array form!
     for event in ["PreToolUse", "PostToolUse"] {

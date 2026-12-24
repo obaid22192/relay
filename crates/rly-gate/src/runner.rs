@@ -448,7 +448,6 @@ mod platform {
             let _ = child.kill();
             let _ = child.wait();
         }
-
     }
 
     impl Drop for ProcessTreeGuard {

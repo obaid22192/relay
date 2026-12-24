@@ -10,20 +10,19 @@ use futures_util::StreamExt;
 use reqwest::{Client, StatusCode};
 use rly_core::{
     daemon_lock_path, new_ulid, now_ms, AgentMessage, AgentRole, AgentStatus, ApiComputeRequest,
-    ApiErrorBody, BusSendRequest, ComputeEvent, ContextPolicy, DaemonEvent,
-    DaemonLockInfo, DaemonStatusResponse, EffortLevel, GovernanceMode, HandoffBrief,
-    HandoffOutcome, HandoffRequest, HandoffTrigger, HealthResponse, HookPreEditRequest,
-    HookPreEditResponse, JsonRpcRequest, JsonRpcResponse, PendingApproval,
-    ResolveApprovalRequest, ResolveApprovalResponse, Result, RlyError, RuntimeAgentInfo,
-    SpawnAgentRequest, SpawnConfig, StateNode, StreamEvent, TeamControlRequest,
-    TeamControlResponse, TelemetryIngestRequest, TelemetryIngestResponse, TokenUsage,
-    VerificationState, CHANNEL_AST_ALERTS, CHANNEL_TEAM_DECISIONS, ROUTE_APPROVALS,
-    ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT, ROUTE_RPC, ROUTE_STATUS,
-    ROUTE_TEAM_CONTROL,
+    ApiErrorBody, BusSendRequest, ComputeEvent, ContextPolicy, DaemonEvent, DaemonLockInfo,
+    DaemonStatusResponse, EffortLevel, GovernanceMode, HandoffBrief, HandoffOutcome,
+    HandoffRequest, HandoffTrigger, HealthResponse, HookPreEditRequest, HookPreEditResponse,
+    JsonRpcRequest, JsonRpcResponse, PendingApproval, ResolveApprovalRequest,
+    ResolveApprovalResponse, Result, RlyError, RuntimeAgentInfo, SpawnAgentRequest, SpawnConfig,
+    StateNode, StreamEvent, TeamControlRequest, TeamControlResponse, TelemetryIngestRequest,
+    TelemetryIngestResponse, TokenUsage, VerificationState, CHANNEL_AST_ALERTS,
+    CHANNEL_TEAM_DECISIONS, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_HEALTH,
+    ROUTE_HOOK_PRE_EDIT, ROUTE_RPC, ROUTE_STATUS, ROUTE_TEAM_CONTROL,
 };
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -42,6 +41,13 @@ pub struct MockRuntime {
     pub prompts: RwLock<Vec<(String, String)>>,
     /// Reported by an agent's old process right before a handoff replaces it.
     pub last_words: RwLock<Vec<StreamEvent>>,
+    pub spawned: RwLock<Vec<SpawnConfig>>,
+    /// Hold it to keep handoffs and spawns from getting on.
+    pub start_gate: Mutex<()>,
+    /// While set, a handoff stops the agent and then fails with this text.
+    pub handoff_error: RwLock<Option<String>>,
+    /// While set, a handoff panics.
+    pub handoff_panics: AtomicBool,
 }
 
 impl MockRuntime {
@@ -54,6 +60,10 @@ impl MockRuntime {
             handoff_calls: RwLock::new(Vec::new()),
             prompts: RwLock::new(Vec::new()),
             last_words: RwLock::new(Vec::new()),
+            spawned: RwLock::new(Vec::new()),
+            start_gate: Mutex::new(()),
+            handoff_error: RwLock::new(None),
+            handoff_panics: AtomicBool::new(false),
         }
     }
 
@@ -70,6 +80,8 @@ impl MockRuntime {
         config: SpawnConfig,
         _dry_run: bool,
     ) -> Result<RuntimeAgentInfo> {
+        self.spawned.write().await.push(config.clone());
+        drop(self.start_gate.lock().await);
         let info = RuntimeAgentInfo {
             agent_id: config.agent_id.clone(),
             workspace_id: config.workspace_id,
@@ -139,6 +151,14 @@ impl MockRuntime {
         _dry_run: bool,
     ) -> Result<HandoffOutcome> {
         self.handoff_calls.write().await.push(req.clone());
+        drop(self.start_gate.lock().await);
+        if self.handoff_panics.load(Ordering::SeqCst) {
+            panic!("the mock handoff panics");
+        }
+        if let Some(error) = self.handoff_error.read().await.clone() {
+            self.stop_agent(&req.agent_id).await?;
+            return Err(RlyError::Runtime(error));
+        }
         let last_words = std::mem::take(&mut *self.last_words.write().await);
         if !last_words.is_empty() {
             for event in last_words {
@@ -154,7 +174,10 @@ impl MockRuntime {
             .ok_or_else(|| RlyError::AgentNotFound(req.agent_id.clone()))?;
 
         let prev_compute = agent.compute.clone();
-        let new_compute = req.target_compute.clone().unwrap_or_else(|| prev_compute.clone());
+        let new_compute = req
+            .target_compute
+            .clone()
+            .unwrap_or_else(|| prev_compute.clone());
         let handoff_id = new_ulid();
         let state_id = new_ulid();
         let new_pid = agent.pid.unwrap_or(4242) + 1;
@@ -578,7 +601,10 @@ async fn json_rpc_dispatches_methods_and_errors() {
         .await
         .expect("parse rpc bus.messages");
     assert!(list_rpc.error.is_none());
-    assert_eq!(list_rpc.result.as_ref().unwrap().as_array().unwrap().len(), 1);
+    assert_eq!(
+        list_rpc.result.as_ref().unwrap().as_array().unwrap().len(),
+        1
+    );
 
     // Unknown method -> -32601
     let unknown_rpc: JsonRpcResponse = client
@@ -652,6 +678,7 @@ async fn autonomous_and_supervised_telemetry_approvals_and_team_control() {
             }),
             pinned_objective: "Build auth flow".to_string(),
             cli_binary_override: None,
+            extra_args: vec![],
             dry_run: true,
         },
     );
@@ -870,12 +897,7 @@ async fn autonomous_and_supervised_telemetry_approvals_and_team_control() {
         .expect("parse TeamControlResponse");
     assert_eq!(lead_escalate.status, "escalated");
     assert_eq!(
-        lead_escalate
-            .handoff
-            .as_ref()
-            .unwrap()
-            .new_compute
-            .cli,
+        lead_escalate.handoff.as_ref().unwrap().new_compute.cli,
         "agy"
     );
 

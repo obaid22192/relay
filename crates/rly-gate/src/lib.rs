@@ -25,7 +25,7 @@ use rly_core::{
 
 pub use indexer::{TreeSitterIndexer, MAX_INDEXED_FILE_BYTES};
 pub use lease::SoftLeaseEngine;
-pub use promote::PROMOTED_STATE_IDS_META_KEY;
+pub use promote::{default_promote_branch, PROMOTED_STATE_IDS_META_KEY};
 
 /// Bus channel where Shadow Gate publishes integration, conflict, and failure diagnostics.
 pub const GATE_EVENTS_CHANNEL: &str = "#gate-events";
@@ -222,11 +222,9 @@ impl ShadowGateEngine {
             }
             if let Some(tree) = ancestry::merge_commits(root, &base_commit, &promoted)? {
                 // Unreferenced commit, so the next branch merges over a real merge base.
-                base_commit = self.git.commit_tree(
-                    &tree,
-                    &[base_commit, promoted],
-                    "relay: shadow base",
-                )?;
+                base_commit =
+                    self.git
+                        .commit_tree(&tree, &[base_commit, promoted], "relay: shadow base")?;
                 base_tree = tree;
             }
         }
@@ -449,7 +447,8 @@ impl ShadowGateEngine {
                     summary: summary.clone(),
                 };
                 let state = VerificationState::Conflict(report.clone());
-                self.store.update_state_verification(&candidate.id, &state)?;
+                self.store
+                    .update_state_verification(&candidate.id, &state)?;
                 self.record_run(&candidate, &base_tree, None, &state, report)?;
                 self.post_gate_event(
                     &candidate.id,
@@ -462,6 +461,7 @@ impl ShadowGateEngine {
                     agent_id: candidate.agent_id,
                     state,
                     shadow_tree_sha: None,
+                    reverify_target: None,
                 })))
             }
 
@@ -502,7 +502,8 @@ impl ShadowGateEngine {
                         summary: summary.clone(),
                     };
                     let state = VerificationState::Integrated(report.clone());
-                    self.store.update_state_verification(&candidate.id, &state)?;
+                    self.store
+                        .update_state_verification(&candidate.id, &state)?;
                     self.record_run(
                         &candidate,
                         &base_tree,
@@ -518,6 +519,7 @@ impl ShadowGateEngine {
                         agent_id: candidate.agent_id,
                         state,
                         shadow_tree_sha: Some(merged_tree_sha),
+                        reverify_target: None,
                     })))
                 } else {
                     let summary = format!(
@@ -540,7 +542,8 @@ impl ShadowGateEngine {
                         summary: summary.clone(),
                     };
                     let state = VerificationState::Failed(report.clone());
-                    self.store.update_state_verification(&candidate.id, &state)?;
+                    self.store
+                        .update_state_verification(&candidate.id, &state)?;
                     self.record_run(
                         &candidate,
                         &base_tree,
@@ -571,6 +574,7 @@ impl ShadowGateEngine {
                         agent_id: candidate.agent_id,
                         state,
                         shadow_tree_sha: None,
+                        reverify_target: None,
                     })))
                 }
             }

@@ -8,8 +8,9 @@ mod pty;
 
 use rly_core::AgentAdapter;
 
-pub(crate) use agy::fold_system_prompt;
-pub use agy::AntigravityAdapter;
+pub(crate) use agy::{agy_system_prompt, fold_system_prompt};
+
+pub use agy::{AntigravityAdapter, AGY_CONFINE_ENV};
 pub use claude::ClaudeAdapter;
 pub(crate) use decoder::StreamDecoder;
 pub use ephemeral::{materialize_ephemeral_configs, EphemeralConfigFiles};
@@ -99,12 +100,14 @@ mod tests {
         );
         assert!(spec.args.windows(2).any(|w| w == ["--model", "sonnet"]));
         assert!(spec.args.windows(2).any(|w| w == ["--effort", "high"]));
-        assert!(spec.args.windows(2).any(|w| {
-            w[0] == "--mcp-config" && w[1].contains("mcp-config.json")
-        }));
-        assert!(spec.args.windows(2).any(|w| {
-            w[0] == "--settings" && w[1].contains("settings.json")
-        }));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| { w[0] == "--mcp-config" && w[1].contains("mcp-config.json") }));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| { w[0] == "--settings" && w[1].contains("settings.json") }));
         assert!(spec
             .args
             .windows(2)
@@ -149,7 +152,36 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--model", "gemini-4-neon"]));
         assert!(spec.args.windows(2).any(|w| w == ["--effort", "xhigh"]));
-        assert!(spec.args.windows(2).any(|w| w == ["--mode", "auto"]));
+        // Confined by default: the sandbox is on and `auto`, which would leave it, is dropped.
+        assert!(spec.args.contains(&"--sandbox".to_string()));
+        assert!(!spec.args.contains(&"auto".to_string()), "{:?}", spec.args);
+
+        let mut unconfined = cfg.clone();
+        unconfined
+            .env
+            .insert(AGY_CONFINE_ENV.to_string(), "off".to_string());
+        let args = adapter.build_command(&unconfined).expect("build").args;
+        assert!(args.windows(2).any(|w| w == ["--mode", "auto"]));
+        assert!(!args.contains(&"--sandbox".to_string()));
+
+        let mut chosen = cfg.clone();
+        chosen.agy_mode = None;
+        chosen.extra_args = [
+            "--mode",
+            "plan",
+            "--mode=auto",
+            "--dangerously-skip-permissions",
+        ]
+        .map(String::from)
+        .to_vec();
+        let args = adapter.build_command(&chosen).expect("build").args;
+        assert!(args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("auto") || a.contains("dangerously")),
+            "{args:?}"
+        );
         assert!(spec
             .args
             .windows(2)
@@ -170,7 +202,10 @@ mod tests {
         cfg.settings_path = None;
         let spec2 = adapter.build_command(&cfg).expect("override build");
         assert_eq!(spec2.program, "/opt/mock-agy");
-        assert!(!spec2.args.iter().any(|a| a == "--settings" || a == "--add-dir"));
+        assert!(!spec2
+            .args
+            .iter()
+            .any(|a| a == "--settings" || a == "--add-dir"));
     }
 
     #[test]
@@ -278,7 +313,9 @@ mod tests {
 
         // 7. error
         let ev = adapter
-            .parse_stream_line(r#"{"type":"error","error":{"message":"rate limit"},"recoverable":true}"#)
+            .parse_stream_line(
+                r#"{"type":"error","error":{"message":"rate limit"},"recoverable":true}"#,
+            )
             .expect("error event");
         assert_eq!(
             ev,
@@ -301,7 +338,9 @@ mod tests {
 
     #[test]
     fn agy_adapter_encodes_event_user_turns() {
-        let line = AntigravityAdapter.format_user_turn("Do it").expect("encode");
+        let line = AntigravityAdapter
+            .format_user_turn("Do it")
+            .expect("encode");
         let turn: serde_json::Value = serde_json::from_str(&line).expect("json");
         assert_eq!(turn["event"], "user");
         assert!(turn.get("type").is_none());
@@ -315,7 +354,9 @@ mod tests {
         let parse = |line: &str| AntigravityAdapter.parse_stream_line(line);
 
         assert_eq!(
-            parse(r#"{"event":"init","conversation_id":"c1","init":{"model":"gemini-4-neon-low","cwd":"C:\\w","tools":["edit_file"],"permission_mode":"request-review"}}"#),
+            parse(
+                r#"{"event":"init","conversation_id":"c1","init":{"model":"gemini-4-neon-low","cwd":"C:\\w","tools":["edit_file"],"permission_mode":"request-review"}}"#
+            ),
             Some(StreamEvent::SessionInit {
                 session_id: "c1".to_string(),
                 model: Some("gemini-4-neon-low".to_string()),
@@ -323,14 +364,18 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":6,"state":"ACTIVE","step_type":"agent_response","text_delta":" done"}}"#),
+            parse(
+                r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":6,"state":"ACTIVE","step_type":"agent_response","text_delta":" done"}}"#
+            ),
             Some(StreamEvent::AssistantText {
                 text: " done".to_string(),
                 is_delta: true,
             })
         );
         assert_eq!(
-            parse(r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"a.txt"}}}}"#),
+            parse(
+                r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"a.txt"}}}}"#
+            ),
             Some(StreamEvent::ToolUse {
                 tool_name: "read_file".to_string(),
                 tool_use_id: Some("2".to_string()),
@@ -338,7 +383,9 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.3,"tool_info":{"name":"read_file","parameters":{"Path":"a.txt"},"output":"1 lines, 6 bytes"}}}"#),
+            parse(
+                r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.3,"tool_info":{"name":"read_file","parameters":{"Path":"a.txt"},"output":"1 lines, 6 bytes"}}}"#
+            ),
             Some(StreamEvent::ToolResult {
                 tool_use_id: Some("2".to_string()),
                 content: "1 lines, 6 bytes".to_string(),
@@ -346,7 +393,9 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(r#"{"event":"step_update","step_update":{"step_index":5,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}"#),
+            parse(
+                r#"{"event":"step_update","step_update":{"step_index":5,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}"#
+            ),
             Some(StreamEvent::ToolResult {
                 tool_use_id: Some("5".to_string()),
                 content: "file does not exist".to_string(),
@@ -361,21 +410,38 @@ mod tests {
             assert_eq!(parse(silent), None);
         }
 
-        match parse(r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok\n","num_turns":1,"usage":{"input_tokens":19853,"output_tokens":556,"thinking_tokens":305,"cache_read_tokens":25984,"total_tokens":20409}}}"#) {
-            Some(StreamEvent::TurnComplete { session_id, result_text, usage, is_error }) => {
+        match parse(
+            r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok\n","num_turns":1,"usage":{"input_tokens":19853,"output_tokens":556,"thinking_tokens":305,"cache_read_tokens":25984,"total_tokens":20409}}}"#,
+        ) {
+            Some(StreamEvent::TurnComplete {
+                session_id,
+                result_text,
+                usage,
+                is_error,
+            }) => {
                 assert_eq!(session_id.as_deref(), Some("c1"));
                 assert_eq!(result_text.as_deref(), Some("ok\n"));
                 assert!(!is_error);
                 let usage = usage.expect("usage");
                 assert_eq!(
-                    (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens),
+                    (
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cache_read_tokens
+                    ),
                     (19853, 556, 25984)
                 );
             }
             other => panic!("unexpected event: {other:?}"),
         }
-        match parse(r#"{"event":"result","result":{"conversation_id":"c1","status":"ERROR","response":"","error":"quota exceeded","finished_reason":"error"}}"#) {
-            Some(StreamEvent::TurnComplete { result_text, is_error, .. }) => {
+        match parse(
+            r#"{"event":"result","result":{"conversation_id":"c1","status":"ERROR","response":"","error":"quota exceeded","finished_reason":"error"}}"#,
+        ) {
+            Some(StreamEvent::TurnComplete {
+                result_text,
+                is_error,
+                ..
+            }) => {
                 assert_eq!(result_text.as_deref(), Some("quota exceeded"));
                 assert!(is_error);
             }
@@ -517,7 +583,11 @@ mod tests {
         let cfg = sample_spawn_config("claude", "sonnet", EffortLevel::Medium);
         let files = materialize_ephemeral_configs(dir.path(), &cfg).expect("materialize");
 
-        let expected_dir = dir.path().join(".relay").join("runtime").join("worker-backend");
+        let expected_dir = dir
+            .path()
+            .join(".relay")
+            .join("runtime")
+            .join("worker-backend");
         assert_eq!(files.dir, expected_dir);
         assert!(files.mcp_config_path.is_file());
         assert!(files.settings_path.is_file());
@@ -546,10 +616,12 @@ mod tests {
         .expect("parse settings json");
         assert_eq!(settings_val["relay"]["ephemeral"], true);
         assert_eq!(settings_val["mcpServers"]["relay"]["command"], mcp_command);
-        assert!(settings_val["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("rly hook pre-edit --agent worker-backend"));
+        assert!(
+            settings_val["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("rly hook pre-edit --agent worker-backend")
+        );
     }
 
     #[test]

@@ -56,6 +56,12 @@ pub enum RlyError {
     #[error("Promote conflict: {0}")]
     PromoteConflict(String),
 
+    /// A promote moved the target branch and recorded it, but could not bring the checkout
+    /// of that branch in line (local changes to the same files, or a locked index). The
+    /// commit exists; only the working tree and index are behind. The text says what to do.
+    #[error("Promoted, but the checkout was not updated: {0}")]
+    CheckoutNotSynced(String),
+
     #[error("Nothing to promote: {0}")]
     NothingToPromote(String),
 
@@ -84,10 +90,7 @@ pub enum RlyError {
     AgentNotFound(String),
 
     #[error("Supervised approval required ({approval_id}): {reason}")]
-    ApprovalRequired {
-        approval_id: String,
-        reason: String,
-    },
+    ApprovalRequired { approval_id: String, reason: String },
 
     #[error("Handoff error: {0}")]
     Handoff(String),

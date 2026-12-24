@@ -10,3 +10,4 @@
 HANDOFF-LEAD.md
 !.relay/teams/
 !.relay/teams/*.toml
+.team/

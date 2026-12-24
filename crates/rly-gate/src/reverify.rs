@@ -166,6 +166,8 @@ impl ShadowGateEngine {
             agent_id: latest.agent_id,
             state,
             shadow_tree_sha: verified_tree,
+            // The daemon must not blame or release a worker for a re-verification.
+            reverify_target: Some(target),
         }))
     }
 
@@ -178,16 +180,8 @@ impl ShadowGateEngine {
         if !plan.full || !ancestry::is_ancestor(root, &self.git.head_commit_sha()?, parent)? {
             return Ok(false);
         }
-        for (branch, promoted) in promote::load_promoted_branches(self.store.as_ref())? {
-            let Some(tip) = self.git.resolve_ref(&format!("refs/heads/{branch}"))? else {
-                continue;
-            };
-            if ancestry::is_ancestor(root, &promoted, &tip)?
-                && !ancestry::is_ancestor(root, &promoted, parent)?
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let missing =
+            promote::branches_missing_from(self.store.as_ref(), self.git.as_ref(), parent)?;
+        Ok(missing.is_empty())
     }
 }

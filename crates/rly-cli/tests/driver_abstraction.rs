@@ -183,7 +183,10 @@ fn copy_ignored_files_handles_nested_and_normalized_paths_safely() {
             "{label} expected at least 2 copied ignored files, got {:?}",
             copied
         );
-        assert_eq!(fs::read_to_string(ws_dir.join(".env")).unwrap(), "ROOT_ENV=1\n");
+        assert_eq!(
+            fs::read_to_string(ws_dir.join(".env")).unwrap(),
+            "ROOT_ENV=1\n"
+        );
         assert_eq!(
             fs::read_to_string(ws_dir.join("config").join("local.env")).unwrap(),
             "NESTED_ENV=2\n"
@@ -203,11 +206,8 @@ fn copy_ignored_files_handles_nested_and_normalized_paths_safely() {
         // Path traversal guard: `../outside.env` must never copy outside repo_root or escape ws_dir
         let nested_ws = tmp.path().join(format!("ws_guard_{label}")).join("inner");
         fs::create_dir_all(&nested_ws).unwrap();
-        let traversal_res = driver.copy_ignored_files(
-            &repo_root,
-            &nested_ws,
-            &["../outside.env".to_string()],
-        );
+        let traversal_res =
+            driver.copy_ignored_files(&repo_root, &nested_ws, &["../outside.env".to_string()]);
         if let Ok(paths) = traversal_res {
             assert!(
                 paths.is_empty(),

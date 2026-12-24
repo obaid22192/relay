@@ -34,10 +34,10 @@ tempfile = "3"
 junction = "1"
 libc = "0.2"
 tokio = { version = "1", features = ["full"] }
-async-trait = "0.1"
 axum = { version = "0.7", features = ["ws", "json"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tokio-tungstenite = "0.24"
+ratatui = "0.30"
 futures-util = "0.3"
 portable-pty = "0.8"
 rand = "0.8"

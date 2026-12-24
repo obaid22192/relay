@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use rly_core::{
-    estimate_handoff_brief_tokens, estimate_tokens, new_ulid, HandoffBrief, HandoffRequest,
-    Result, RlyError, MAX_HANDOFF_BRIEF_TOKENS,
+    estimate_handoff_brief_tokens, estimate_tokens, new_ulid, HandoffBrief, HandoffRequest, Result,
+    RlyError, MAX_HANDOFF_BRIEF_TOKENS,
 };
 
 /// Clean, trim, and deduplicate string entries while preserving deterministic order.
@@ -149,9 +149,8 @@ pub fn compile_handoff_brief(
             + estimate_tokens(&brief.pinned_objective);
         let available_for_decisions = MAX_HANDOFF_BRIEF_TOKENS.saturating_sub(fixed_tokens);
         let count = brief.pinned_decisions.len();
-        let per_decision_budget = available_for_decisions
-            .saturating_sub(count.saturating_mul(2))
-            / count.max(1);
+        let per_decision_budget =
+            available_for_decisions.saturating_sub(count.saturating_mul(2)) / count.max(1);
 
         if per_decision_budget >= 4 {
             for dec in &mut brief.pinned_decisions {
@@ -273,8 +272,9 @@ mod tests {
             "[lead] #dec-02: Always reap Windows Job Objects on shutdown".to_string(),
         ];
 
-        let brief1 = compile_handoff_brief(&req, "S_02BUDGET", huge_progress.clone(), decisions.clone())
-            .expect("compile bounded brief");
+        let brief1 =
+            compile_handoff_brief(&req, "S_02BUDGET", huge_progress.clone(), decisions.clone())
+                .expect("compile bounded brief");
         let brief2 = compile_handoff_brief(&req, "S_02BUDGET", huge_progress, decisions.clone())
             .expect("compile deterministic brief");
 

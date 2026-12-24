@@ -14,7 +14,15 @@ fn long_paths_over_260_chars_checkpoint_and_rewind() {
     run_rly_ok(&repo.root, &["init"]);
     run_rly_ok(
         &repo.root,
-        &["ws", "create", "ws-long", "--agent", "worker-long", "--cli", "claude"],
+        &[
+            "ws",
+            "create",
+            "ws-long",
+            "--agent",
+            "worker-long",
+            "--cli",
+            "claude",
+        ],
     );
 
     let ws_path = resolve_workspace_path(&repo.root, "ws-long");
@@ -92,7 +100,15 @@ fn copy_ignored_copies_env_without_polluting_canonical_git() {
     run_rly_ok(&repo.root, &["init"]);
     run_rly_ok(
         &repo.root,
-        &["ws", "create", "ws-env", "--agent", "worker-env", "--cli", "agy"],
+        &[
+            "ws",
+            "create",
+            "ws-env",
+            "--agent",
+            "worker-env",
+            "--cli",
+            "agy",
+        ],
     );
 
     let ws_path = resolve_workspace_path(&repo.root, "ws-env");
@@ -118,7 +134,9 @@ fn copy_ignored_copies_env_without_polluting_canonical_git() {
     assert!(git_status_porcelain(&repo.root).trim().is_empty());
     let tracked = run_git_ok(&repo.root, &["ls-files"]);
     assert!(
-        !tracked.lines().any(|l| l.trim() == ".env" || l.trim() == ".env.local"),
+        !tracked
+            .lines()
+            .any(|l| l.trim() == ".env" || l.trim() == ".env.local"),
         "gitignored .env files must never become tracked in canonical git: {tracked}"
     );
 }
@@ -130,11 +148,15 @@ fn deterministic_workspace_id_and_distinct_port_offsets() {
 
     run_rly_ok(
         &repo.root,
-        &["ws", "create", "ws-one", "--agent", "worker-1", "--cli", "claude"],
+        &[
+            "ws", "create", "ws-one", "--agent", "worker-1", "--cli", "claude",
+        ],
     );
     run_rly_ok(
         &repo.root,
-        &["ws", "create", "ws-two", "--agent", "worker-2", "--cli", "agy"],
+        &[
+            "ws", "create", "ws-two", "--agent", "worker-2", "--cli", "agy",
+        ],
     );
 
     let env1_first = run_rly_json(&repo.root, &["ws", "env", "ws-one", "--json"]);
@@ -185,15 +207,25 @@ fn non_admin_ntfs_directory_junction_creation_and_verification() {
     run_rly_ok(&repo.root, &["init"]);
     run_rly_ok(
         &repo.root,
-        &["ws", "create", "ws-junc", "--agent", "worker-junc", "--cli", "claude"],
+        &[
+            "ws",
+            "create",
+            "ws-junc",
+            "--agent",
+            "worker-junc",
+            "--cli",
+            "claude",
+        ],
     );
 
     let ws_path = resolve_workspace_path(&repo.root, "ws-junc");
     let ws_node_modules = ws_path.join("node_modules");
 
     assert!(
-        junction::exists(&ws_node_modules)
-            .unwrap_or_else(|e| panic!("junction::exists failed for {}: {e}", ws_node_modules.display())),
+        junction::exists(&ws_node_modules).unwrap_or_else(|e| panic!(
+            "junction::exists failed for {}: {e}",
+            ws_node_modules.display()
+        )),
         "expected NTFS Directory Junction at {}",
         ws_node_modules.display()
     );

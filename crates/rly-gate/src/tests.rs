@@ -16,7 +16,8 @@ use rly_core::{
 use tempfile::TempDir;
 
 use crate::{
-    ShadowGateEngine, GATE_EVENTS_CHANNEL, PROMOTED_STATE_IDS_META_KEY, SHADOW_INDEX_ID,
+    default_promote_branch, ShadowGateEngine, GATE_EVENTS_CHANNEL, PROMOTED_STATE_IDS_META_KEY,
+    SHADOW_INDEX_ID,
 };
 
 // ---------------------------------------------------------------------------
@@ -716,7 +717,11 @@ fn ensure_shadow_workspace_initializes_ref_preserves_cache_and_applies_extras() 
     fs::write(repo_root.join(".env"), "API_KEY=secret\n").unwrap();
     fs::write(repo_root.join(".env.local"), "LOCAL=1\n").unwrap();
     fs::create_dir_all(repo_root.join("node_modules/pkg")).unwrap();
-    fs::write(repo_root.join("node_modules/pkg/index.js"), "module.exports = 42;").unwrap();
+    fs::write(
+        repo_root.join("node_modules/pkg/index.js"),
+        "module.exports = 42;",
+    )
+    .unwrap();
 
     let store = Arc::new(MockStateStore::new());
     let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
@@ -754,7 +759,11 @@ fn ensure_shadow_workspace_initializes_ref_preserves_cache_and_applies_extras() 
 
     // Simulate warm incremental build cache inside `.relay/shadow/target/`.
     fs::create_dir_all(shadow_path.join("target/debug")).unwrap();
-    fs::write(shadow_path.join("target/debug/warm.cache"), "cached-artifacts").unwrap();
+    fs::write(
+        shadow_path.join("target/debug/warm.cache"),
+        "cached-artifacts",
+    )
+    .unwrap();
 
     // Record an unpromoted VERIFIED_INTEGRATED node so shadow-main is actively carrying
     // unpromoted work; ensure second call preserves that existing shadow-main ref & build cache.
@@ -806,7 +815,12 @@ fn ensure_shadow_workspace_rejects_parent_traversal_in_config() {
     let store = Arc::new(MockStateStore::new());
     let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
 
-    for bad in ["../outside.env", r"..\outside.env", "/etc/secret", r"C:\outside.env"] {
+    for bad in [
+        "../outside.env",
+        r"..\outside.env",
+        "/etc/secret",
+        r"C:\outside.env",
+    ] {
         let mut config = RelayConfig::default();
         config.workspace.copy_ignored = vec![bad.to_string()];
 
@@ -1059,7 +1073,10 @@ fn run_queue_computes_exact_merge_bases_and_processes_in_chronological_order() {
     // All 3 runs recorded and posted to #gate-events.
     assert_eq!(store.list_verification_runs(None).unwrap().len(), 3);
     assert_eq!(
-        store.list_messages(Some(GATE_EVENTS_CHANNEL)).unwrap().len(),
+        store
+            .list_messages(Some(GATE_EVENTS_CHANNEL))
+            .unwrap()
+            .len(),
         3
     );
 }
@@ -1458,7 +1475,8 @@ fn promote_writes_all_five_trailers_syncs_current_branch_and_persists_promoted_i
 
     let store = Arc::new(MockStateStore::new());
     let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
-    git.update_ref(SHADOW_MAIN_REF, "tree_shadow_final").unwrap();
+    git.update_ref(SHADOW_MAIN_REF, "tree_shadow_final")
+        .unwrap();
 
     store
         .insert_workspace(&make_workspace("ws-a", "ws-a", "tree_head_0"))
@@ -1704,12 +1722,7 @@ fn run_queue_uses_just_integrated_ancestor_in_same_run_and_breaks_timestamp_ties
         ))
         .unwrap();
 
-    let engine = ShadowGateEngine::new(
-        &repo_root,
-        store,
-        git.clone(),
-        RelayConfig::default(),
-    );
+    let engine = ShadowGateEngine::new(&repo_root, store, git.clone(), RelayConfig::default());
     let outcome = engine.run_queue().unwrap();
     assert_eq!(outcome.processed.len(), 2);
     assert_eq!(outcome.processed[0].state_node_id, "01A");
@@ -1818,7 +1831,11 @@ fn run_queue_returns_partial_outcome_on_mid_queue_error_and_errs_when_nothing_pr
     assert!(matches!(err, RlyError::Git { .. }));
     // Failed-to-process candidate remains pending in the queue for the next run.
     assert_eq!(
-        store.get_state_node("S_first_err").unwrap().unwrap().verification,
+        store
+            .get_state_node("S_first_err")
+            .unwrap()
+            .unwrap()
+            .verification,
         VerificationState::Queued
     );
 
@@ -1941,16 +1958,66 @@ fn is_pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// Not a test: the processes the Windows reaping tests start, run from this same test binary.
+/// It is up in milliseconds, where PowerShell could outlast a 4s or 8s limit on a loaded
+/// machine before there was anything to reap.
+#[cfg(windows)]
+#[test]
+#[ignore = "fixture process of the reaping tests"]
+// The sleeper is left running on purpose: reaping it is what the callers test.
+#[allow(clippy::zombie_processes)]
+fn reaping_fixture() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let (Ok(pid_file), Ok(tail)) = (
+        std::env::var("RLY_FIXTURE_PID_FILE"),
+        std::env::var("RLY_FIXTURE_TAIL"),
+    ) else {
+        return;
+    };
+    let mut sleeper = Command::new("ping.exe");
+    sleeper.args(["-n", "60", "127.0.0.1"]);
+    if tail == "tree" {
+        sleeper
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    }
+    let child = sleeper.spawn().unwrap();
+
+    let pid_file = PathBuf::from(pid_file);
+    let tmp = pid_file.with_extension("tmp");
+    if tail == "tree" {
+        let pids = format!("{} {}", std::process::id(), child.id());
+        fs::write(&tmp, pids).unwrap();
+    } else {
+        writeln!(std::io::stdout(), "shell-done").unwrap();
+        fs::write(&tmp, format!("{}.", child.id())).unwrap();
+    }
+    fs::rename(&tmp, &pid_file).unwrap();
+
+    match tail.strip_prefix("exit ") {
+        Some(code) => std::process::exit(code.parse().unwrap()),
+        None => thread::sleep(Duration::from_secs(60)),
+    }
+}
+
+#[cfg(windows)]
+fn reaping_fixture_command(pid_file: &Path, tail: &str) -> String {
+    let exe = std::env::current_exe().unwrap();
+    format!(
+        "set \"RLY_FIXTURE_PID_FILE={}\"&& set \"RLY_FIXTURE_TAIL={tail}\"&& \"{}\" --exact tests::reaping_fixture --ignored --nocapture",
+        pid_file.display(),
+        exe.display()
+    )
+}
+
 /// Verification command that spawns a grandchild sleeping process, atomically writes
 /// `<child_pid> <grandchild_pid>` to `pid_file`, and then sleeps for 60s.
 #[cfg(windows)]
 fn spawn_tree_sleeper_command(pid_file: &Path) -> String {
-    let tmp_file = pid_file.with_extension("tmp");
-    let pid_str = pid_file.to_string_lossy().replace('\'', "''");
-    let tmp_str = tmp_file.to_string_lossy().replace('\'', "''");
-    format!(
-        "powershell.exe -NoProfile -NonInteractive -Command \"$gc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60') -WindowStyle Hidden -PassThru; Set-Content -LiteralPath '{tmp_str}' -Value (\\\"$PID $($gc.Id)\\\") -NoNewline; Move-Item -Force -LiteralPath '{tmp_str}' -Destination '{pid_str}'; Start-Sleep -Seconds 60\""
-    )
+    reaping_fixture_command(pid_file, "tree")
 }
 
 #[cfg(unix)]
@@ -2038,7 +2105,10 @@ fn cancel_in_flight_verification_reaps_process_tree_and_leaves_candidate_queued(
 
     // Wait until both the verifier child and its grandchild process are spawned and alive.
     let (child_pid, grandchild_pid) = wait_for_pid_pair(&pid_file, Duration::from_secs(15));
-    assert!(is_pid_alive(child_pid), "verifier child {child_pid} should be alive");
+    assert!(
+        is_pid_alive(child_pid),
+        "verifier child {child_pid} should be alive"
+    );
     assert!(
         is_pid_alive(grandchild_pid),
         "verifier grandchild {grandchild_pid} should be alive"
@@ -2082,7 +2152,11 @@ fn cancel_in_flight_verification_reaps_process_tree_and_leaves_candidate_queued(
 
     // Candidate stays Queued; no failure/conflict recorded, no #gate-events posted, shadow-main untouched.
     assert_eq!(
-        store.get_state_node("S_slow").unwrap().unwrap().verification,
+        store
+            .get_state_node("S_slow")
+            .unwrap()
+            .unwrap()
+            .verification,
         VerificationState::Queued
     );
     assert_eq!(store.list_ready_queue().unwrap().len(), 1);
@@ -2106,10 +2180,7 @@ fn cancel_in_flight_verification_reaps_process_tree_and_leaves_candidate_queued(
         .into_iter()
         .map(|m| m.tree_sha)
         .collect();
-    assert_eq!(
-        mats,
-        vec!["tree_head_0", "tree_merged_slow", "tree_head_0"]
-    );
+    assert_eq!(mats, vec!["tree_head_0", "tree_merged_slow", "tree_head_0"]);
 
     // Calling `run_queue()` while still cancelled returns immediately without starting work.
     let skipped = engine.run_queue().unwrap();
@@ -2395,12 +2466,7 @@ fn reset_cancel_allows_subsequent_run_queue_to_proceed() {
         ))
         .unwrap();
 
-    let engine = ShadowGateEngine::new(
-        &repo_root,
-        store.clone(),
-        git,
-        RelayConfig::default(),
-    );
+    let engine = ShadowGateEngine::new(&repo_root, store.clone(), git, RelayConfig::default());
 
     let flag = engine.cancel_flag();
     flag.store(true, Ordering::SeqCst);
@@ -2533,7 +2599,11 @@ fn selective_promote_returns_promote_conflict_on_merge_conflict_and_excluded_dep
 
     // 3. Tree-only dependency without parent link -> PromoteConflict.
     store
-        .insert_workspace(&make_workspace("ws-tree-dep", "ws-tree-dep", "tree_ws_other"))
+        .insert_workspace(&make_workspace(
+            "ws-tree-dep",
+            "ws-tree-dep",
+            "tree_ws_other",
+        ))
         .unwrap();
     store
         .insert_state_node(&make_node(
@@ -2668,6 +2738,7 @@ fn promote_to_non_checked_out_branch_preserves_shadow_base_on_followup_same_line
     let run1 = engine.run_queue().unwrap();
     assert_eq!(run1.processed.len(), 1);
     assert!(run1.processed[0].state.is_integrated());
+    assert_eq!(run1.processed[0].reverify_target, None);
 
     // 2. Promote to non-checked-out branch `release` while `main` stays checked out at `GREEN 1`.
     let prom1 = engine
@@ -2790,7 +2861,9 @@ fn promote_to_checked_out_branch_syncs_head_and_picks_up_subsequent_commits() {
             VerificationState::Queued,
         ))
         .unwrap();
-    assert!(engine.run_queue().unwrap().processed[0].state.is_integrated());
+    assert!(engine.run_queue().unwrap().processed[0]
+        .state
+        .is_integrated());
 
     let prom1 = engine.promote(&PromoteRequest::default()).unwrap();
     assert_eq!(prom1.branch, "main");
@@ -2879,12 +2952,7 @@ fn consecutive_selective_promotes_to_non_checked_out_branch_preserve_prior_promo
             .unwrap();
     }
 
-    let engine = ShadowGateEngine::new(
-        &repo_root,
-        store,
-        git,
-        RelayConfig::default(),
-    );
+    let engine = ShadowGateEngine::new(&repo_root, store, git, RelayConfig::default());
     let run = engine.run_queue().unwrap();
     assert_eq!(run.processed.len(), 3);
 
@@ -2980,7 +3048,11 @@ impl RealRepo {
             ))
             .unwrap();
         self.engine.run_queue().unwrap();
-        self.store.get_state_node(state).unwrap().unwrap().verification
+        self.store
+            .get_state_node(state)
+            .unwrap()
+            .unwrap()
+            .verification
     }
 
     fn promote(&self, ws: Option<&str>, branch: &str) -> Result<rly_core::PromoteResult> {
@@ -3023,7 +3095,9 @@ impl RealRepo {
 #[test]
 fn promoted_branch_work_survives_new_commits_on_the_checked_out_branch() {
     let repo = RealRepo::new();
-    assert!(repo.integrate("ws-1", "S1", "check.txt", "GREEN 2\n").is_integrated());
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
     repo.promote(None, "release").unwrap();
 
     repo.commit_on_current_branch("docs.txt", "docs\n");
@@ -3037,10 +3111,14 @@ fn promoted_branch_work_survives_new_commits_on_the_checked_out_branch() {
 #[test]
 fn later_promote_to_checked_out_branch_neither_leaks_nor_forgets_release_work() {
     let repo = RealRepo::new();
-    assert!(repo.integrate("ws-1", "S1", "check.txt", "GREEN 2\n").is_integrated());
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
     repo.promote(None, "release").unwrap();
 
-    assert!(repo.integrate("ws-2", "S2", "b.txt", "from ws-2\n").is_integrated());
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "from ws-2\n")
+        .is_integrated());
     repo.reverify_and_promote("main");
     assert_eq!(repo.show("main:b.txt"), "from ws-2");
     assert_eq!(repo.show("main:check.txt"), "GREEN 1");
@@ -3056,6 +3134,11 @@ fn later_promote_to_checked_out_branch_neither_leaks_nor_forgets_release_work() 
     // S3 builds on work `main` does not have, so it cannot go there on its own.
     let err = repo.promote(None, "main").unwrap_err();
     assert!(matches!(err, RlyError::PromoteConflict(_)), "got: {err:?}");
+    assert!(
+        err.to_string()
+            .contains("depends on work promoted to `release`"),
+        "{err}"
+    );
     // `release` lacks what `main` gained, so the same work there is a tree of its own.
     repo.reverify_and_promote("release");
     assert_eq!(repo.show("release:check.txt"), "GREEN 3");
@@ -3065,8 +3148,12 @@ fn later_promote_to_checked_out_branch_neither_leaks_nor_forgets_release_work() 
 #[test]
 fn full_promote_after_selective_promote_to_release_leaves_that_work_off_main() {
     let repo = RealRepo::new();
-    assert!(repo.integrate("ws-1", "S1", "a.txt", "from ws-1\n").is_integrated());
-    assert!(repo.integrate("ws-2", "S2", "b.txt", "from ws-2\n").is_integrated());
+    assert!(repo
+        .integrate("ws-1", "S1", "a.txt", "from ws-1\n")
+        .is_integrated());
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "from ws-2\n")
+        .is_integrated());
     repo.promote(Some("ws-1"), "release").unwrap();
     repo.reverify_and_promote("main");
 
@@ -3077,7 +3164,9 @@ fn full_promote_after_selective_promote_to_release_leaves_that_work_off_main() {
 #[test]
 fn full_promote_keeps_commits_made_after_the_gate_run() {
     let repo = RealRepo::new();
-    assert!(repo.integrate("ws-1", "S1", "check.txt", "GREEN 2\n").is_integrated());
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
     repo.commit_on_current_branch("docs.txt", "docs\n");
     repo.reverify_and_promote("main");
 
@@ -3088,9 +3177,14 @@ fn full_promote_keeps_commits_made_after_the_gate_run() {
 #[test]
 fn reverted_release_merge_is_not_resurrected_in_shadow_main() {
     let repo = RealRepo::new();
-    assert!(repo.integrate("ws-1", "S1", "new.txt", "promoted\n").is_integrated());
+    assert!(repo
+        .integrate("ws-1", "S1", "new.txt", "promoted\n")
+        .is_integrated());
     repo.promote(None, "release").unwrap();
-    run_git_cmd(&repo.root, &["merge", "--no-ff", "-m", "merge release", "release"]);
+    run_git_cmd(
+        &repo.root,
+        &["merge", "--no-ff", "-m", "merge release", "release"],
+    );
     run_git_cmd(&repo.root, &["revert", "-m", "1", "--no-edit", "HEAD"]);
 
     repo.engine.ensure_shadow_workspace().unwrap();
@@ -3101,7 +3195,9 @@ fn reverted_release_merge_is_not_resurrected_in_shadow_main() {
 #[test]
 fn abandoned_release_branch_is_dropped_from_shadow_main() {
     let repo = RealRepo::new();
-    assert!(repo.integrate("ws-1", "S1", "new.txt", "promoted\n").is_integrated());
+    assert!(repo
+        .integrate("ws-1", "S1", "new.txt", "promoted\n")
+        .is_integrated());
     repo.promote(None, "release").unwrap();
     repo.engine.ensure_shadow_workspace().unwrap();
     assert_eq!(repo.shadow("new.txt").as_deref(), Some("promoted\n"));
@@ -3114,16 +3210,24 @@ fn abandoned_release_branch_is_dropped_from_shadow_main() {
 #[test]
 fn work_promoted_to_two_branches_stays_separate_and_both_remain_in_shadow_main() {
     let repo = RealRepo::new();
-    assert!(repo.integrate("ws-1", "S1", "a.txt", "a1\n").is_integrated());
+    assert!(repo
+        .integrate("ws-1", "S1", "a.txt", "a1\n")
+        .is_integrated());
     repo.promote(None, "release-a").unwrap();
-    assert!(repo.integrate("ws-2", "S2", "b.txt", "b1\n").is_integrated());
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "b1\n")
+        .is_integrated());
     repo.reverify_and_promote("release-b");
     assert!(!repo.has_path("release-b", "a.txt"));
 
     repo.commit_on_current_branch("docs.txt", "docs\n");
 
-    assert!(repo.integrate("ws-1", "S3", "a.txt", "a2\n").is_integrated());
-    assert!(repo.integrate("ws-2", "S4", "b.txt", "b2\n").is_integrated());
+    assert!(repo
+        .integrate("ws-1", "S3", "a.txt", "a2\n")
+        .is_integrated());
+    assert!(repo
+        .integrate("ws-2", "S4", "b.txt", "b2\n")
+        .is_integrated());
     assert_eq!(repo.shadow("a.txt").as_deref(), Some("a2\n"));
     assert_eq!(repo.shadow("b.txt").as_deref(), Some("b2\n"));
 }
@@ -3271,6 +3375,7 @@ fn moved_checked_out_target_is_reverified_and_keeps_its_commits() {
 
     let result = repo.reverification();
     assert!(result.state.is_integrated(), "got: {result:?}");
+    assert_eq!(result.reverify_target.as_deref(), Some("main"));
     let verified = result.shadow_tree_sha.unwrap();
     assert!(repo.verified_trees().contains(&verified));
     assert_eq!(repo.rev(SHADOW_MAIN_REF), verified);
@@ -3341,6 +3446,7 @@ fn failed_reverification_changes_nothing_and_a_fix_gets_through() {
     let VerificationState::Failed(report) = &result.state else {
         panic!("expected Failed, got {result:?}");
     };
+    assert_eq!(result.reverify_target.as_deref(), Some("main"));
     assert!(report.stderr.contains("VETOED"), "{report:?}");
     assert!(report.summary.contains("on top of `main`"), "{report:?}");
     assert_eq!(result.shadow_tree_sha, None);
@@ -3393,6 +3499,7 @@ fn conflicting_reverification_changes_nothing_and_the_advice_resolves_it() {
         matches!(result.state, VerificationState::Conflict(_)),
         "got: {result:?}"
     );
+    assert_eq!(result.reverify_target.as_deref(), Some("main"));
     assert_eq!(repo.snapshot(), before);
 
     run_git_cmd(
@@ -3545,14 +3652,7 @@ fn cancelled_reverification_changes_nothing_and_stays_requested() {
 /// `pid_file`, prints `shell-done`, then runs `tail`.
 #[cfg(windows)]
 fn pipe_holder_command(pid_file: &Path, tail: &str) -> String {
-    let pid_str = pid_file.to_string_lossy().replace('\'', "''");
-    let tail = match tail {
-        "wait" => "Start-Sleep -Seconds 60",
-        other => other,
-    };
-    format!(
-        "powershell.exe -NoProfile -NonInteractive -Command \"$si = New-Object Diagnostics.ProcessStartInfo 'ping.exe','-n 60 127.0.0.1'; $si.UseShellExecute = $false; $p = [Diagnostics.Process]::Start($si); [Console]::Out.WriteLine('shell-done'); Set-Content -LiteralPath '{pid_str}' -Value ($p.Id.ToString() + '.') -NoNewline; {tail}\""
-    )
+    reaping_fixture_command(pid_file, tail)
 }
 
 #[cfg(unix)]
@@ -3681,4 +3781,501 @@ fn start_b_background_child_does_not_hold_the_run_open() {
     assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
     assert_eq!(exec.exit_code, 0);
     assert!(!exec.timed_out);
+}
+
+// ---------------------------------------------------------------------------
+// Tests: a commit landing while promote runs is never dropped
+// ---------------------------------------------------------------------------
+
+type BeforeSwap = Box<dyn FnOnce(&str) + Send>;
+
+/// Runs a hook once, right before promote's compare-and-swap, then lets the wrapped plumbing
+/// do the swap.
+struct RacingGit {
+    inner: Arc<dyn GitPlumbing>,
+    before_swap: Mutex<Option<BeforeSwap>>,
+}
+
+impl RacingGit {
+    fn new(inner: Arc<dyn GitPlumbing>, hook: impl FnOnce(&str) + Send + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            before_swap: Mutex::new(Some(Box::new(hook))),
+        })
+    }
+
+    fn fired(&self) -> bool {
+        self.before_swap.lock().unwrap().is_none()
+    }
+}
+
+impl GitPlumbing for RacingGit {
+    fn repo_root(&self) -> &Path {
+        self.inner.repo_root()
+    }
+    fn head_commit_sha(&self) -> Result<String> {
+        self.inner.head_commit_sha()
+    }
+    fn head_tree_sha(&self) -> Result<String> {
+        self.inner.head_tree_sha()
+    }
+    fn current_branch(&self) -> Result<String> {
+        self.inner.current_branch()
+    }
+    fn is_working_tree_clean(&self) -> Result<bool> {
+        self.inner.is_working_tree_clean()
+    }
+    fn resolve_ref(&self, ref_name: &str) -> Result<Option<String>> {
+        self.inner.resolve_ref(ref_name)
+    }
+    fn update_ref(&self, ref_name: &str, object_sha: &str) -> Result<()> {
+        self.inner.update_ref(ref_name, object_sha)
+    }
+    fn update_ref_if(
+        &self,
+        ref_name: &str,
+        new_sha: &str,
+        expected_old: Option<&str>,
+    ) -> Result<bool> {
+        let hook = self.before_swap.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(ref_name);
+        }
+        self.inner.update_ref_if(ref_name, new_sha, expected_old)
+    }
+    fn delete_ref(&self, ref_name: &str) -> Result<()> {
+        self.inner.delete_ref(ref_name)
+    }
+    fn list_tracked_files(&self, tree_sha: &str) -> Result<Vec<String>> {
+        self.inner.list_tracked_files(tree_sha)
+    }
+    fn read_tree_file(&self, tree_sha: &str, file_path: &str) -> Result<Option<String>> {
+        self.inner.read_tree_file(tree_sha, file_path)
+    }
+    fn checkpoint_tree(&self, ws: &str, work_tree: &Path, state_id: &str) -> Result<String> {
+        self.inner.checkpoint_tree(ws, work_tree, state_id)
+    }
+    fn rewind_tree(&self, ws: &str, work_tree: &Path, tree_sha: &str) -> Result<()> {
+        self.inner.rewind_tree(ws, work_tree, tree_sha)
+    }
+    fn materialize_tree(&self, index_id: &str, work_tree: &Path, tree_sha: &str) -> Result<()> {
+        self.inner.materialize_tree(index_id, work_tree, tree_sha)
+    }
+    fn merge_trees_in_memory(
+        &self,
+        base_tree: &str,
+        ours_tree: &str,
+        theirs_tree: &str,
+    ) -> Result<MergeTreeOutcome> {
+        self.inner
+            .merge_trees_in_memory(base_tree, ours_tree, theirs_tree)
+    }
+    fn commit_tree(&self, tree_sha: &str, parents: &[String], message: &str) -> Result<String> {
+        self.inner.commit_tree(tree_sha, parents, message)
+    }
+    fn sync_head_worktree(&self, tree_sha: &str) -> Result<()> {
+        self.inner.sync_head_worktree(tree_sha)
+    }
+    fn sync_head_worktree_from(&self, old_tree: &str, new_tree: &str) -> Result<()> {
+        self.inner.sync_head_worktree_from(old_tree, new_tree)
+    }
+}
+
+#[test]
+fn promote_refuses_when_the_target_moves_right_before_the_swap() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(MockStateStore::new());
+    let mock = Arc::new(MockGitPlumbing::new(tmp.path().to_path_buf()));
+    store
+        .insert_state_node(&make_node(
+            "S1",
+            "ws-1",
+            "agent-1",
+            "claude",
+            "tree_verified_1",
+            vec![],
+            100,
+            true,
+            VerificationState::Integrated(ok_report("cargo check")),
+        ))
+        .unwrap();
+    record_green(store.as_ref(), "S1", "tree_verified_1");
+    mock.update_ref(SHADOW_MAIN_REF, "tree_verified_1").unwrap();
+
+    let foreign = mock.clone();
+    let git = RacingGit::new(mock.clone(), move |branch_ref| {
+        foreign.update_ref(branch_ref, "commit_foreign").unwrap();
+    });
+    let engine = ShadowGateEngine::new(
+        tmp.path(),
+        store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+
+    let err = engine.promote(&PromoteRequest::default()).unwrap_err();
+
+    assert!(git.fired(), "promote did not go through update_ref_if");
+    let RlyError::PromoteConflict(message) = err else {
+        panic!("expected PromoteConflict, got {err:?}");
+    };
+    assert!(
+        message.contains("`main` moved while promoting"),
+        "{message}"
+    );
+    assert!(message.contains("run `rly gate run`"), "{message}");
+    assert_eq!(
+        mock.resolve_ref("refs/heads/main").unwrap().as_deref(),
+        Some("commit_foreign")
+    );
+    assert!(mock.synced_trees().is_empty());
+    assert_eq!(store.get_meta(PROMOTED_STATE_IDS_META_KEY).unwrap(), None);
+    assert_eq!(store.get_meta("promoted_branches").unwrap(), None);
+    assert_eq!(
+        store.get_meta("reverify_request").unwrap().as_deref(),
+        Some(r#"["main",null]"#)
+    );
+}
+
+/// Commit on `branch_ref` the way another process would, keeping the branch's tree.
+fn foreign_commit(root: &Path, branch_ref: &str, parent: &str) -> String {
+    let tree = format!("{parent}^{{tree}}");
+    let sha = run_git_cmd(
+        root,
+        &["commit-tree", &tree, "-p", parent, "-m", "foreign commit"],
+    );
+    run_git_cmd(root, &["update-ref", branch_ref, &sha]);
+    sha
+}
+
+/// Race a real commit against promoting `S1` onto `branch`.
+fn assert_real_race_keeps_the_foreign_commit(branch: &str) {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+
+    let root = repo.root.clone();
+    let parent = repo.rev("main");
+    let (landed, landed_in_hook) = std::sync::mpsc::channel();
+    let git = RacingGit::new(repo.git.clone(), move |branch_ref| {
+        landed
+            .send(foreign_commit(&root, branch_ref, &parent))
+            .unwrap();
+    });
+    let engine = ShadowGateEngine::new(
+        &repo.root,
+        repo.store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+    let request = PromoteRequest {
+        target_branch: Some(branch.to_string()),
+        ..PromoteRequest::default()
+    };
+
+    let err = engine.promote(&request).unwrap_err();
+
+    let foreign = landed_in_hook.try_recv().expect("the hook never ran");
+    assert!(matches!(err, RlyError::PromoteConflict(_)), "got: {err:?}");
+    assert_eq!(repo.rev(branch), foreign, "the foreign commit was dropped");
+    assert_eq!(
+        repo.store.get_meta(PROMOTED_STATE_IDS_META_KEY).unwrap(),
+        None
+    );
+    assert_eq!(
+        fs::read_to_string(repo.root.join("check.txt")).unwrap(),
+        "GREEN 1\n"
+    );
+
+    // The next promote goes on top of the commit that won.
+    let promoted = engine.promote(&request).unwrap();
+    assert_eq!(repo.rev(&format!("{branch}^")), foreign);
+    assert_eq!(repo.rev(branch), promoted.commit_sha);
+}
+
+#[test]
+fn real_commit_between_plan_and_update_survives_on_the_checked_out_branch() {
+    assert_real_race_keeps_the_foreign_commit("main");
+}
+
+#[test]
+fn branch_created_during_its_first_promote_is_not_overwritten() {
+    assert_real_race_keeps_the_foreign_commit("release");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: a follow-up on work that only another promoted branch has
+// ---------------------------------------------------------------------------
+
+/// `S1` is promoted to `release` only; `S2` then edits the same line.
+fn follow_up_on_release_work() -> RealRepo {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.promote(None, "release").unwrap();
+    assert!(repo
+        .integrate("ws-1", "S2", "check.txt", "GREEN 3\n")
+        .is_integrated());
+    repo
+}
+
+#[test]
+fn refused_follow_up_names_the_branch_it_depends_on_and_merging_it_works() {
+    let repo = follow_up_on_release_work();
+
+    let message = repo.refused(None, "main");
+    assert!(
+        message.contains("depends on work promoted to `release`, which `main` does not have"),
+        "{message}"
+    );
+    assert!(message.contains("check.txt"), "{message}");
+    assert!(message.contains("`git merge release`"), "{message}");
+    assert!(
+        message.contains("`rly promote --branch release`"),
+        "{message}"
+    );
+    assert!(!message.contains("moved since"), "{message}");
+
+    run_git_cmd(&repo.root, &["merge", "--ff-only", "release"]);
+    repo.promote(None, "main").unwrap();
+    assert_eq!(repo.show("main:check.txt"), "GREEN 3");
+}
+
+#[test]
+fn target_that_really_moved_keeps_the_moved_message() {
+    let repo = follow_up_on_release_work();
+    run_git_cmd(&repo.root, &["merge", "--ff-only", "release"]);
+    repo.commit_on_current_branch("check.txt", "GREEN 9\n");
+
+    let message = repo.refused(None, "main");
+    assert!(
+        message.contains("target branch `main` moved since verification and conflicts"),
+        "{message}"
+    );
+    assert!(!message.contains("depends on work"), "{message}");
+}
+
+#[test]
+fn follow_up_that_merges_cleanly_still_names_the_branch_the_target_lacks() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "a.txt", "a1\n")
+        .is_integrated());
+    repo.promote(None, "release").unwrap();
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "b1\n")
+        .is_integrated());
+
+    let message = repo.refused(None, "main");
+    assert!(
+        message.contains("`main` does not have the work promoted to `release`"),
+        "{message}"
+    );
+    assert!(message.contains("run `rly gate run`"), "{message}");
+    assert!(!message.contains("moved since"), "{message}");
+    // `b.txt` owes nothing to `release`, and the message does not claim it does.
+    assert!(!message.contains("depends on"), "{message}");
+
+    // Which promotes get through is unchanged: a green re-verification still allows this one.
+    repo.reverification();
+    repo.promote(None, "main").unwrap();
+    assert!(!repo.has_path("main", "a.txt"));
+}
+
+#[test]
+fn default_promote_branch_is_the_configured_branch_else_the_current_one() {
+    let mut config = RelayConfig::default();
+    config.git.default_branch = None;
+    assert_eq!(default_promote_branch(&config, "main"), "main");
+    config.git.default_branch = Some("  ".to_string());
+    assert_eq!(default_promote_branch(&config, "refs/heads/dev"), "dev");
+    config.git.default_branch = Some(" refs/heads/release ".to_string());
+    assert_eq!(default_promote_branch(&config, "main"), "release");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: promoting never damages or forgets a checkout
+// ---------------------------------------------------------------------------
+
+/// `S1` changes `check.txt` and is ready to promote.
+fn ready_to_promote() -> RealRepo {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo
+}
+
+/// Promote everything, running `meanwhile` right before the branch is swapped.
+fn promote_while(
+    repo: &RealRepo,
+    meanwhile: impl FnOnce(&Path) + Send + 'static,
+) -> Result<rly_core::PromoteResult> {
+    let root = repo.root.clone();
+    let git = RacingGit::new(repo.git.clone(), move |_| meanwhile(&root));
+    let engine = ShadowGateEngine::new(
+        &repo.root,
+        repo.store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+    let result = engine.promote(&PromoteRequest::default());
+    assert!(git.fired(), "the hook never ran");
+    result
+}
+
+/// The branch moved, the checkout could not follow, and the promote is on record all the same.
+fn assert_moved_but_not_synced(repo: &RealRepo, before: &str, err: RlyError) {
+    let tip = repo.rev("main");
+    assert_ne!(tip, before);
+    let RlyError::CheckoutNotSynced(message) = err else {
+        panic!("expected CheckoutNotSynced, got {err:?}");
+    };
+    assert!(
+        message.contains(&format!("branch `main` did move to `{tip}`")),
+        "{message}"
+    );
+    assert!(
+        message.contains("git restore --staged --worktree"),
+        "{message}"
+    );
+    assert_eq!(
+        repo.store
+            .get_meta(PROMOTED_STATE_IDS_META_KEY)
+            .unwrap()
+            .as_deref(),
+        Some(r#"["S1"]"#)
+    );
+    assert!(repo
+        .store
+        .get_meta("promoted_branches")
+        .unwrap()
+        .unwrap()
+        .contains(&tip));
+
+    let again = repo.promote(None, "main").unwrap_err();
+    assert!(
+        matches!(again, RlyError::NothingToPromote(_)),
+        "got: {again:?}"
+    );
+    assert_eq!(repo.rev("main"), tip);
+}
+
+#[test]
+fn edit_made_during_a_promote_survives_and_the_promote_is_recorded() {
+    let repo = ready_to_promote();
+    let before = repo.rev("main");
+
+    let err = promote_while(&repo, |root| {
+        fs::write(root.join("check.txt"), "my edit\n").unwrap();
+    })
+    .unwrap_err();
+
+    assert_eq!(
+        fs::read_to_string(repo.root.join("check.txt")).unwrap(),
+        "my edit\n"
+    );
+    assert_moved_but_not_synced(&repo, &before, err);
+}
+
+#[test]
+fn locked_index_is_reported_after_the_promote_is_recorded() {
+    let repo = ready_to_promote();
+    let before = repo.rev("main");
+    let lock = repo.root.join(".git/index.lock");
+
+    let held = lock.clone();
+    let err = promote_while(&repo, move |_| fs::write(held, "").unwrap()).unwrap_err();
+
+    fs::remove_file(lock).unwrap();
+    assert_eq!(
+        fs::read_to_string(repo.root.join("check.txt")).unwrap(),
+        "GREEN 1\n"
+    );
+    assert_moved_but_not_synced(&repo, &before, err);
+}
+
+#[test]
+fn switching_branches_during_a_promote_leaves_the_other_checkout_alone() {
+    let repo = ready_to_promote();
+    let before = repo.rev("main");
+
+    let promoted = promote_while(&repo, |root| {
+        run_git_cmd(root, &["switch", "-c", "other"]);
+    })
+    .unwrap();
+
+    assert_eq!(repo.rev("main"), promoted.commit_sha);
+    assert_eq!(repo.rev("HEAD"), before);
+    assert_eq!(run_git_cmd(&repo.root, &["status", "--porcelain"]), "");
+    assert_eq!(
+        fs::read_to_string(repo.root.join("check.txt")).unwrap(),
+        "GREEN 1\n"
+    );
+}
+
+#[test]
+fn a_branch_named_in_another_case_is_still_the_checked_out_one() {
+    let repo = ready_to_promote();
+    run_git_cmd(&repo.root, &["config", "core.ignorecase", "true"]);
+
+    fs::write(repo.root.join("check.txt"), "unsaved\n").unwrap();
+    let err = repo.promote(None, "Main").unwrap_err();
+    assert!(matches!(err, RlyError::DirtyWorkingTree(_)), "got: {err:?}");
+    run_git_cmd(&repo.root, &["checkout", "--", "check.txt"]);
+
+    let promoted = repo.promote(None, "Main").unwrap();
+
+    assert_eq!(promoted.branch, "main");
+    assert_eq!(repo.rev("main"), promoted.commit_sha);
+    assert_eq!(run_git_cmd(&repo.root, &["status", "--porcelain"]), "");
+    assert_eq!(
+        fs::read_to_string(repo.root.join("check.txt")).unwrap(),
+        "GREEN 2\n"
+    );
+}
+
+#[test]
+fn a_branch_checked_out_in_another_worktree_is_not_moved() {
+    let repo = ready_to_promote();
+    let elsewhere = TempDir::new().unwrap();
+    let path = elsewhere.path().join("release-checkout");
+    run_git_cmd(
+        &repo.root,
+        &["worktree", "add", "-b", "release", path.to_str().unwrap()],
+    );
+    let before = repo.snapshot();
+
+    let err = repo.promote(None, "release").unwrap_err();
+
+    let RlyError::InvalidArgument(message) = err else {
+        panic!("expected InvalidArgument, got {err:?}");
+    };
+    assert!(
+        message.contains("checked out in another worktree") && message.contains("release-checkout"),
+        "{message}"
+    );
+    assert_eq!(repo.snapshot(), before);
+
+    // Once nothing has it checked out, the same promote goes through.
+    run_git_cmd(&path, &["switch", "--detach"]);
+    repo.promote(None, "release").unwrap();
+}
+
+#[test]
+fn detached_head_needs_a_branch_to_promote_to() {
+    let repo = ready_to_promote();
+    run_git_cmd(&repo.root, &["switch", "--detach"]);
+    let before = repo.snapshot();
+
+    let err = repo.engine.promote(&PromoteRequest::default()).unwrap_err();
+
+    let RlyError::InvalidArgument(message) = err else {
+        panic!("expected InvalidArgument, got {err:?}");
+    };
+    assert!(message.contains("--branch"), "{message}");
+    assert_eq!(repo.snapshot(), before);
+    repo.promote(None, "release").unwrap();
 }

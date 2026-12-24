@@ -3,13 +3,15 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rly_core::{
-    AgentMessage, DaemonStatusResponse, GateCandidateResult, GateRunOutcome, GateStatus,
-    GovernanceMode, HandoffOutcome, HookPreEditResponse, LeaseReleaseResponse, LeaseTouchResponse,
-    LeasesResponse, PromoteResult, Result, RuntimeAgentInfo, SelfHealPhase, SelfHealResponse,
-    SemanticAlert, SemanticLease, StateNode, TeamBlueprint, TeamUpResponse, VerificationReport, VerificationState, WorkspaceEnv,
+    AgentMessage, AgentStatus, AgentTelemetry, DaemonStatusResponse, GateCandidateResult,
+    GateRunOutcome, GateStatus, GovernanceMode, HandoffOutcome, HookPreEditResponse,
+    LeaseReleaseResponse, LeaseTouchResponse, LeasesResponse, PromoteResult, Result,
+    RuntimeAgentInfo, SelfHealPhase, SelfHealResponse, SemanticAlert, SemanticLease, StateNode,
+    TeamBlueprint, TeamUpResponse, VerificationReport, VerificationState, WorkspaceEnv,
     WorkspaceRecord,
 };
 use rly_mcp::hook_context_text;
+use rly_runtime::AGY_CONFINE_ENV;
 use serde::{Deserialize, Serialize};
 
 /// Structured output for `rly init`.
@@ -124,14 +126,7 @@ pub fn format_workspace_list(workspaces: &[WorkspaceRecord]) -> String {
     }
 
     let headers = [
-        "NAME",
-        "AGENT",
-        "ROLE",
-        "COMPUTE",
-        "PORT",
-        "HEAD",
-        "STATUS",
-        "PATH",
+        "NAME", "AGENT", "ROLE", "COMPUTE", "PORT", "HEAD", "STATUS", "PATH",
     ];
     let rows: Vec<[String; 8]> = workspaces
         .iter()
@@ -540,6 +535,14 @@ fn governance_label(mode: GovernanceMode) -> &'static str {
     }
 }
 
+/// Agents that `rlyd` only remembers: it has their stored totals but has not started them.
+pub fn restored_agents(status: &DaemonStatusResponse) -> impl Iterator<Item = &AgentTelemetry> {
+    status.telemetry.iter().filter(|telemetry| {
+        let known = |agent: &RuntimeAgentInfo| agent.agent_id == telemetry.agent_id;
+        !status.agents.iter().any(known)
+    })
+}
+
 pub fn format_daemon_status(status: &DaemonStatusResponse) -> String {
     let mut s = String::new();
     let _ = writeln!(
@@ -556,7 +559,8 @@ pub fn format_daemon_status(status: &DaemonStatusResponse) -> String {
         "  Governance:  {}",
         governance_label(status.governance_mode)
     );
-    let _ = writeln!(s, "  Agents:      {}", status.agents.len());
+    let agent_count = status.agents.len() + restored_agents(status).count();
+    let _ = writeln!(s, "  Agents:      {agent_count}");
     for agent in &status.agents {
         let pid_str = agent
             .pid
@@ -572,6 +576,21 @@ pub fn format_daemon_status(status: &DaemonStatusResponse) -> String {
             agent.compute.effort,
             agent.status,
             pid_str
+        );
+    }
+    for agent in restored_agents(status) {
+        // The response does not say which role it had.
+        let _ = writeln!(
+            s,
+            "    - {} [{}/{} {}] status={} pid=- tokens={} cost=${:.2} handoffs={}",
+            agent.agent_id,
+            agent.compute.cli,
+            agent.compute.model,
+            agent.compute.effort,
+            AgentStatus::Stopped,
+            agent.usage.billed_tokens(),
+            agent.usage.cost_usd,
+            agent.handoff_count
         );
     }
     if !status.pending_approvals.is_empty() {
@@ -622,11 +641,7 @@ pub fn format_team_list(blueprints: &[TeamBlueprint]) -> String {
             let _ = writeln!(
                 s,
                 "    * {} ({}) {}/{} [{}]",
-                agent.name,
-                agent.role,
-                agent.cli,
-                agent.default_model,
-                agent.default_effort
+                agent.name, agent.role, agent.cli, agent.default_model, agent.default_effort
             );
         }
     }
@@ -648,7 +663,11 @@ pub fn format_team_created(out: &TeamCreateOutput) -> String {
 
 pub fn format_team_export(out: &TeamExportOutput) -> String {
     match &out.output_path {
-        Some(path) => format!("Exported team blueprint `{}` to {}", out.name, path.display()),
+        Some(path) => format!(
+            "Exported team blueprint `{}` to {}",
+            out.name,
+            path.display()
+        ),
         None => out.toml.trim_end().to_string(),
     }
 }
@@ -675,6 +694,18 @@ pub fn format_team_up(resp: &TeamUpResponse) -> String {
             agent.workspace_id,
             agent.status
         );
+        let mut specs = resp.blueprint.agents.iter();
+        let spec = specs.find(|spec| spec.name == agent.agent_id);
+        if let Some(mode) = spec.and_then(|spec| spec.permission_mode.as_deref()) {
+            // rlyd drops `auto` for a confined agy agent, and only rlyd knows if it is confined.
+            let agy = matches!(agent.compute.cli.as_str(), "agy" | "antigravity");
+            let note = if agy && mode == "auto" {
+                format!(" (ignored unless rlyd runs with {AGY_CONFINE_ENV}=off)")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(s, "    permission mode: {mode}{note}");
+        }
     }
     s.trim_end().to_string()
 }
@@ -682,7 +713,12 @@ pub fn format_team_up(resp: &TeamUpResponse) -> String {
 pub fn format_agent_spawned(agent: &RuntimeAgentInfo) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "Spawned agent `{}` ({})", agent.agent_id, agent.role);
-    let _ = writeln!(s, "  Workspace: {} ({})", agent.workspace_id, agent.workspace_path.display());
+    let _ = writeln!(
+        s,
+        "  Workspace: {} ({})",
+        agent.workspace_id,
+        agent.workspace_path.display()
+    );
     let _ = writeln!(
         s,
         "  Compute:   {}/{} [{}]",
@@ -756,9 +792,11 @@ pub fn format_hook_pre_edit(resp: &HookPreEditResponse) -> String {
     if resp.allow {
         return context;
     }
-    format!("EDIT BLOCKED by an active soft lease ([semantic] block_on_collision = true)\n{context}")
-        .trim_end()
-        .to_string()
+    format!(
+        "EDIT BLOCKED by an active soft lease ([semantic] block_on_collision = true)\n{context}"
+    )
+    .trim_end()
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -896,7 +934,13 @@ pub fn format_self_heal(heal: &SelfHealResponse) -> String {
         })
         .collect();
     s.push_str(&format_table(
-        &["AGENT", "PHASE", "ATTEMPTS", "LAST FAILED STATE", "DELIVERED"],
+        &[
+            "AGENT",
+            "PHASE",
+            "ATTEMPTS",
+            "LAST FAILED STATE",
+            "DELIVERED",
+        ],
         &rows,
     ));
     s
@@ -928,11 +972,12 @@ pub fn format_semantic_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
     use rly_core::{
         AgentRole, ComputeProfile, ConflictDetail, EffortLevel, WorkspaceDriverKind,
         WorkspaceStatus,
     };
+    use serde_json::json;
+    use std::collections::BTreeMap;
 
     fn sample_workspace(name: &str, port_offset: u16, head: Option<&str>) -> WorkspaceRecord {
         WorkspaceRecord {
@@ -997,6 +1042,65 @@ mod tests {
         let json = to_pretty_json(&out).expect("json");
         let roundtrip: InitOutput = serde_json::from_str(&json).expect("roundtrip");
         assert_eq!(roundtrip, out);
+    }
+
+    #[test]
+    fn daemon_status_lists_remembered_agents_as_stopped() {
+        let mut status = crate::tui::busy_status();
+        assert!(!format_daemon_status(&status).contains("tokens="));
+
+        status.agents.pop();
+        let text = format_daemon_status(&status);
+        assert!(text.contains("  Agents:      2\n"), "{text}");
+        assert_eq!(text.matches("worker-a (worker)").count(), 1, "{text}");
+        let row =
+            "    - worker-b [claude/haiku low] status=stopped pid=- tokens=1234000 cost=$1.25 \
+                   handoffs=1\n";
+        assert!(text.contains(row), "{text}");
+    }
+
+    #[test]
+    fn format_team_up_names_only_permission_modes_that_are_set() {
+        let agent = |id: &str| {
+            json!({
+                "agent_id": id, "workspace_id": id, "workspace_path": "/w", "role": "worker",
+                "compute": { "cli": "claude", "model": "haiku", "effort": "low" },
+                "mode": "structured_stream", "status": "idle", "pid": null, "session_id": null,
+                "started_at_ms": 0, "handoff_count": 0, "last_handoff_id": null,
+                "last_state_node_id": null
+            })
+        };
+        let spec = |name: &str| {
+            json!({
+                "name": name, "role": "worker", "cli": "claude",
+                "default_model": "haiku", "default_effort": "low"
+            })
+        };
+        let mut editor = spec("editor");
+        editor["permission_mode"] = json!("accept-edits");
+        let resp: TeamUpResponse = serde_json::from_value(json!({
+            "blueprint": {
+                "team": { "name": "squad", "mode": "autonomous" },
+                "agents": [spec("reader"), editor]
+            },
+            "workspaces": [],
+            "agents": [agent("reader"), agent("editor")]
+        }))
+        .unwrap();
+        let text = format_team_up(&resp);
+        assert_eq!(text.matches("permission mode").count(), 1, "{text}");
+        assert!(
+            text.ends_with("permission mode: accept-edits"),
+            "it belongs to the last agent: {text}"
+        );
+
+        let mut auto = resp;
+        auto.blueprint.agents[1].permission_mode = Some("auto".to_string());
+        assert!(format_team_up(&auto).ends_with("permission mode: auto"));
+        auto.agents[1].compute.cli = "agy".to_string();
+        assert!(format_team_up(&auto).ends_with(
+            "permission mode: auto (ignored unless rlyd runs with RLY_AGY_CONFINE=off)"
+        ));
     }
 
     #[test]
@@ -1077,6 +1181,7 @@ mod tests {
                     agent_id: "agent-broken".to_string(),
                     state: VerificationState::Failed(failed_report),
                     shadow_tree_sha: None,
+                    reverify_target: None,
                 },
                 GateCandidateResult {
                     state_node_id: "01JCONF0000000000000000002".to_string(),
@@ -1084,6 +1189,7 @@ mod tests {
                     agent_id: "agent-conflict".to_string(),
                     state: VerificationState::Conflict(conflict_report),
                     shadow_tree_sha: None,
+                    reverify_target: None,
                 },
                 GateCandidateResult {
                     state_node_id: "01JGOOD0000000000000000003".to_string(),
@@ -1091,6 +1197,7 @@ mod tests {
                     agent_id: "agent-good".to_string(),
                     state: VerificationState::Integrated(ok_report),
                     shadow_tree_sha: Some("9999aaaa0000bbbb".to_string()),
+                    reverify_target: None,
                 },
             ],
             shadow_main_tree_sha: "9999aaaa0000bbbb".to_string(),
@@ -1108,7 +1215,11 @@ mod tests {
 
     #[test]
     fn format_log_and_promote_output() {
-        let node = sample_state_node("01JNODE0000000000000000001", "ws-good", VerificationState::Queued);
+        let node = sample_state_node(
+            "01JNODE0000000000000000001",
+            "ws-good",
+            VerificationState::Queued,
+        );
         let log_text = format_log(&[node]);
         assert!(log_text.contains("01JNODE0000000000000000001"));
         assert!(log_text.contains("[QUEUED] [READY]"));
@@ -1244,7 +1355,10 @@ mod tests {
     #[test]
     fn format_leases_and_alerts() {
         assert_eq!(format_leases(&[]), "No active soft leases.");
-        let text = format_leases(&[sample_lease("UserSession", "interface"), sample_lease("*", "")]);
+        let text = format_leases(&[
+            sample_lease("UserSession", "interface"),
+            sample_lease("*", ""),
+        ]);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].find("KIND"), lines[1].find("interface"));

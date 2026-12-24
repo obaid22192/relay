@@ -278,7 +278,8 @@ fn find_blueprint_in_dir(dir: &Path, name: &str) -> Result<Option<TeamBlueprint>
 fn user_teams_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA").map(|app_data| PathBuf::from(app_data).join("relay").join(TEAMS_SUBDIR))
+        std::env::var_os("APPDATA")
+            .map(|app_data| PathBuf::from(app_data).join("relay").join(TEAMS_SUBDIR))
     }
     #[cfg(not(windows))]
     {
@@ -437,15 +438,24 @@ persistent = true
 
         // Load by stem, by filename, and by team.name.
         assert_eq!(
-            load_team_blueprint(repo, "feature-squad").unwrap().team.name,
+            load_team_blueprint(repo, "feature-squad")
+                .unwrap()
+                .team
+                .name,
             "Feature Squad"
         );
         assert_eq!(
-            load_team_blueprint(repo, "feature-squad.toml").unwrap().team.name,
+            load_team_blueprint(repo, "feature-squad.toml")
+                .unwrap()
+                .team
+                .name,
             "Feature Squad"
         );
         assert_eq!(
-            load_team_blueprint(repo, "Feature Squad").unwrap().team.name,
+            load_team_blueprint(repo, "Feature Squad")
+                .unwrap()
+                .team
+                .name,
             "Feature Squad"
         );
         assert!(matches!(
@@ -459,7 +469,10 @@ persistent = true
             .unwrap()
             .parent()
             .unwrap();
-        if workspace_repo.join(".relay/teams/relay-wave1.toml").exists() {
+        if workspace_repo
+            .join(".relay/teams/relay-wave1.toml")
+            .exists()
+        {
             let wave1 = load_team_blueprint(workspace_repo, "relay-wave1").unwrap();
             assert_eq!(wave1.team.name, "Relay Wave 1 Squad");
             assert!(wave1.agents.len() >= 5);

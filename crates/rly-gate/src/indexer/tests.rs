@@ -117,7 +117,10 @@ impl<T> GenericBox<T> {
     assert_eq!(find_sym(s, "private_fn").kind, SymbolKind::Function);
     assert!(!find_sym(s, "private_fn").exported);
 
-    assert_eq!(find_sym(s, "AuthService::validate").kind, SymbolKind::Method);
+    assert_eq!(
+        find_sym(s, "AuthService::validate").kind,
+        SymbolKind::Method
+    );
     assert!(find_sym(s, "AuthService::validate").exported);
     assert_eq!(find_sym(s, "AuthService::reset").kind, SymbolKind::Method);
     assert!(!find_sym(s, "AuthService::reset").exported);
@@ -240,7 +243,11 @@ export { deferredExportFn };
         .find(|e| e.specifier == "./auth/session")
         .unwrap();
     assert_eq!(imp1.imported_names, vec!["UserSession", "verifyToken"]);
-    let imp_ns = idx.imports.iter().find(|e| e.specifier == "./utils").unwrap();
+    let imp_ns = idx
+        .imports
+        .iter()
+        .find(|e| e.specifier == "./utils")
+        .unwrap();
     assert!(imp_ns.imported_names.is_empty());
     let reexp = idx
         .imports
@@ -481,10 +488,7 @@ func (s UserSession) clear() {}
     assert_eq!(find_sym(s, "helper").kind, SymbolKind::Function);
     assert!(!find_sym(s, "helper").exported);
 
-    assert_eq!(
-        find_sym(s, "UserSession.Validate").kind,
-        SymbolKind::Method
-    );
+    assert_eq!(find_sym(s, "UserSession.Validate").kind, SymbolKind::Method);
     assert!(find_sym(s, "UserSession.Validate").exported);
     assert_eq!(find_sym(s, "UserSession.clear").kind, SymbolKind::Method);
     assert!(!find_sym(s, "UserSession.clear").exported);
@@ -524,7 +528,11 @@ fn import_resolution_works_for_ts_js_python_rust_and_go() {
 
     // --- TypeScript / JS ---
     write_fixture(root, "src/auth/session.ts", "export class UserSession {}\n");
-    write_fixture(root, "src/ui/index.tsx", "export const Button = () => <div />;\n");
+    write_fixture(
+        root,
+        "src/ui/index.tsx",
+        "export const Button = () => <div />;\n",
+    );
     write_fixture(root, "src/utils.js", "export function util() {}\n");
     write_fixture(
         root,
@@ -536,16 +544,26 @@ fn import_resolution_works_for_ts_js_python_rust_and_go() {
          import React from 'react';\n",
     );
     let ts_file = idx.index_file(root, "src/checkout.ts").unwrap().unwrap();
-    assert_eq!(ts_file.imports[0].resolved_files, vec!["src/auth/session.ts"]);
+    assert_eq!(
+        ts_file.imports[0].resolved_files,
+        vec!["src/auth/session.ts"]
+    );
     assert_eq!(ts_file.imports[1].resolved_files, vec!["src/ui/index.tsx"]);
     assert_eq!(ts_file.imports[2].resolved_files, vec!["src/utils.js"]);
-    assert_eq!(ts_file.imports[3].resolved_files, vec!["src/auth/session.ts"]);
+    assert_eq!(
+        ts_file.imports[3].resolved_files,
+        vec!["src/auth/session.ts"]
+    );
     assert!(ts_file.imports[4].resolved_files.is_empty());
 
     // --- Python ---
     write_fixture(root, "pyapp/__init__.py", "");
     write_fixture(root, "pyapp/auth/__init__.py", "AUTH_VER = 1\n");
-    write_fixture(root, "pyapp/auth/session.py", "class UserSession:\n    pass\n");
+    write_fixture(
+        root,
+        "pyapp/auth/session.py",
+        "class UserSession:\n    pass\n",
+    );
     write_fixture(root, "pyapp/shared/types.py", "class Id:\n    pass\n");
     write_fixture(
         root,
@@ -581,7 +599,11 @@ fn import_resolution_works_for_ts_js_python_rust_and_go() {
     assert!(py_file.imports[4].resolved_files.is_empty());
 
     // --- Rust (nested crate under `crates/demo/src`) ---
-    write_fixture(root, "crates/demo/src/lib.rs", "pub mod auth;\npub struct RootCfg;\n");
+    write_fixture(
+        root,
+        "crates/demo/src/lib.rs",
+        "pub mod auth;\npub struct RootCfg;\n",
+    );
     write_fixture(
         root,
         "crates/demo/src/auth/mod.rs",
@@ -670,10 +692,7 @@ fn import_resolution_works_for_ts_js_python_rust_and_go() {
         "cmd/server/main.go",
         "package main\nimport (\n\t\"fmt\"\n\t\"example.com/myrepo/internal/auth\"\n)\nfunc main() {}\n",
     );
-    let go_main = idx
-        .index_file(root, "cmd/server/main.go")
-        .unwrap()
-        .unwrap();
+    let go_main = idx.index_file(root, "cmd/server/main.go").unwrap().unwrap();
     assert!(go_main.imports[0].resolved_files.is_empty());
     assert_eq!(
         go_main.imports[1].resolved_files,
@@ -682,10 +701,7 @@ fn import_resolution_works_for_ts_js_python_rust_and_go() {
 
     // With explicit `go.mod` matching the module path.
     write_fixture(root, "go.mod", "module example.com/myrepo\n\ngo 1.22\n");
-    let go_main_mod = idx
-        .index_file(root, "cmd/server/main.go")
-        .unwrap()
-        .unwrap();
+    let go_main_mod = idx.index_file(root, "cmd/server/main.go").unwrap().unwrap();
     assert!(go_main_mod.imports[0].resolved_files.is_empty());
     assert_eq!(
         go_main_mod.imports[1].resolved_files,
@@ -704,10 +720,14 @@ fn syntax_errors_are_tolerated_and_unsupported_extensions_handled() {
     let dir = TempDir::new().unwrap();
     write_fixture(dir.path(), "README.md", "# hello");
     assert_eq!(idx.index_file(dir.path(), "README.md").unwrap(), None);
-    assert_eq!(idx.index_file(dir.path(), "src/nonexistent.rs").unwrap(), None);
+    assert_eq!(
+        idx.index_file(dir.path(), "src/nonexistent.rs").unwrap(),
+        None
+    );
 
     // Broken syntax in Rust, TS, Python, Go never panics and salvages valid items.
-    let broken_rs = "pub fn before_err() -> i32 { 1 }\npub fn broken( {\npub fn after_err() -> i32 { 2 }\n";
+    let broken_rs =
+        "pub fn before_err() -> i32 { 1 }\npub fn broken( {\npub fn after_err() -> i32 { 2 }\n";
     let rs = idx.index_source("src/broken.rs", broken_rs).unwrap();
     assert!(rs.symbols.iter().any(|s| s.name == "before_err"));
 
@@ -843,14 +863,8 @@ fn utf8_bom_is_stripped_across_all_languages_and_go_mod() {
         "src/bom.py",
         "from .dep import Thing\ndef bom_py():\n    return 1\n",
     );
-    write_bom(
-        "go.mod",
-        "module example.com/bommod\n\ngo 1.22\n",
-    );
-    write_bom(
-        "pkg/dep/dep.go",
-        "package dep\nfunc DepFn() {}\n",
-    );
+    write_bom("go.mod", "module example.com/bommod\n\ngo 1.22\n");
+    write_bom("pkg/dep/dep.go", "package dep\nfunc DepFn() {}\n");
     write_bom(
         "pkg/main.go",
         "package main\nimport \"example.com/bommod/pkg/dep\"\nfunc BomGo() {}\n",
@@ -909,7 +923,8 @@ fn crlf_only_files_preserve_spans_symbols_imports_and_hashes() {
     assert_eq!(find_sym(&ts.symbols, "fn1").start_line, 4);
     assert_eq!(find_sym(&ts.symbols, "fn1").end_line, 4);
 
-    let go_crlf = "//go:build linux\r\n\r\npackage p\r\n\r\nfunc Run() int {\r\n\treturn 1\r\n}\r\n";
+    let go_crlf =
+        "//go:build linux\r\n\r\npackage p\r\n\r\nfunc Run() int {\r\n\treturn 1\r\n}\r\n";
     let go = idx.index_source("p/a.go", go_crlf).unwrap();
     assert_eq!(find_sym(&go.symbols, "Run").start_line, 5);
     assert_eq!(find_sym(&go.symbols, "Run").end_line, 7);
@@ -1243,7 +1258,11 @@ fn python_relative_imports_with_double_and_triple_dots() {
     let idx = TreeSitterIndexer::new();
 
     write_fixture(root, "app/__init__.py", "APP_VERSION = '1'\n");
-    write_fixture(root, "app/common.py", "def shared_helper():\n    return 1\n");
+    write_fixture(
+        root,
+        "app/common.py",
+        "def shared_helper():\n    return 1\n",
+    );
     write_fixture(root, "app/core/__init__.py", "CORE_FLAG = True\n");
     write_fixture(root, "app/core/models.py", "class UserSession:\n    pass\n");
     write_fixture(root, "app/core/sub/__init__.py", "");

@@ -92,8 +92,7 @@ export function createSession(userId: string, token: string): UserSession {
         .expect("touch session.ts");
     assert_eq!(touch_resp.status(), StatusCode::OK);
 
-    let expected_alert =
-        format_semantic_alert("worker-auth", "UserSession", "src/auth/session.ts");
+    let expected_alert = format_semantic_alert("worker-auth", "UserSession", "src/auth/session.ts");
 
     // 2. worker-checkout triggers pre-edit on the COUPLED file (src/checkout.ts), which records
     //    an active `#ast-alerts` message for worker-checkout on `src/checkout.ts`.
@@ -118,7 +117,8 @@ export function createSession(userId: string, token: string): UserSession {
         coupled_resp
             .collisions
             .iter()
-            .any(|c| c.kind == LeaseCollisionKind::ImportCoupled && c.lease.symbol_name == "UserSession"),
+            .any(|c| c.kind == LeaseCollisionKind::ImportCoupled
+                && c.lease.symbol_name == "UserSession"),
         "coupled file must report ImportCoupled collision: {:?}",
         coupled_resp.collisions
     );
@@ -208,7 +208,12 @@ export function createSession(userId: string, token: string): UserSession {
         .bearer_auth(&lock.token)
         .json(&HookPreEditRequest {
             agent_id: "worker-checkout".to_string(),
-            file_path: Some(ws_checkout_path.join("src/checkout.ts").to_string_lossy().into_owned()),
+            file_path: Some(
+                ws_checkout_path
+                    .join("src/checkout.ts")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             tool_name: Some("Edit".to_string()),
             workspace: Some("ws-checkout".to_string()),
             symbols: Vec::new(),
@@ -384,10 +389,15 @@ async fn lease_holder_is_told_about_the_coupled_edit_with_its_next_edit() {
     };
     let repo = TestRepo::new_ts_auth_checkout_fixture(config);
     run_rly_ok(&repo.root, &["init"]);
-    for (workspace, agent) in [("ws-auth", "worker-auth"), ("ws-checkout", "worker-checkout")] {
+    for (workspace, agent) in [
+        ("ws-auth", "worker-auth"),
+        ("ws-checkout", "worker-checkout"),
+    ] {
         run_rly_ok(
             &repo.root,
-            &["ws", "create", workspace, "--agent", agent, "--cli", "claude"],
+            &[
+                "ws", "create", workspace, "--agent", agent, "--cli", "claude",
+            ],
         );
     }
     let ws_auth_path = resolve_workspace_path(&repo.root, "ws-auth");

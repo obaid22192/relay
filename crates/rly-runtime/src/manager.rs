@@ -6,16 +6,16 @@ use std::time::Duration;
 use rly_core::{
     format_handoff_system_prompt, new_ulid, now_ms, AdapterMode, AgentAdapter, AgentMessage,
     AgentStatus, ComputeEvent, GitPlumbing, HandoffOutcome, HandoffRequest, Result, RlyError,
-    RuntimeAgentInfo, SpawnConfig, StateNode, StateStore, StreamEvent,
-    VerificationState, CHANNEL_HANDOFFS,
+    RuntimeAgentInfo, SpawnConfig, StateNode, StateStore, StreamEvent, VerificationState,
+    CHANNEL_HANDOFFS,
 };
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::adapters::{
-    adapter_for_cli, carry_extra_args, fold_system_prompt, materialize_ephemeral_configs,
-    GenericPtyAdapter, PtySession, StreamDecoder,
+    adapter_for_cli, agy_system_prompt, carry_extra_args, fold_system_prompt,
+    materialize_ephemeral_configs, GenericPtyAdapter, PtySession, StreamDecoder,
 };
 use crate::handoff::{compile_handoff_brief, validate_handoff_brief};
 use crate::process::{ChildStdinWriter, ManagedChild};
@@ -215,10 +215,9 @@ impl RuntimeManager {
             .initial_prompt
             .clone()
             .filter(|prompt| !prompt.trim().is_empty());
-        let mut pending_system_prompt = config
-            .append_system_prompt
-            .clone()
-            .filter(|prompt| adapter.cli_name() == "agy" && !prompt.trim().is_empty());
+        let mut pending_system_prompt = (adapter.cli_name() == "agy")
+            .then(|| agy_system_prompt(&self.repo_root, &config))
+            .flatten();
         if let Some(prompt) = initial_prompt.as_mut() {
             if let Some(system_prompt) = pending_system_prompt.take() {
                 *prompt = fold_system_prompt(&system_prompt, prompt);
@@ -521,10 +520,7 @@ impl RuntimeManager {
             let mut guard = self.agents.write().await;
             if let Some(entry) = guard.get_mut(&req.agent_id) {
                 entry.info.status = AgentStatus::HandingOff;
-                Some((
-                    entry.info.clone(),
-                    entry.spawn_config.clone(),
-                ))
+                Some((entry.info.clone(), entry.spawn_config.clone()))
             } else {
                 None
             }
@@ -558,9 +554,9 @@ impl RuntimeManager {
 
         // 1. Anchor workspace to immutable StateNode S_k.
         let state_id = format!("S_{}", new_ulid());
-        let git_tree_sha =
-            self.git
-                .checkpoint_tree(&workspace.id, &workspace.path, &state_id)?;
+        let git_tree_sha = self
+            .git
+            .checkpoint_tree(&workspace.id, &workspace.path, &state_id)?;
         let parents: Vec<String> = workspace.head_state_id.iter().cloned().collect();
         let intent = req
             .summary
@@ -737,7 +733,9 @@ mod tests {
     use super::*;
     use crate::process::is_pid_alive;
 
-    fn init_test_repo(root: &Path) -> (Arc<SqliteStateStore>, Arc<GitCliPlumbing>, WorkspaceRecord) {
+    fn init_test_repo(
+        root: &Path,
+    ) -> (Arc<SqliteStateStore>, Arc<GitCliPlumbing>, WorkspaceRecord) {
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
                 .args(args)
@@ -761,7 +759,8 @@ mod tests {
         run_git(&["commit", "-m", "initial"]);
 
         ensure_relay_dirs(root).expect("ensure relay dirs");
-        let store = Arc::new(SqliteStateStore::open(&rly_core::relay_db_path(root)).expect("open db"));
+        let store =
+            Arc::new(SqliteStateStore::open(&rly_core::relay_db_path(root)).expect("open db"));
         let git = Arc::new(GitCliPlumbing::new(root).expect("git plumbing"));
         let base_tree = git.head_tree_sha().expect("head tree");
 
@@ -794,7 +793,12 @@ mod tests {
     }
 
     /// The dump is renamed into place, so that it is complete as soon as it exists.
-    fn write_mock_stream_script(dir: &Path, name: &str, session_id: &str, dump_prompt_file: Option<&Path>) -> PathBuf {
+    fn write_mock_stream_script(
+        dir: &Path,
+        name: &str,
+        session_id: &str,
+        dump_prompt_file: Option<&Path>,
+    ) -> PathBuf {
         #[cfg(windows)]
         {
             let path = dir.join(format!("{name}.cmd"));
@@ -878,8 +882,12 @@ mod tests {
             .join(".relay/runtime/worker-backend/mcp-config.json")
             .is_file());
 
-        mgr.send_prompt("worker-backend", "hello").await.expect("dry-run prompt");
-        mgr.stop_agent("worker-backend").await.expect("stop dry-run");
+        mgr.send_prompt("worker-backend", "hello")
+            .await
+            .expect("dry-run prompt");
+        mgr.stop_agent("worker-backend")
+            .await
+            .expect("stop dry-run");
         assert_eq!(
             mgr.get_agent("worker-backend").await.unwrap().status,
             AgentStatus::Stopped
@@ -997,10 +1005,14 @@ mod tests {
             .expect("spawn mock agy");
 
             if !spawned_with_prompt {
-                mgr.send_prompt("worker-agy", "first").await.expect("first prompt");
+                mgr.send_prompt("worker-agy", "first")
+                    .await
+                    .expect("first prompt");
             }
             assert_eq!(next_turn_input_tokens(&mut rx).await, 100);
-            mgr.send_prompt("worker-agy", "second").await.expect("second prompt");
+            mgr.send_prompt("worker-agy", "second")
+                .await
+                .expect("second prompt");
             assert_eq!(next_turn_input_tokens(&mut rx).await, 100);
             mgr.stop_all().await.expect("stop");
 
@@ -1015,7 +1027,15 @@ mod tests {
                         .to_string()
                 })
                 .collect();
-            assert_eq!(turns, ["Obey #team-decisions\n\n---\n\nfirst", "second"]);
+            let [first, second] = turns.as_slice() else {
+                panic!("expected two turns, got {turns:?}");
+            };
+            assert!(
+                first.starts_with("Obey #team-decisions\n\nRelay confines this session"),
+                "{first}"
+            );
+            assert!(first.ends_with("\n\n---\n\nfirst"), "{first}");
+            assert_eq!(second, "second");
         }
     }
 
@@ -1071,7 +1091,8 @@ mod tests {
             .update_workspace_head(&ws.id, Some(&prev_verified_id))
             .expect("set head");
 
-        let claude_mock = write_mock_stream_script(scripts_dir.path(), "mock-claude", "sess_claude_1", None);
+        let claude_mock =
+            write_mock_stream_script(scripts_dir.path(), "mock-claude", "sess_claude_1", None);
         let prompt_dump = scripts_dir.path().join("respawned_prompt.txt");
         let agy_mock = write_mock_stream_script(
             scripts_dir.path(),
@@ -1120,8 +1141,7 @@ mod tests {
         let mut saw_turn_complete = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !(saw_init && saw_turn_complete) && tokio::time::Instant::now() < deadline {
-            if let Ok(Ok((aid, ev))) =
-                tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+            if let Ok(Ok((aid, ev))) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
             {
                 if aid == "worker-backend" {
                     match ev {
@@ -1137,19 +1157,29 @@ mod tests {
                 }
             }
         }
-        assert!(saw_init, "should have observed SessionInit from mock claude");
+        assert!(
+            saw_init,
+            "should have observed SessionInit from mock claude"
+        );
         assert!(
             saw_turn_complete,
             "should have observed TurnComplete from mock claude"
         );
         assert_eq!(
-            mgr.get_agent("worker-backend").await.unwrap().session_id.as_deref(),
+            mgr.get_agent("worker-backend")
+                .await
+                .unwrap()
+                .session_id
+                .as_deref(),
             Some("sess_claude_1")
         );
 
         // Simulate real workspace file edit before handoff.
-        fs::write(ws.path.join("auth.rs"), "pub fn verify_pkce() -> bool { true }\n")
-            .expect("write workspace edit");
+        fs::write(
+            ws.path.join("auth.rs"),
+            "pub fn verify_pkce() -> bool { true }\n",
+        )
+        .expect("write workspace edit");
 
         // Trigger cross-vendor handoff + compute escalation: claude/sonnet -> agy/gemini-4-neon/high.
         let target_compute = ComputeProfile {
@@ -1193,14 +1223,19 @@ mod tests {
             tracked.iter().any(|f| f == "auth.rs"),
             "anchored checkpoint tree must include auth.rs, got {tracked:?}"
         );
-        let updated_ws = store.get_workspace(&ws.id).expect("get ws").expect("ws exists");
+        let updated_ws = store
+            .get_workspace(&ws.id)
+            .expect("get ws")
+            .expect("ws exists");
         assert_eq!(
             updated_ws.head_state_id.as_deref(),
             Some(outcome.anchored_state_node.id.as_str())
         );
         // The chosen permission mode survives in the new CLI's own spelling.
         assert_eq!(
-            mgr.agents.read().await["worker-backend"].spawn_config.extra_args,
+            mgr.agents.read().await["worker-backend"]
+                .spawn_config
+                .extra_args,
             ["--mode", "accept-edits"]
         );
         assert_eq!(updated_ws.compute, target_compute);
@@ -1254,7 +1289,10 @@ mod tests {
 
         let agent_info = mgr.get_agent("worker-backend").await.expect("agent info");
         assert_eq!(agent_info.handoff_count, 1);
-        assert_eq!(agent_info.last_handoff_id.as_deref(), Some(outcome.brief.id.as_str()));
+        assert_eq!(
+            agent_info.last_handoff_id.as_deref(),
+            Some(outcome.brief.id.as_str())
+        );
         assert_eq!(
             agent_info.last_state_node_id.as_deref(),
             Some(outcome.anchored_state_node.id.as_str())
@@ -1268,6 +1306,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(!is_pid_alive(new_pid), "respawned process must be reaped on stop_all");
+        assert!(
+            !is_pid_alive(new_pid),
+            "respawned process must be reaped on stop_all"
+        );
     }
 }

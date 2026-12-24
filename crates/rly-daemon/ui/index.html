@@ -1,0 +1,1132 @@
+<!doctype html>
+<!--
+  Relay operator page: a read-only monitor, compiled into rlyd and served at /ui.
+
+  Rules for this file:
+  - It is public. Never put a token or anything about the repository in it.
+  - Every string from the daemon is untrusted (written by models or found in the repository).
+    It reaches the page only through textContent.
+  - It sends GET /api/v1/dashboard, GET /api/v1/states/<id> and opens /ws. Nothing else, and
+    nothing to any other host.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Relay</title>
+<style>
+:root {
+  --bg: #f4f5f6; --panel: #ffffff; --line: #d4d8dc; --strong-line: #79838d;
+  --text: #1b2025; --muted: #56606a; --accent: #0b5a8f; --select: #e3eef6;
+  --good: #1b6a35; --warn: #7d5200; --bad: #ab2222; --clash: #83307c;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171a; --panel: #1c2024; --line: #363d44; --strong-line: #7c8791;
+    --text: #e6e9ec; --muted: #a5afb8; --accent: #7fc0ee; --select: #21343f;
+    --good: #7fd397; --warn: #e6b95c; --bad: #ff9c94; --clash: #e2a0dc;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  overflow-wrap: anywhere;
+}
+h1, h2, h3, p, dl, ol, ul { margin: 0; padding: 0; }
+ol, ul { list-style: none; }
+h1 { font-size: 1.15rem; }
+h2 { font-size: 1rem; }
+h3 { font-size: .9rem; margin: .9rem 0 .3rem; }
+code, pre, .id { font-family: var(--mono); font-size: .87em; }
+.muted { color: var(--muted); }
+.good { color: var(--good); } .warn { color: var(--warn); }
+.bad { color: var(--bad); } .clash { color: var(--clash); }
+.label { font-weight: 600; white-space: nowrap; }
+
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+.plain {
+  border: 1px solid var(--strong-line); border-radius: 4px; background: var(--panel);
+  padding: .4rem .8rem; min-height: 2.5rem;
+}
+.link {
+  border: 0; background: none; padding: 0; text-align: left;
+  color: var(--accent); text-decoration: underline; text-underline-offset: .15em;
+}
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+header { background: var(--panel); border-bottom: 1px solid var(--line); padding: .6rem 1rem; }
+header, #facts { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; align-items: baseline; }
+#facts div { display: flex; gap: .35rem; }
+#facts dt { color: var(--muted); flex: none; }
+#facts dd { margin: 0; }
+#notice {
+  margin: .75rem 1rem 0; padding: .6rem .8rem; background: var(--panel);
+  border: 1px solid var(--warn); border-left-width: 6px; border-radius: 4px;
+}
+
+main { padding: .75rem 1rem 2rem; display: grid; gap: .75rem; grid-template-columns: minmax(0, 1fr); }
+section { min-width: 0; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: .75rem; }
+.panel > h2 { margin-bottom: .5rem; }
+.side { display: grid; gap: .75rem; align-content: start; }
+@media (min-width: 1000px) {
+  main { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+  #agents { grid-column: 1 / -1; }
+}
+
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; vertical-align: top; padding: .4rem .6rem .4rem 0; font-weight: normal; }
+thead th { color: var(--muted); font-size: .85rem; white-space: nowrap; }
+tbody tr { border-top: 1px solid var(--line); }
+.word { white-space: nowrap; }
+.number { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.gauge { width: 5.5rem; height: .5rem; border: 1px solid var(--strong-line); border-radius: 2px; margin-top: .3rem; }
+.gauge div { height: 100%; background: currentColor; }
+.activity { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+/* On a phone each agent becomes a block of "label value" lines; the roles in the markup keep the
+   table a table for screen readers. */
+@media (max-width: 859px) {
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  table, tbody, tr, th, td { display: block; }
+  tbody tr { padding: .5rem 0; }
+  tbody th { padding: 0 0 .2rem; }
+  td { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; padding: .1rem 0; }
+  td::before { content: attr(data-label); color: var(--muted); }
+}
+
+#states li { display: flex; border-top: 1px solid var(--line); }
+#states li:first-child { border-top: 0; }
+.graph { flex: none; align-self: stretch; max-width: 30%; overflow: hidden; margin-right: .5rem; position: relative; }
+.graph svg { position: absolute; inset: 0; height: 100%; }
+.graph line { stroke: var(--strong-line); stroke-width: 2; }
+.graph circle { stroke: var(--panel); stroke-width: 2; fill: currentColor; }
+.entry { flex: 1; min-width: 0; padding: .4rem 0; }
+.entry .head { display: flex; flex-wrap: wrap; gap: 0 .75rem; }
+.lines { white-space: pre-wrap; }
+.rows li { padding: .4rem 0; border-top: 1px solid var(--line); }
+.current { background: var(--select); }
+
+#detail {
+  position: fixed; inset: 0 0 0 auto; width: min(44rem, 100vw); z-index: 1;
+  background: var(--panel); border-left: 2px solid var(--strong-line);
+  overflow-y: auto; overscroll-behavior: contain; padding: 0 1rem 2rem;
+}
+#detail .bar {
+  position: sticky; top: 0; background: var(--panel); padding: .75rem 0; border-bottom: 1px solid var(--line);
+  display: flex; justify-content: space-between; align-items: center; gap: 1rem;
+}
+#detail dl { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: .3rem .75rem; margin: .75rem 0; }
+#detail dl div { display: contents; }
+#detail dt { color: var(--muted); }
+#detail dd { margin: 0; white-space: pre-wrap; }
+pre {
+  margin: 0; padding: .6rem; max-height: 60vh; overflow: auto; background: var(--bg);
+  border: 1px solid var(--line); border-radius: 4px; white-space: pre-wrap;
+}
+
+#login { max-width: 36rem; margin: 2rem auto; }
+#login p { margin: .6rem 0; }
+#login label { display: block; font-weight: 600; margin-top: 1rem; }
+#login input {
+  width: 100%; padding: .5rem; margin: .3rem 0 .75rem; background: var(--bg);
+  border: 1px solid var(--strong-line); border-radius: 4px;
+}
+</style>
+</head>
+<body>
+<div id="page">
+<header>
+  <h1>Relay</h1>
+  <p id="connection" class="label" aria-live="polite"></p>
+  <dl id="facts"></dl>
+</header>
+<p id="notice" hidden></p>
+<main>
+  <section id="login" class="panel" aria-labelledby="login-title" hidden>
+    <h2 id="login-title">Connect to rlyd</h2>
+    <p id="login-message" class="bad label" style="white-space: normal" hidden></p>
+    <p id="login-help">This page needs the session token of the running daemon. Run <code>rly ui</code> in the
+      repository and open the link it prints, or copy <code>token</code> from the file
+      <code>.relay/daemon.json</code>. rlyd makes a new token each time it starts.</p>
+    <form id="login-form">
+      <label for="token">Session token</label>
+      <input id="token" type="password" autocomplete="off" spellcheck="false" required
+        aria-describedby="login-message login-help">
+      <button class="plain">Connect</button>
+    </form>
+    <p class="muted">The token stays in this tab and is forgotten when the tab is closed.</p>
+  </section>
+
+  <section id="agents" class="panel board" aria-labelledby="agents-title" hidden>
+    <h2 id="agents-title">Agents</h2>
+    <p id="agents-empty" class="muted">No agents are running. Start a team with
+      <code>rly up --team &lt;name&gt;</code> or one agent with
+      <code>rly run --cli claude "&lt;task&gt;"</code>.</p>
+    <table id="agents-table" role="table" aria-labelledby="agents-title">
+      <thead role="rowgroup"><tr id="agents-head" role="row"></tr></thead>
+      <tbody id="agents-body" role="rowgroup"></tbody>
+    </table>
+  </section>
+
+  <section class="panel board" aria-labelledby="states-title" hidden>
+    <h2 id="states-title">State DAG</h2>
+    <p id="states-empty" class="muted">No states yet. Every checkpoint an agent takes appears here. Take one by
+      hand with <code>rly checkpoint &lt;workspace&gt; -m "&lt;summary&gt;" --ready</code>.</p>
+    <ol id="states"></ol>
+  </section>
+
+  <div class="side board" hidden>
+    <section class="panel" aria-labelledby="approvals-title">
+      <h2 id="approvals-title">Approvals</h2>
+      <p id="approvals-empty" class="muted">No approvals are waiting.</p>
+      <p id="approvals-help">This page is read-only: answer in <code>rly tui</code> with <code>y</code> or
+        <code>n</code>.</p>
+      <ul id="approvals" class="rows"></ul>
+    </section>
+    <section class="panel" aria-labelledby="gate-title">
+      <h2 id="gate-title">Shadow Gate</h2>
+      <p id="gate-activity"></p>
+      <h3 id="queue-title">Queue</h3>
+      <p id="queue-empty" class="muted">Nothing is queued. Checkpoints marked ready are verified here before they
+        can be promoted.</p>
+      <ol id="queue" class="rows"></ol>
+      <h3 id="rejected-title">Failed and conflicting</h3>
+      <p id="rejected-empty" class="muted">None.</p>
+      <ul id="rejected" class="rows"></ul>
+      <p id="rejected-more" class="muted" hidden></p>
+    </section>
+    <section class="panel" aria-labelledby="alerts-title">
+      <h2 id="alerts-title">Soft-lease alerts</h2>
+      <p id="alerts-empty" class="muted">None since this page was opened. <code>rly alerts</code> lists earlier
+        ones.</p>
+      <ul id="alerts" class="rows"></ul>
+    </section>
+  </div>
+</main>
+</div>
+
+<aside id="detail" aria-labelledby="detail-title" hidden>
+  <div class="bar">
+    <h2 id="detail-title" tabindex="-1"></h2>
+    <button id="detail-close" class="plain">Close</button>
+  </div>
+  <dl id="detail-facts"></dl>
+  <div id="detail-report" hidden>
+    <p id="report-note" class="muted"></p>
+    <button id="report-full" class="plain">Load full report</button>
+    <div id="report-stderr"><h3>Error output (stderr)</h3><pre tabindex="0" aria-label="stderr"></pre></div>
+    <div id="report-stdout"><h3>Output (stdout)</h3><pre tabindex="0" aria-label="stdout"></pre></div>
+  </div>
+</aside>
+
+<script>
+"use strict";
+
+const REFRESH_EVERY_MS = 5000;   // Even without an event, in case one was missed.
+const REFRESH_GAP_MS = 500;      // Between two fetches, however many events arrive.
+const FETCH_TIMEOUT_MS = 15000;
+const REJECTED_SHOWN = 10;
+const ALERTS_KEPT = 20;
+const ACTIVITY_CHARS = 300;
+const TOKEN_KEY = "relay-token";
+const RESTART_HELP = "Start it with `rly daemon serve` in the repository, then open the link that "
+  + "`rly ui` prints: a restarted rlyd has a new token.";
+
+const $ = (id) => document.getElementById(id);
+
+// --- State ---------------------------------------------------------------------------------
+
+let token = null;
+let snapshot = null;
+let clockOffset = 0;             // Daemon clock minus this device's clock.
+let fetchedAt = 0;
+let connection = "connecting";   // connecting | live | lost
+let problem = null;              // Why the last fetch failed, for the notice.
+let shuttingDown = false;
+let selected = null;             // { kind: "agent" | "state", id }
+let selectedNode = null;         // Last known version, in case it leaves the snapshot.
+let opener = null;               // Gets the focus back when the detail closes.
+let fullState = null;            // The one state that was fetched with its full report.
+let reportProblem = null;
+const activity = new Map();      // Agent id -> { text, at, streaming }
+let alerts = [];                 // Newest first.
+
+// --- Token ---------------------------------------------------------------------------------
+
+function storedToken(change) {
+  // Storage can be switched off; the token then lives as long as the page.
+  try {
+    if (change === undefined) return sessionStorage.getItem(TOKEN_KEY);
+    if (change === null) sessionStorage.removeItem(TOKEN_KEY);
+    else sessionStorage.setItem(TOKEN_KEY, change);
+  } catch { /* see above */ }
+  return null;
+}
+
+/** The token from `#token=...`, which is removed from the address at once. */
+function takeTokenFromAddress() {
+  if (!location.hash) return null;
+  const found = new URLSearchParams(location.hash.slice(1)).get("token");
+  history.replaceState(null, "", location.pathname + location.search);
+  return found;
+}
+
+function useToken(candidate) {
+  const next = candidate.trim();
+  // Anything else cannot be sent in a header.
+  if (!/^[\x21-\x7e]+$/.test(next)) {
+    askForToken("That is not a session token.");
+    return;
+  }
+  token = next;
+  storedToken(token);
+  problem = null;
+  shuttingDown = false;
+  snapshot = null;
+  render();
+  openSocket();
+  requestRefresh();
+}
+
+function askForToken(message) {
+  token = null;
+  storedToken(null);
+  snapshot = null;
+  closeSocket();
+  closeDetail();
+  setText($("login-message"), message || "");
+  $("login-message").hidden = !message;
+  $("token").value = "";
+  render();
+  $("token").focus();
+}
+
+// --- Fetching ------------------------------------------------------------------------------
+
+class HttpError extends Error {
+  constructor(status, text) {
+    super(text);
+    this.status = status;
+  }
+}
+
+async function getJson(path) {
+  const response = await fetch(path, {
+    headers: { Authorization: "Bearer " + token },
+    cache: "no-store",
+    credentials: "omit",
+    redirect: "error",
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  const body = await response.text();
+  if (response.ok) return JSON.parse(body);
+  let text = body;
+  try {
+    text = JSON.parse(body).error || body;
+  } catch { /* not JSON */ }
+  throw new HttpError(response.status, String(text));
+}
+
+let loading = false;
+let wanted = false;
+let refreshTimer = 0;
+let lastFetch = 0;
+
+/** Ask for a new snapshot. At most one fetch runs and one more waits, whatever is asked. */
+function requestRefresh() {
+  wanted = true;
+  if (loading || refreshTimer || document.hidden || !token) return;
+  const wait = Math.max(0, lastFetch + REFRESH_GAP_MS - Date.now());
+  refreshTimer = setTimeout(refresh, wait);
+}
+
+async function refresh() {
+  refreshTimer = 0;
+  if (document.hidden || !token) return;
+  loading = true;
+  wanted = false;
+  lastFetch = Date.now();
+  const usedToken = token;
+  let result = null;
+  let error = null;
+  try {
+    result = await getJson("/api/v1/dashboard");
+  } catch (e) {
+    error = e;
+  }
+  loading = false;
+  if (usedToken === token) {
+    if (result) {
+      snapshot = result;
+      fetchedAt = Date.now();
+      clockOffset = result.generated_at_ms - fetchedAt;
+      problem = null;
+    } else if (error.status === 401) {
+      askForToken("rlyd did not accept the token. It may have been restarted since the token was made.");
+      return;
+    } else {
+      problem = describeFailure(error);
+    }
+    render();
+  } else {
+    wanted = true;
+  }
+  if (wanted) requestRefresh();
+}
+
+function describeFailure(error) {
+  if (error.status === 404) {
+    return "This rlyd has no dashboard: it is older than this page. Stop it with `rly daemon stop` and start "
+      + "the current version with `rly daemon serve`.";
+  }
+  if (error.status) return "rlyd answered with an error (HTTP " + error.status + "): " + error.message;
+  if (error.name === "SyntaxError") return "The answer was not from rlyd. Check the address of this page.";
+  return "rlyd does not answer. " + RESTART_HELP;
+}
+
+// --- Events --------------------------------------------------------------------------------
+
+let socket = null;
+let retryTimer = 0;
+let failures = 0;
+
+function openSocket() {
+  closeSocket();
+  if (!token) return;
+  connection = failures ? "lost" : "connecting";
+  const scheme = location.protocol === "https:" ? "wss://" : "ws://";
+  const mine = new WebSocket(scheme + location.host + "/ws?token=" + encodeURIComponent(token));
+  socket = mine;
+  mine.onopen = () => {
+    failures = 0;
+    connection = "live";
+    shuttingDown = false;
+    render();
+    // Whatever happened before the connection stood is only in the snapshot.
+    requestRefresh();
+  };
+  mine.onmessage = (message) => onEvent(message.data);
+  mine.onclose = () => {
+    if (socket !== mine) return;
+    socket = null;
+    failures += 1;
+    connection = "lost";
+    render();
+    requestRefresh();            // Tells a stopped daemon from a refused token.
+    retryTimer = setTimeout(reconnect, Math.min(10000, 500 * 2 ** (failures - 1)));
+  };
+}
+
+function reconnect() {
+  retryTimer = 0;
+  if (!document.hidden) openSocket();
+}
+
+function closeSocket() {
+  clearTimeout(retryTimer);
+  retryTimer = 0;
+  const old = socket;
+  socket = null;
+  if (old) old.close();
+}
+
+function onEvent(data) {
+  let event;
+  try {
+    event = JSON.parse(data);
+  } catch {
+    return;
+  }
+  switch (event.event) {
+    case "agent_stream":
+      recordActivity(event.agent_id, event.stream);
+      renderSoon();
+      break;
+    case "semantic_alert":
+      alerts = [event.alert, ...alerts.filter((a) => a.id !== event.alert.id)].slice(0, ALERTS_KEPT);
+      renderSoon();
+      break;
+    case "bus_message":
+      break;
+    case "daemon_shutting_down":
+      shuttingDown = true;
+      render();
+      break;
+    default:
+      requestRefresh();
+  }
+}
+
+function recordActivity(agentId, stream) {
+  const last = activity.get(agentId);
+  let text;
+  let streaming = false;
+  switch (stream.kind) {
+    case "assistant_text":
+      streaming = stream.is_delta;
+      text = (streaming && last && last.streaming ? last.text : "") + stream.text;
+      break;
+    case "tool_use": {
+      const input = stream.input || {};
+      const target = [input.file_path, input.path, input.command, input.pattern, input.TargetFile]
+        .find((value) => typeof value === "string");
+      text = "tool " + stream.tool_name + (target ? ": " + target : "");
+      break;
+    }
+    case "tool_result":
+      if (!stream.is_error) return;
+      text = "tool failed: " + stream.content;
+      break;
+    case "turn_complete":
+      text = (stream.is_error ? "turn failed" : "turn done") + (stream.result_text ? ": " + stream.result_text : "");
+      break;
+    case "session_init": text = "session started"; break;
+    case "error": text = "error: " + stream.message; break;
+    case "exited": text = stream.exit_code === null ? "exited" : "exited with code " + stream.exit_code; break;
+    default: return;
+  }
+  activity.set(agentId, { text: text.slice(-ACTIVITY_CHARS), at: now(), streaming });
+}
+
+// --- DOM helpers ---------------------------------------------------------------------------
+
+/** Text from agents without terminal colours, control characters and direction overrides. */
+function clean(text) {
+  return String(text ?? "")
+    .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
+}
+
+/** The only way text gets into the page. Unchanged text is left alone, so a selection survives. */
+function setText(node, text) {
+  const value = clean(text);
+  if (node.textContent !== value) node.textContent = value;
+}
+
+function make(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) setText(node, text);
+  return node;
+}
+
+function setClass(node, className) {
+  if (node.className !== className) node.className = className;
+}
+
+const rowsOf = new WeakMap();     // List element -> its rows by key.
+
+/**
+ * Make the children of `parent` match `items` without rebuilding what stays: elements are kept by
+ * key, so focus, scroll position and selection survive a refresh.
+ */
+function sync(parent, items, keyOf, create, update) {
+  if (!rowsOf.has(parent)) rowsOf.set(parent, new Map());
+  const known = rowsOf.get(parent);
+  const keys = new Set(items.map(keyOf));
+  for (const [key, node] of known) {
+    if (!keys.has(key)) {
+      node.remove();
+      known.delete(key);
+    }
+  }
+  let cursor = parent.firstElementChild;
+  for (const item of items) {
+    const key = keyOf(item);
+    let node = known.get(key);
+    if (!node) {
+      node = create(item);
+      known.set(key, node);
+    }
+    if (node === cursor) cursor = cursor.nextElementSibling;
+    else parent.insertBefore(node, cursor);
+    update(node, item);
+  }
+}
+
+/** Definition list from [label, value, class] rows; rows without a value are left out. */
+function syncFacts(list, facts) {
+  const rows = facts.filter(([, value]) => value !== null && value !== undefined && value !== "");
+  sync(list, rows, ([label]) => label, ([label]) => {
+    const row = make("div");
+    row.append(make("dt", "", label), make("dd"));
+    return row;
+  }, (row, [, value, className]) => {
+    setText(row.lastElementChild, value);
+    setClass(row.lastElementChild, className || "");
+  });
+}
+
+// --- Wording -------------------------------------------------------------------------------
+
+const STATUS = {
+  unverified: { label: "UNVERIFIED", symbol: "○", tone: "muted" },
+  queued: { label: "QUEUED", symbol: "◌", tone: "warn" },
+  integrated: { label: "VERIFIED_INTEGRATED", symbol: "●", tone: "good" },
+  conflict: { label: "CONFLICT", symbol: "≠", tone: "clash" },
+  failed: { label: "FAILED", symbol: "✗", tone: "bad" },
+};
+const statusOf = (node) => STATUS[node.verification.status] || STATUS.unverified;
+const reportOf = (node) => node.verification.report || null;
+const shortId = (id) => id.slice(0, 12);
+const words = (name) => String(name).replaceAll("_", " ");
+const compute = (c) => c.cli + "/" + c.model + " [" + c.effort + "]";
+const now = () => Date.now() + clockOffset;
+
+function age(at) {
+  const seconds = Math.max(0, Math.floor((now() - at) / 1000));
+  if (seconds < 60) return seconds + " s";
+  if (seconds < 3600) return Math.floor(seconds / 60) + " min";
+  if (seconds < 86400) return Math.floor(seconds / 3600) + " h";
+  return Math.floor(seconds / 86400) + " d";
+}
+
+function count(value) {
+  if (value < 1000) return String(value);
+  if (value < 1e6) return (value / 1e3).toFixed(1) + "k";
+  return (value / 1e6).toFixed(1) + "M";
+}
+
+const billed = (u) => u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens;
+
+function workspaceName(id) {
+  const workspace = snapshot.workspaces.find((w) => w.id === id);
+  return workspace ? workspace.name : id;
+}
+
+const telemetryOf = (agentId) => snapshot.status.telemetry.find((t) => t.agent_id === agentId);
+
+/** The agents of the runtime, then those rlyd only remembers: stopped, with their stored totals. */
+function agentRows() {
+  const { agents, telemetry } = snapshot.status;
+  const restored = telemetry.filter((t) => !agents.some((a) => a.agent_id === t.agent_id)).map((t) => {
+    const workspace = snapshot.workspaces.find((w) => w.id === t.workspace_id);
+    return {
+      restored: true, agent_id: t.agent_id, workspace_id: t.workspace_id, compute: t.compute, status: "stopped",
+      role: workspace ? workspace.role : "-", workspace_path: workspace && workspace.path,
+    };
+  });
+  return [...agents, ...restored];
+}
+
+/** Handoffs over all runs of rlyd; the runtime's own count starts at 0 again. */
+const handoffs = (agent, telemetry) => (telemetry ? telemetry.handoff_count : agent.handoff_count);
+
+/** The agent's self-heal loop unless it ended well. */
+function openHeal(agentId) {
+  return snapshot.self_heal.agents.find((h) => h.agent_id === agentId && h.phase !== "healed");
+}
+
+/** Context use in words; the daemon has compared it with the agent's own thresholds. */
+function contextUse(telemetry) {
+  if (!telemetry) return { text: "not reported", tone: "muted", ratio: 0 };
+  const ratio = telemetry.utilization;
+  const percent = Math.round(ratio * 100) + "%";
+  if (telemetry.compact_triggered) return { text: percent + ", over the compact limit", tone: "bad", ratio };
+  if (telemetry.warn_triggered) return { text: percent + ", over the warn limit", tone: "warn", ratio };
+  return { text: percent, tone: "good", ratio };
+}
+
+// --- State DAG layout ----------------------------------------------------------------------
+
+/**
+ * Lanes for the DAG, newest first (same rules as `rly tui`): every line drawn is a parent link.
+ * A row is { node, lane, up, down, joins }, where `up` and `down` are the lanes with a line above
+ * and below the node, and `joins` are the lanes linked to it sideways.
+ */
+function layoutGraph(nodes) {
+  const known = new Set(nodes.map((n) => n.id));
+  const drawn = new Set();
+  const lanes = [];              // For each lane, the parent it is waiting to reach.
+  let ended = -1;                // A line that ended just above must not seem to go on.
+  const free = (avoid) => {
+    let lane = 0;
+    while (lane === avoid || lanes[lane]) lane += 1;
+    return lane;
+  };
+  const occupied = () => [...lanes.keys()].filter((l) => lanes[l]);
+  const rows = [];
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    const node = nodes[i];
+    drawn.add(node.id);
+    const up = occupied();
+    const waiting = up.filter((l) => lanes[l] === node.id);
+    const lane = waiting.length ? waiting[0] : free(ended);
+    for (const l of waiting) lanes[l] = null;
+    const joins = waiting.slice(1);
+    let ownLaneUsed = false;
+    for (const parent of node.parents) {
+      if (!known.has(parent) || drawn.has(parent)) continue;
+      if (!ownLaneUsed) {
+        lanes[lane] = parent;
+        ownLaneUsed = true;
+        continue;
+      }
+      let target = lanes.indexOf(parent);
+      if (target < 0) {
+        target = free(-1);
+        lanes[target] = parent;
+      }
+      joins.push(target);
+    }
+    ended = ownLaneUsed ? -1 : lane;
+    rows.push({ node, lane, up, down: occupied(), joins });
+  }
+  return rows;
+}
+
+function drawGraph(holder, row, width) {
+  const key = JSON.stringify([row.lane, row.up, row.down, row.joins, width]);
+  if (holder.drawn === key) return;
+  holder.drawn = key;
+  const shape = (tag, attributes) => {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+    return node;
+  };
+  const x = (lane) => lane * 14 + 8;
+  const y = 18;                  // Middle of the row's first line of text.
+  const svg = shape("svg", { width: width * 14 + 2 });
+  for (const l of row.up) svg.append(shape("line", { x1: x(l), y1: 0, x2: x(l), y2: y }));
+  for (const l of row.down) svg.append(shape("line", { x1: x(l), y1: y, x2: x(l), y2: "100%" }));
+  for (const l of row.joins) svg.append(shape("line", { x1: x(row.lane), y1: y, x2: x(l), y2: y }));
+  svg.append(shape("circle", { cx: x(row.lane), cy: y, r: 6 }));
+  holder.replaceChildren(svg);
+  holder.style.width = width * 14 + 2 + "px";
+}
+
+// --- Rendering -----------------------------------------------------------------------------
+
+let renderQueued = false;
+
+/** Render before the next frame; the browser waits with that while the tab is hidden. */
+function renderSoon() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    render();
+  });
+}
+
+function render() {
+  renderStatus();
+  $("login").hidden = token !== null;
+  for (const part of document.querySelectorAll(".board")) part.hidden = !snapshot;
+  if (!snapshot) return;
+  renderAgents();
+  renderStates();
+  renderGate();
+  renderApprovals();
+  renderAlerts();
+  renderDetail();
+}
+
+function renderStatus() {
+  const states = {
+    connecting: ["◌ Connecting", "warn"],
+    live: ["● Connected", "good"],
+    lost: ["✗ Disconnected, trying again", "bad"],
+  };
+  const [text, tone] = token === null ? ["○ Not connected", "muted"] : states[connection];
+  setText($("connection"), text);
+  setClass($("connection"), "label " + tone);
+
+  let notice = null;
+  if (token !== null) {
+    if (shuttingDown) notice = "rlyd is shutting down. " + RESTART_HELP;
+    else if (problem) notice = problem;
+    else if (connection === "lost" && snapshot) {
+      notice = "There is no live event stream. The page still refreshes every few seconds.";
+    } else if (!snapshot) notice = "Waiting for the first answer from rlyd.";
+    if (snapshot && (shuttingDown || problem)) {
+      notice += " Shown below is the state of " + new Date(fetchedAt).toLocaleTimeString() + ".";
+    }
+  }
+  setText($("notice"), notice || "");
+  $("notice").hidden = !notice;
+
+  const status = snapshot && snapshot.status;
+  const facts = !status ? [] : [
+    ["Repository", status.repo_root],
+    ["rlyd", "pid " + status.pid + ", port " + status.port],
+    ["Team", (status.active_team || "none") + ", " + status.governance_mode],
+    ["Promotes to", snapshot.promote_target_branch],
+  ];
+  syncFacts($("facts"), facts);
+}
+
+function setTitle(id, text) {
+  setText($(id), text);
+}
+
+const AGENT_COLUMNS = ["Agent", "Role", "CLI/model [effort]", "Status", "Context", "Billed tokens", "Cost",
+  "Handoffs", "Self-heal", "Last activity"];
+
+for (const title of AGENT_COLUMNS) {
+  const cell = make("th", "", title);
+  cell.scope = "col";
+  cell.setAttribute("role", "columnheader");
+  $("agents-head").append(cell);
+}
+
+function renderAgents() {
+  const agents = agentRows();
+  setTitle("agents-title", "Agents (" + agents.length + ")");
+  $("agents-empty").hidden = agents.length > 0;
+  $("agents-table").hidden = agents.length === 0;
+  sync($("agents-body"), agents, (a) => a.agent_id, createAgentRow, updateAgentRow);
+}
+
+function createAgentRow(agent) {
+  const row = make("tr");
+  row.setAttribute("role", "row");
+  AGENT_COLUMNS.forEach((title, at) => {
+    const cell = make(at === 0 ? "th" : "td");
+    cell.setAttribute("role", at === 0 ? "rowheader" : "cell");
+    if (at === 0) {
+      cell.scope = "row";
+      cell.append(detailButton("agent", agent.agent_id, agent.agent_id));
+    } else {
+      cell.dataset.label = title;
+      cell.append(make("div"));
+    }
+    row.append(cell);
+  });
+  const gauge = make("div", "gauge");
+  gauge.append(make("div"));
+  row.cells[4].firstElementChild.append(make("span"), gauge);
+  return row;
+}
+
+function updateAgentRow(row, agent) {
+  setClass(row, isSelected("agent", agent.agent_id) ? "current" : "");
+  const telemetry = telemetryOf(agent.agent_id);
+  const heal = openHeal(agent.agent_id);
+  const latest = activity.get(agent.agent_id);
+  const cell = (at, text, className) => {
+    setText(row.cells[at].firstElementChild, text);
+    setClass(row.cells[at].firstElementChild, className || "");
+  };
+  cell(1, agent.role, "word");
+  cell(2, compute(agent.compute));
+  cell(3, words(agent.status), agent.status === "failed" ? "bad label" : "word");
+  const context = contextUse(telemetry);
+  const [text, gauge] = row.cells[4].firstElementChild.children;
+  setText(text, context.text);
+  setClass(row.cells[4].firstElementChild, context.tone);
+  gauge.hidden = !telemetry;
+  gauge.firstElementChild.style.width = Math.min(100, Math.max(0, context.ratio * 100)) + "%";
+  cell(5, telemetry ? count(billed(telemetry.usage)) : "-", "number");
+  cell(6, telemetry ? "$" + telemetry.usage.cost_usd.toFixed(2) : "-", "number");
+  cell(7, handoffs(agent, telemetry), "number");
+  cell(8, heal ? words(heal.phase) + " " + heal.attempts + "/" + heal.max_attempts : "-",
+    !heal ? "" : heal.phase === "exhausted" ? "bad label" : "warn label");
+  cell(9, latest ? latest.text : "-", "activity");
+}
+
+function renderStates() {
+  const { nodes, nodes_total: total } = snapshot;
+  setTitle("states-title", total > nodes.length
+    ? "State DAG (newest " + nodes.length + " of " + total + ")" : "State DAG (" + total + ")");
+  $("states-empty").hidden = nodes.length > 0;
+  const rows = layoutGraph(nodes);
+  const width = 1 + Math.max(0, ...rows.flatMap((r) => [r.lane, ...r.up, ...r.down, ...r.joins]));
+  sync($("states"), rows, (r) => r.node.id, (r) => {
+    const item = make("li");
+    const graph = make("div", "graph");
+    graph.setAttribute("aria-hidden", "true");
+    item.append(graph, createEntry(r.node));
+    return item;
+  }, (item, r) => {
+    const [graph, entry] = item.children;
+    setClass(item, isSelected("state", r.node.id) ? "current" : "");
+    setClass(graph, "graph " + statusOf(r.node).tone);
+    drawGraph(graph, r, width);
+    const parents = r.node.parents.map(shortId).join(", ");
+    updateEntry(entry, r.node, workspaceName(r.node.workspace_id) + (parents ? ", after " + parents : ""),
+      (r.node.handoff_id ? "[HANDOFF] " : "") + r.node.intent);
+  });
+}
+
+/** One state as two lines: id, status and age; then who and what. */
+function createEntry(node) {
+  const entry = make("div", "entry");
+  const head = make("div", "head");
+  const button = detailButton("state", node.id, shortId(node.id));
+  button.classList.add("id");
+  head.append(button, make("span"), make("span", "muted"), make("span", "muted"));
+  entry.append(head, make("div"));
+  return entry;
+}
+
+function updateEntry(entry, node, who, what) {
+  const [, status, taken, origin] = entry.firstElementChild.children;
+  const { label, symbol, tone } = statusOf(node);
+  setText(status, symbol + " " + label);
+  setClass(status, "label " + tone);
+  setText(taken, age(node.timestamp_ms) + " ago");
+  setText(origin, who);
+  setText(entry.lastElementChild, what);
+}
+
+function renderGate() {
+  const { gate } = snapshot.status;
+  const run = snapshot.gate_activity;
+  setText($("gate-activity"), !run.running ? "Idle"
+    : "Running" + (run.started_at_ms ? " for " + age(run.started_at_ms) : "")
+      + (run.state_ids.length ? " on " + run.state_ids.map(shortId).join(", ") : ""));
+  setClass($("gate-activity"), run.running ? "warn label" : "muted");
+  $("gate-activity").style.whiteSpace = "normal";
+
+  const list = (id, nodes, who, what) => sync($(id), nodes, (n) => n.id, (n) => {
+    const item = make("li");
+    item.append(createEntry(n));
+    return item;
+  }, (item, n) => {
+    setClass(item, isSelected("state", n.id) ? "current" : "");
+    updateEntry(item.firstElementChild, n, who(n), what(n));
+  });
+
+  setTitle("queue-title", "Queue (" + gate.queued_nodes.length + ")");
+  $("queue-empty").hidden = gate.queued_nodes.length > 0;
+  list("queue", gate.queued_nodes, (n) => "number " + (gate.queued_nodes.indexOf(n) + 1) + ", "
+    + workspaceName(n.workspace_id), (n) => n.intent);
+
+  const rejected = [...gate.failed_nodes, ...gate.conflict_nodes].sort((a, b) => b.timestamp_ms - a.timestamp_ms);
+  setTitle("rejected-title", "Failed (" + gate.failed_nodes.length + ") and conflicting ("
+    + gate.conflict_nodes.length + ")");
+  $("rejected-empty").hidden = rejected.length > 0;
+  list("rejected", rejected.slice(0, REJECTED_SHOWN), (n) => {
+    const blamed = reportOf(n).blamed_workspace_id;
+    return blamed ? "blamed: " + workspaceName(blamed) : "nobody blamed";
+  }, (n) => reportOf(n).summary);
+  const more = rejected.length - REJECTED_SHOWN;
+  setText($("rejected-more"), "and " + more + " older");
+  $("rejected-more").hidden = more <= 0;
+}
+
+function renderApprovals() {
+  const pending = snapshot.status.pending_approvals.filter((a) => !a.resolved);
+  setTitle("approvals-title", "Approvals (" + pending.length + ")");
+  $("approvals-empty").hidden = pending.length > 0;
+  $("approvals-help").hidden = pending.length === 0;
+  document.title = pending.length ? "(" + pending.length + ") Relay" : "Relay";
+  sync($("approvals"), pending, (a) => a.id, () => {
+    const item = make("li");
+    item.append(make("div", "warn label"), make("div", "muted"), make("div", "lines"));
+    return item;
+  }, (item, a) => {
+    const [title, facts, reason] = item.children;
+    setText(title, "? " + words(a.kind) + " for " + a.agent_id);
+    setText(facts, (a.requested_compute ? compute(a.requested_compute) + ", " : "") + "waiting for "
+      + age(a.created_at_ms));
+    setText(reason, a.reason);
+  });
+}
+
+function renderAlerts() {
+  setTitle("alerts-title", "Soft-lease alerts (" + alerts.length + ")");
+  $("alerts-empty").hidden = alerts.length > 0;
+  sync($("alerts"), alerts, (a) => a.id, () => {
+    const item = make("li");
+    item.append(make("div", "muted"), make("div"));
+    return item;
+  }, (item, a) => {
+    setText(item.firstElementChild, age(a.timestamp_ms) + " ago, to " + a.target_agent_id);
+    setText(item.lastElementChild, a.message);
+  });
+}
+
+// --- Detail --------------------------------------------------------------------------------
+
+const narrow = matchMedia("(max-width: 859px)");
+
+function isSelected(kind, id) {
+  return selected !== null && selected.kind === kind && selected.id === id;
+}
+
+function detailButton(kind, id, text) {
+  const button = make("button", "link", text);
+  button.type = "button";
+  button.addEventListener("click", () => openDetail(kind, id, button));
+  return button;
+}
+
+function openDetail(kind, id, from) {
+  selected = { kind, id };
+  selectedNode = null;
+  reportProblem = null;
+  opener = from;
+  render();
+  $("detail").scrollTop = 0;
+  $("detail-title").focus();
+}
+
+function closeDetail() {
+  if (!selected) return;
+  selected = null;
+  render();
+  setDetailOpen(false);
+  if (opener && opener.isConnected) opener.focus();
+  opener = null;
+}
+
+function setDetailOpen(open) {
+  $("detail").hidden = !open;
+  // On a phone the detail covers the page, which must then be out of reach for the keyboard too.
+  $("page").inert = open && narrow.matches;
+}
+
+function renderDetail() {
+  if (!selected) return;
+  setDetailOpen(true);
+  if (selected.kind === "agent") renderAgentDetail();
+  else renderStateDetail();
+}
+
+function renderAgentDetail() {
+  $("detail-report").hidden = true;
+  setTitle("detail-title", "Agent " + selected.id);
+  const agent = agentRows().find((a) => a.agent_id === selected.id);
+  if (!agent) {
+    syncFacts($("detail-facts"), [["Status", "rlyd no longer runs this agent."]]);
+    return;
+  }
+  const telemetry = telemetryOf(agent.agent_id);
+  const heal = openHeal(agent.agent_id);
+  const latest = activity.get(agent.agent_id);
+  const context = contextUse(telemetry);
+  const usage = telemetry && telemetry.usage;
+  syncFacts($("detail-facts"), [
+    ["Status", words(agent.status) + (agent.restored ? ", not started since rlyd was"
+      : agent.pid === null ? ", no process" : ", pid " + agent.pid)],
+    ["Last activity", latest && age(latest.at) + " ago: " + latest.text],
+    ["Self-heal", heal && words(heal.phase) + ", attempt " + heal.attempts + " of " + heal.max_attempts
+      + (heal.last_diagnostic ? ": " + heal.last_diagnostic.summary : ""), "warn"],
+    ["Role", agent.role],
+    ["Compute", compute(agent.compute)],
+    ["Context", context.text, context.tone],
+    ["Billed", usage && count(billed(usage)) + " tokens (in " + count(usage.input_tokens) + ", out "
+      + count(usage.output_tokens) + ", cache read " + count(usage.cache_read_tokens) + ", cache write "
+      + count(usage.cache_write_tokens) + "), $" + usage.cost_usd.toFixed(4)],
+    ["Gate failures", telemetry && telemetry.consecutive_gate_failures + " in a row"],
+    ["Handoffs", handoffs(agent, telemetry)],
+    ["Soft leases", snapshot.leases.filter((l) => l.agent_id === agent.agent_id).length],
+    ["Workspace", workspaceName(agent.workspace_id)],
+    ["Path", agent.workspace_path],
+    ["Session", agent.session_id],
+  ]);
+}
+
+function renderStateDetail() {
+  const { gate } = snapshot.status;
+  // The gate lists may hold states that are too old for the DAG.
+  const found = [snapshot.nodes, gate.queued_nodes, gate.failed_nodes, gate.conflict_nodes, gate.integrated_nodes]
+    .map((nodes) => nodes.find((n) => n.id === selected.id)).find(Boolean);
+  selectedNode = found || selectedNode;
+  setTitle("detail-title", "State " + selected.id);
+  const node = selectedNode;
+  if (!node) return;
+  const report = reportOf(node);
+  const status = statusOf(node);
+  syncFacts($("detail-facts"), [
+    ["Status", status.symbol + " " + status.label, "label " + status.tone],
+    ["Blamed", report && report.blamed_workspace_id && workspaceName(report.blamed_workspace_id)],
+    ["Summary", report && report.summary],
+    ["Conflicts", report && report.conflicts.map((c) => c.file_path + ": " + c.message).join("\n")],
+    ["Intent", node.intent],
+    ["Workspace", workspaceName(node.workspace_id)],
+    ["Agent", node.agent_id + " (" + node.role + ")"],
+    ["Compute", compute(node.compute)],
+    ["Taken", new Date(node.timestamp_ms).toLocaleString() + " (" + age(node.timestamp_ms) + " ago)"],
+    ["Handoff", node.handoff_id],
+    ["Parents", node.parents.join("\n") || "none"],
+    ["Tree", node.git_tree_sha],
+    ["Symbols", node.touched_symbols.map((s) => s.symbol_name + " (" + s.file_path + ")").join("\n")],
+    ["Command", report && report.command],
+    ["Result", report && "exit code " + report.exit_code + " after " + (report.duration_ms / 1000).toFixed(1) + " s"],
+  ]);
+
+  $("detail-report").hidden = !report;
+  if (!report) return;
+  // A full report from before a new verdict is out of date.
+  const isFull = fullState !== null && fullState.id === node.id
+    && fullState.verification.status === node.verification.status;
+  const shown = isFull ? reportOf(fullState) : report;
+  setText($("report-note"), reportProblem ? "The full report could not be loaded: " + reportProblem
+    : isFull ? "Full report." : shown.stdout || shown.stderr
+      ? "The end of the output; longer output is cut." : "The command printed nothing.");
+  $("report-full").hidden = isFull;
+  for (const name of ["stderr", "stdout"]) {
+    const block = $("report-" + name);
+    block.hidden = !shown[name];
+    setText(block.querySelector("pre"), shown[name]);
+  }
+}
+
+async function loadFullReport() {
+  const { id } = selected;
+  const button = $("report-full");
+  button.disabled = true;
+  let result = null;
+  let failure = null;
+  try {
+    result = await getJson("/api/v1/states/" + encodeURIComponent(id));
+  } catch (error) {
+    failure = error;
+  }
+  button.disabled = false;
+  if (failure && failure.status === 401) {
+    requestRefresh();            // Leads to the token form.
+    return;
+  }
+  if (!isSelected("state", id)) return;
+  reportProblem = failure && (failure.status ? failure.message : "rlyd does not answer");
+  if (result) {
+    fullState = result;
+    // The button is about to disappear with the focus on it.
+    $("detail-title").focus();
+  }
+  render();
+}
+
+// --- Start ---------------------------------------------------------------------------------
+
+$("login-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  $("login-message").hidden = true;
+  useToken($("token").value);
+});
+$("detail-close").addEventListener("click", closeDetail);
+$("report-full").addEventListener("click", loadFullReport);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeDetail();
+});
+narrow.addEventListener("change", () => setDetailOpen(selected !== null));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !token) return;
+  if (!socket && !retryTimer) openSocket();
+  requestRefresh();
+});
+// A new link opened in this tab changes only the fragment and does not load the page again.
+addEventListener("hashchange", () => {
+  const fromAddress = takeTokenFromAddress();
+  if (fromAddress) useToken(fromAddress);
+});
+setInterval(() => {
+  requestRefresh();
+  if (!document.hidden) render();   // Ages move on even when rlyd does not answer.
+}, REFRESH_EVERY_MS);
+
+const firstToken = takeTokenFromAddress() || storedToken();
+if (firstToken) useToken(firstToken);
+else askForToken();
+</script>
+</body>
+</html>

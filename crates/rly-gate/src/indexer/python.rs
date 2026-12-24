@@ -51,9 +51,10 @@ fn visit_top_level(
             }
             "type_alias_statement" => {
                 if let Some(left) = child.child_by_field_name("left") {
-                    if let (Some(name), Some(text)) =
-                        (extract_type_alias_name(left, source), node_text(child, source))
-                    {
+                    if let (Some(name), Some(text)) = (
+                        extract_type_alias_name(left, source),
+                        node_text(child, source),
+                    ) {
                         symbols.push(make_symbol(
                             name.to_string(),
                             SymbolKind::TypeAlias,
@@ -226,12 +227,16 @@ fn extract_module_assignment(
 
 fn extract_type_alias_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     if node.kind() == "identifier" {
-        return node_text(node, source).map(str::trim).filter(|s| !s.is_empty());
+        return node_text(node, source)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
     }
     if let Some(first) = node.named_child(0) {
         return extract_type_alias_name(first, source);
     }
-    node_text(node, source).map(str::trim).filter(|s| !s.is_empty())
+    node_text(node, source)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn extract_import_statement(

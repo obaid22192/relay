@@ -185,16 +185,19 @@ impl SqliteStateStore {
     fn initialize(mut conn: Connection) -> Result<Self> {
         conn.busy_timeout(Duration::from_millis(5000))?;
         // Enable WAL mode (on :memory: SQLite returns "memory", which is expected).
-        let _journal_mode: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| {
-            row.get(0)
-        })?;
+        let _journal_mode: String =
+            conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;\n\
              PRAGMA busy_timeout = 5000;\n\
              PRAGMA synchronous = NORMAL;",
         )?;
 
-        let tx = conn.transaction()?;
+        // Take the write lock up front. A deferred transaction that reads the schema and
+        // then writes fails with "database is locked" at once when another connection wrote in
+        // between (SQLite cannot upgrade the stale read), and the busy timeout does not apply.
+        // Every `rly` command opens the store while `rlyd` writes to it.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(MIGRATIONS_SQL)?;
         // Schema v3: `semantic_leases.symbol_kind` (idempotent for v1/v2 databases).
         let has_symbol_kind = {
@@ -561,11 +564,7 @@ impl StateStore for SqliteStateStore {
         Ok(out)
     }
 
-    fn update_workspace_head(
-        &self,
-        workspace_id: &str,
-        head_state_id: Option<&str>,
-    ) -> Result<()> {
+    fn update_workspace_head(&self, workspace_id: &str, head_state_id: Option<&str>) -> Result<()> {
         let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE workspaces SET head_state_id = ?1 WHERE id = ?2 OR name = ?2",
@@ -725,11 +724,7 @@ impl StateStore for SqliteStateStore {
         Ok(out)
     }
 
-    fn update_state_verification(
-        &self,
-        state_id: &str,
-        state: &VerificationState,
-    ) -> Result<()> {
+    fn update_state_verification(&self, state_id: &str, state: &VerificationState) -> Result<()> {
         let conn = self.lock_conn()?;
         let status = verification_status_key(state);
         let json = serde_json::to_string(state)?;
@@ -1048,7 +1043,7 @@ impl StateStore for SqliteStateStore {
         leases: &[SemanticLease],
     ) -> Result<()> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM semantic_leases WHERE workspace_id = ?1 AND file_path = ?2",
             params![workspace_id, file_path],
@@ -1221,7 +1216,12 @@ mod tests {
     use crate::types::{ConflictDetail, EffortLevel};
     use tempfile::tempdir;
 
-    fn sample_workspace(id: &str, name: &str, port_offset: u16, created_at_ms: u64) -> WorkspaceRecord {
+    fn sample_workspace(
+        id: &str,
+        name: &str,
+        port_offset: u16,
+        created_at_ms: u64,
+    ) -> WorkspaceRecord {
         WorkspaceRecord {
             id: id.to_string(),
             name: name.to_string(),
@@ -1278,12 +1278,18 @@ mod tests {
 
         assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
         assert!(store.foreign_keys_enabled().unwrap());
-        assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("4"));
+        assert_eq!(
+            store.get_meta("schema_version").unwrap().as_deref(),
+            Some("4")
+        );
 
         // Re-opening is idempotent.
         drop(store);
         let store2 = SqliteStateStore::open(&db_path).unwrap();
-        assert_eq!(store2.get_meta("schema_version").unwrap().as_deref(), Some("4"));
+        assert_eq!(
+            store2.get_meta("schema_version").unwrap().as_deref(),
+            Some("4")
+        );
     }
 
     #[test]
@@ -1315,7 +1321,12 @@ mod tests {
             .update_workspace_head("ws_01", Some("state_abc"))
             .unwrap();
         assert_eq!(
-            store.get_workspace("ws_01").unwrap().unwrap().head_state_id.as_deref(),
+            store
+                .get_workspace("ws_01")
+                .unwrap()
+                .unwrap()
+                .head_state_id
+                .as_deref(),
             Some("state_abc")
         );
         assert!(matches!(
@@ -1333,9 +1344,21 @@ mod tests {
     fn state_nodes_prefix_lookup_ordering_and_ready_queue() {
         let store = SqliteStateStore::open_in_memory().unwrap();
 
-        let n_b = sample_node("01JAAA222", "ws-1", 200, true, VerificationState::Unverified);
+        let n_b = sample_node(
+            "01JAAA222",
+            "ws-1",
+            200,
+            true,
+            VerificationState::Unverified,
+        );
         let n_a = sample_node("01JAAA111", "ws-1", 200, true, VerificationState::Queued);
-        let n_not_ready = sample_node("01JBBB000", "ws-2", 100, false, VerificationState::Unverified);
+        let n_not_ready = sample_node(
+            "01JBBB000",
+            "ws-2",
+            100,
+            false,
+            VerificationState::Unverified,
+        );
         let n_done = sample_node(
             "01JCCC000",
             "ws-2",
@@ -1359,8 +1382,14 @@ mod tests {
         }
 
         // Exact match and unique prefix match.
-        assert_eq!(store.get_state_node("01JAAA111").unwrap(), Some(n_a.clone()));
-        assert_eq!(store.get_state_node("01JBBB").unwrap(), Some(n_not_ready.clone()));
+        assert_eq!(
+            store.get_state_node("01JAAA111").unwrap(),
+            Some(n_a.clone())
+        );
+        assert_eq!(
+            store.get_state_node("01JBBB").unwrap(),
+            Some(n_not_ready.clone())
+        );
         assert_eq!(store.get_state_node("01JZZZ").unwrap(), None);
         assert_eq!(store.get_state_node("").unwrap(), None);
 
@@ -1373,7 +1402,10 @@ mod tests {
         // Ordering: timestamp_ms ASC, id ASC.
         let all = store.list_state_nodes(None).unwrap();
         let ids: Vec<&str> = all.iter().map(|n| n.id.as_str()).collect();
-        assert_eq!(ids, vec!["01JBBB000", "01JCCC000", "01JAAA111", "01JAAA222"]);
+        assert_eq!(
+            ids,
+            vec!["01JBBB000", "01JCCC000", "01JAAA111", "01JAAA222"]
+        );
 
         let ws1_only = store.list_state_nodes(Some("ws-1")).unwrap();
         assert_eq!(ws1_only.len(), 2);
@@ -1401,7 +1433,9 @@ mod tests {
             }],
             summary: "failed".to_string(),
         });
-        store.update_state_verification("01JAAA111", &failed).unwrap();
+        store
+            .update_state_verification("01JAAA111", &failed)
+            .unwrap();
         let updated = store.get_state_node("01JAAA111").unwrap().unwrap();
         assert_eq!(updated.verification, failed);
 
@@ -1438,7 +1472,10 @@ mod tests {
             timestamp_ms: 500,
         };
         store.record_verification_run(&run).unwrap();
-        assert_eq!(store.list_verification_runs(Some("S1_NODE")).unwrap(), vec![run.clone()]);
+        assert_eq!(
+            store.list_verification_runs(Some("S1_NODE")).unwrap(),
+            vec![run.clone()]
+        );
         assert_eq!(store.list_verification_runs(None).unwrap(), vec![run]);
 
         let brief = HandoffBrief {
@@ -1475,7 +1512,10 @@ mod tests {
         };
         store.insert_message(&m1).unwrap();
         store.insert_message(&m2).unwrap();
-        assert_eq!(store.list_messages(Some("#team-decisions")).unwrap(), vec![m1.clone()]);
+        assert_eq!(
+            store.list_messages(Some("#team-decisions")).unwrap(),
+            vec![m1.clone()]
+        );
         assert_eq!(store.list_messages(None).unwrap(), vec![m1, m2]);
 
         let l1 = SemanticLease {
@@ -1508,10 +1548,15 @@ mod tests {
             .replace_semantic_leases(
                 "ws-1",
                 "src/auth.rs",
-                &[mk("a", "src/auth.rs", "Session"), mk("b", "src/auth.rs", "verify")],
+                &[
+                    mk("a", "src/auth.rs", "Session"),
+                    mk("b", "src/auth.rs", "verify"),
+                ],
             )
             .unwrap();
-        store.upsert_semantic_lease(&mk("c", "src/other.rs", "Other")).unwrap();
+        store
+            .upsert_semantic_lease(&mk("c", "src/other.rs", "Other"))
+            .unwrap();
         let names: Vec<String> = store
             .list_semantic_leases()
             .unwrap()
@@ -1519,7 +1564,12 @@ mod tests {
             .map(|l| l.id)
             .collect();
         assert_eq!(names, vec!["a", "b", "c"]);
-        assert_eq!(store.delete_semantic_leases("ws-1", Some("src/auth.rs")).unwrap(), 2);
+        assert_eq!(
+            store
+                .delete_semantic_leases("ws-1", Some("src/auth.rs"))
+                .unwrap(),
+            2
+        );
         assert_eq!(store.delete_semantic_leases("ws-1", None).unwrap(), 1);
         assert!(store.list_semantic_leases().unwrap().is_empty());
 
@@ -1536,29 +1586,51 @@ mod tests {
             message: crate::semantic::format_semantic_alert("worker-1", "Session", "src/auth.rs"),
             timestamp_ms: ts,
         };
-        store.insert_semantic_alert(&alert("al1", "worker-2", 10)).unwrap();
-        store.insert_semantic_alert(&alert("al2", "worker-3", 20)).unwrap();
-        store.insert_semantic_alert(&alert("al3", "worker-2", 30)).unwrap();
+        store
+            .insert_semantic_alert(&alert("al1", "worker-2", 10))
+            .unwrap();
+        store
+            .insert_semantic_alert(&alert("al2", "worker-3", 20))
+            .unwrap();
+        store
+            .insert_semantic_alert(&alert("al3", "worker-2", 30))
+            .unwrap();
         let ids = |v: Vec<crate::semantic::SemanticAlert>| -> Vec<String> {
             v.into_iter().map(|a| a.id).collect()
         };
-        assert_eq!(ids(store.list_semantic_alerts(None, None).unwrap()), vec!["al1", "al2", "al3"]);
+        assert_eq!(
+            ids(store.list_semantic_alerts(None, None).unwrap()),
+            vec!["al1", "al2", "al3"]
+        );
         assert_eq!(
             ids(store.list_semantic_alerts(Some("worker-2"), None).unwrap()),
             vec!["al1", "al3"]
         );
         assert_eq!(
-            ids(store.list_semantic_alerts(Some("worker-2"), Some("al1")).unwrap()),
+            ids(store
+                .list_semantic_alerts(Some("worker-2"), Some("al1"))
+                .unwrap()),
             vec!["al3"]
         );
 
         // Wave 4: durable daemon state survives independent of other tables.
-        store.put_daemon_state("self_heal", "worker-1", "{\"a\":1}").unwrap();
-        store.put_daemon_state("self_heal", "worker-0", "{\"a\":0}").unwrap();
-        store.put_daemon_state("self_heal", "worker-1", "{\"a\":2}").unwrap();
-        store.put_daemon_state("open_prompts", "worker-1", "{}").unwrap();
+        store
+            .put_daemon_state("self_heal", "worker-1", "{\"a\":1}")
+            .unwrap();
+        store
+            .put_daemon_state("self_heal", "worker-0", "{\"a\":0}")
+            .unwrap();
+        store
+            .put_daemon_state("self_heal", "worker-1", "{\"a\":2}")
+            .unwrap();
+        store
+            .put_daemon_state("open_prompts", "worker-1", "{}")
+            .unwrap();
         assert_eq!(
-            store.get_daemon_state("self_heal", "worker-1").unwrap().as_deref(),
+            store
+                .get_daemon_state("self_heal", "worker-1")
+                .unwrap()
+                .as_deref(),
             Some("{\"a\":2}")
         );
         assert_eq!(store.get_daemon_state("self_heal", "nobody").unwrap(), None);
@@ -1569,14 +1641,25 @@ mod tests {
                 ("worker-1".to_string(), "{\"a\":2}".to_string()),
             ]
         );
-        assert_eq!(store.delete_daemon_state("self_heal", Some("worker-0")).unwrap(), 1);
+        assert_eq!(
+            store
+                .delete_daemon_state("self_heal", Some("worker-0"))
+                .unwrap(),
+            1
+        );
         assert_eq!(store.delete_daemon_state("self_heal", None).unwrap(), 1);
         assert!(store.list_daemon_state("self_heal").unwrap().is_empty());
         assert_eq!(store.list_daemon_state("open_prompts").unwrap().len(), 1);
 
         store.set_meta("shadow_base", "abc123").unwrap();
-        assert_eq!(store.get_meta("shadow_base").unwrap().as_deref(), Some("abc123"));
+        assert_eq!(
+            store.get_meta("shadow_base").unwrap().as_deref(),
+            Some("abc123")
+        );
         store.set_meta("shadow_base", "def456").unwrap();
-        assert_eq!(store.get_meta("shadow_base").unwrap().as_deref(), Some("def456"));
+        assert_eq!(
+            store.get_meta("shadow_base").unwrap().as_deref(),
+            Some("def456")
+        );
     }
 }

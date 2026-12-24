@@ -254,7 +254,8 @@ fn follow_ts_js_reexports(
                         push_unique(&mut primary_edge.imported_names, orig.clone());
                     }
                 }
-                let next_wanted = (!primary_edge.imported_names.is_empty()).then_some(matched_origs);
+                let next_wanted =
+                    (!primary_edge.imported_names.is_empty()).then_some(matched_origs);
                 visiting.insert(next_target.clone());
                 follow_ts_js_reexports(
                     root,
@@ -406,12 +407,7 @@ fn resolve_ts_js(root: &Path, from_file: &str, specifier: &str) -> Option<String
 // Python resolution
 // ---------------------------------------------------------------------------
 
-fn resolve_python(
-    root: &Path,
-    from_file: &str,
-    mut edge: ImportEdge,
-    out: &mut Vec<ImportEdge>,
-) {
+fn resolve_python(root: &Path, from_file: &str, mut edge: ImportEdge, out: &mut Vec<ImportEdge>) {
     let spec = edge.specifier.trim();
     let leading_dots = spec.bytes().take_while(|&b| b == b'.').count();
 
@@ -553,12 +549,7 @@ fn probe_python_init(root: &Path, dir: &str) -> Option<String> {
 // Rust resolution
 // ---------------------------------------------------------------------------
 
-fn resolve_rust(
-    root: &Path,
-    from_file: &str,
-    mut edge: ImportEdge,
-    out: &mut Vec<ImportEdge>,
-) {
+fn resolve_rust(root: &Path, from_file: &str, mut edge: ImportEdge, out: &mut Vec<ImportEdge>) {
     // 1. `mod x;` external module declaration.
     if let Some(mod_name) = edge.specifier.strip_prefix("mod ") {
         let mod_name = mod_name.trim();

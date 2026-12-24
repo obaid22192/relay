@@ -3,7 +3,6 @@
 //! ready checkpoint → gate run → diagnostics routed to the offending worker (`dm:<agent>`,
 //! `#gate-events`, live prompt) → worker fixes and re-checkpoints (or `rlyd` does it when the
 //! worker's turn ends) → … → green, or escalation to the Lead after `max_self_heal_attempts`.
-
 //!
 //! The loop's state is written through to the store, so that it continues after a restart.
 
@@ -12,11 +11,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rly_core::{
-    format_self_heal_prompt, load_team_blueprint, now_ms, AgentRole, AgentStatus, BusSendRequest,
-    CheckpointApiRequest, DaemonEvent, GateCandidateResult, GateDiagnostic, GateRunOutcome, Result,
-    RlyError, RuntimeAgentInfo, SelfHealPhase, SelfHealResponse, SelfHealStatus, ShadowGate,
-    StateNode, VerificationReport, VerificationState, WorkspaceStatus, CHANNEL_GATE_EVENTS,
-    DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_SELF_HEAL,
+    format_self_heal_prompt, load_team_blueprint, now_ms, AgentRole, AgentStatus, BusMessagesQuery,
+    BusSendRequest, CheckpointApiRequest, DaemonEvent, GateCandidateResult, GateDiagnostic,
+    GateRunOutcome, Result, RlyError, RuntimeAgentInfo, SelfHealPhase, SelfHealResponse,
+    SelfHealStatus, ShadowGate, StateNode, VerificationReport, VerificationState, WorkspaceStatus,
+    CHANNEL_GATE_EVENTS, DAEMON_NS_GATE_RUN, DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_SELF_HEAL,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -30,6 +29,14 @@ use crate::state::DaemonState;
 pub const SELF_HEAL_AGENT: &str = "self-heal";
 /// Tag opening every self-heal message on `#gate-events` (the gate engine posts its own).
 pub const SELF_HEAL_TAG: &str = "SELF-HEAL:";
+
+/// Key in [`DAEMON_NS_GATE_RUN`] of the ids of the states in the current gate run whose verdicts
+/// still have to be acted on.
+///
+/// The gate stores a verdict before the loop can react to it. A daemon killed in between leaves
+/// this row, which tells its successor which verdicts to act on after all (see [`restore`]). The
+/// verdicts alone would not: `rly gate run` without a daemon stores them too.
+const JOURNAL_KEY: &str = "unrouted";
 
 /// An agent that stopped reading stdin must not stall the gate.
 const PROMPT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -102,7 +109,18 @@ pub async fn run_gate(state: &Arc<DaemonState>) -> Result<GateRunOutcome> {
     let state = Arc::clone(state);
     let run = tokio::spawn(async move {
         let _serial = state.gate_run_lock.lock().await;
-        let outcome = state.blocking(|state| state.gate.run_queue()).await?;
+        let outcome = state
+            .blocking(|state| {
+                let queue = state.store.list_ready_queue()?;
+                let queue: Vec<String> = queue.into_iter().map(|node| node.id).collect();
+                write_journal(state, &queue);
+                let _running = state.begin_gate_run(queue);
+                state
+                    .gate
+                    .run_queue()
+                    .inspect_err(|_| write_journal(state, &[]))
+            })
+            .await?;
         if outcome.processed.is_empty() && state.is_shutting_down() {
             return Err(RlyError::Daemon(
                 "rlyd is shutting down; queued checkpoints stay queued for its next start"
@@ -115,7 +133,7 @@ pub async fn run_gate(state: &Arc<DaemonState>) -> Result<GateRunOutcome> {
         });
         // Counters first: the worker's reaction to a routed prompt evaluates its handoff policy.
         update_failure_counters(&state, &outcome).await;
-        post_process(&state, &outcome).await;
+        post_process(&state, &outcome.processed).await;
 
         // A run that hits an error after its first result returns early with what it has. Go on
         // with the rest; a run without any result reports the error itself.
@@ -131,9 +149,9 @@ pub async fn run_gate(state: &Arc<DaemonState>) -> Result<GateRunOutcome> {
         .map_err(|err| RlyError::Daemon(format!("gate run task failed: {err}")))?
 }
 
-async fn update_failure_counters(state: &DaemonState, outcome: &GateRunOutcome) {
+pub(crate) async fn update_failure_counters(state: &DaemonState, outcome: &GateRunOutcome) {
     let mut telemetry = state.telemetry.write().await;
-    for candidate in &outcome.processed {
+    for candidate in outcome.processed.iter().filter(|c| is_checkpoint(c)) {
         let Some(tel) = telemetry.get_mut(&candidate.agent_id) else {
             continue;
         };
@@ -148,23 +166,41 @@ async fn update_failure_counters(state: &DaemonState, outcome: &GateRunOutcome) 
     }
 }
 
-async fn post_process(state: &Arc<DaemonState>, outcome: &GateRunOutcome) {
-    for (index, candidate) in outcome.processed.iter().enumerate() {
+/// Whether the verdict is about a queued checkpoint, and so about the worker who made it. A
+/// re-verification judges what a refused promote would commit to its target branch: it moves no
+/// loop and releases no lease, and the gate engine has already reported it on `#gate-events`.
+fn is_checkpoint(candidate: &GateCandidateResult) -> bool {
+    candidate.reverify_target.is_none()
+}
+
+/// Act on the verdicts of a gate run, in their order.
+pub(crate) async fn post_process(state: &Arc<DaemonState>, processed: &[GateCandidateResult]) {
+    for (index, candidate) in processed.iter().enumerate() {
+        let later = processed[index + 1..].iter().filter(|c| is_checkpoint(c));
         match &candidate.state {
+            _ if !is_checkpoint(candidate) => {}
             VerificationState::Integrated(_) => on_integrated(state, candidate).await,
             VerificationState::Failed(report) | VerificationState::Conflict(report) => {
                 if state.config.gate.self_heal {
                     // The same run already judged a newer checkpoint of this workspace: its own
                     // result decides what the worker is prompted with.
-                    let superseded = outcome.processed[index + 1..]
-                        .iter()
+                    let superseded = later
+                        .clone()
                         .any(|later| later.workspace_id == candidate.workspace_id);
                     on_rejected(state, candidate, report, superseded).await;
                 }
             }
             VerificationState::Unverified | VerificationState::Queued => {}
         }
+        let unrouted: Vec<String> = later.map(|c| c.state_node_id.clone()).collect();
+        write_journal(state, &unrouted);
     }
+    write_journal(state, &[]);
+}
+
+fn write_journal(state: &DaemonState, unrouted: &[String]) {
+    let row = Some(unrouted).filter(|ids| !ids.is_empty());
+    save_row(state, DAEMON_NS_GATE_RUN, JOURNAL_KEY, row);
 }
 
 async fn on_integrated(state: &Arc<DaemonState>, candidate: &GateCandidateResult) {
@@ -208,6 +244,7 @@ async fn on_rejected(
     report: &VerificationReport,
     superseded: bool,
 ) {
+    pause_for_kill_test().await;
     let max_attempts = state.config.gate.max_self_heal_attempts;
     let diagnostic = GateDiagnostic::from_report(
         &candidate.state_node_id,
@@ -224,22 +261,29 @@ async fn on_rejected(
         .as_ref()
         .is_some_and(|s| s.phase == SelfHealPhase::Exhausted);
     let attempts = streak.map_or(0, |s| s.attempts).saturating_add(1);
-    // Whatever the previous prompt led to has now been judged.
-    close_prompt(state, &candidate.workspace_id, |_| true).await;
+    // Whatever the previous prompt led to has now been judged. A prompt about this very state was
+    // handed out by a daemon that was killed right after.
+    let failed_state_id = candidate.state_node_id.as_str();
+    close_prompt(state, &candidate.workspace_id, |open| {
+        open.failed_state_id != failed_state_id
+    })
+    .await;
 
-    let mut prompt_delivered = false;
+    let mut prompt_delivered = has_open_prompt(state, candidate).await;
     let phase = if attempts <= max_attempts {
         let prompt = format_self_heal_prompt(&diagnostic, attempts, max_attempts);
-        if !superseded {
+        if !superseded && !prompt_delivered {
             prompt_delivered =
                 deliver_prompt(state, &diagnostic, attempts, max_attempts, &prompt).await;
         }
-        post(
-            state,
-            &direct_channel(&candidate.agent_id),
-            Some(&candidate.state_node_id),
-            prompt,
-        );
+        if !has_direct_message(state, candidate) {
+            post(
+                state,
+                &direct_channel(&candidate.agent_id),
+                Some(&candidate.state_node_id),
+                prompt,
+            );
+        }
         post(
             state,
             CHANNEL_GATE_EVENTS,
@@ -284,6 +328,45 @@ async fn on_rejected(
     )
     .await;
 }
+
+async fn has_open_prompt(state: &DaemonState, candidate: &GateCandidateResult) -> bool {
+    let open = state.open_prompts.read().await;
+    open.get(&candidate.workspace_id)
+        .is_some_and(|prompt| prompt.failed_state_id == candidate.state_node_id)
+}
+
+/// Whether the worker already has a self-heal DM about this rejection.
+fn has_direct_message(state: &DaemonState, candidate: &GateCandidateResult) -> bool {
+    let query = BusMessagesQuery {
+        channel: Some(direct_channel(&candidate.agent_id)),
+        since_id: None,
+    };
+    let messages = bus::read_messages(state, &query).unwrap_or_else(|err| {
+        warn!(error = %err, "cannot check for an earlier self-heal message");
+        Vec::new()
+    });
+    messages.iter().any(|message| {
+        message.from_agent == SELF_HEAL_AGENT && message.state_node_id == candidate.state_node_id
+    })
+}
+
+/// Lets a test kill `rlyd` between a stored rejection and the loop's reaction to it: with
+/// [`KILL_TEST_ENV`] set, create the file it names and never go on. Not part of release builds.
+#[cfg(debug_assertions)]
+async fn pause_for_kill_test() {
+    if let Some(marker) = std::env::var_os(KILL_TEST_ENV) {
+        if let Err(err) = std::fs::write(&marker, "") {
+            warn!(error = %err, "cannot create the kill-test marker");
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(debug_assertions)]
+pub const KILL_TEST_ENV: &str = "RELAY_TEST_PAUSE_BEFORE_SELF_HEAL";
+
+#[cfg(not(debug_assertions))]
+async fn pause_for_kill_test() {}
 
 /// The loop stops prompting the worker; the Lead decides what happens next.
 async fn escalate(state: &Arc<DaemonState>, diagnostic: &GateDiagnostic, max_attempts: u32) {
@@ -431,9 +514,25 @@ pub async fn redeliver_after_handoff(state: &DaemonState, agent_id: &str) {
         .values()
         .find(|s| s.agent_id == agent_id && s.phase == SelfHealPhase::AwaitingFix)
         .cloned();
-    let Some(mut status) = open else {
-        return;
-    };
+    if let Some(status) = open {
+        redeliver(state, status).await;
+    }
+}
+
+/// Prompt an agent that has just started with the diagnostics that no process of it has seen,
+/// because it was not running when the gate rejected its checkpoint.
+pub async fn deliver_missed(state: &DaemonState, agent: &RuntimeAgentInfo) {
+    let missed = current_status(state, &agent.workspace_id)
+        .await
+        .filter(|s| s.agent_id == agent.agent_id && s.phase == SelfHealPhase::AwaitingFix)
+        .filter(|s| !s.prompt_delivered);
+    if let Some(status) = missed.filter(|_| is_live(agent)) {
+        redeliver(state, status).await;
+    }
+}
+
+async fn redeliver(state: &DaemonState, mut status: SelfHealStatus) {
+    let agent_id = status.agent_id.as_str();
     let Some(diagnostic) = &status.last_diagnostic else {
         return;
     };
@@ -495,36 +594,108 @@ async fn record(state: &DaemonState, status: SelfHealStatus) {
 
 /// Called with the lock of the in-memory map held, so rows are written in the order of changes.
 /// A failing store costs the loop its memory across a restart, not the loop itself.
-fn save_row<T: Serialize>(
+fn save_row<T: Serialize + ?Sized>(
     state: &DaemonState,
     namespace: &str,
-    workspace_id: &str,
+    key: &str,
     row: Option<&T>,
 ) {
     let saved = match row {
         Some(row) => serde_json::to_string(row)
             .map_err(RlyError::from)
-            .and_then(|json| state.store.put_daemon_state(namespace, workspace_id, &json)),
+            .and_then(|json| state.store.put_daemon_state(namespace, key, &json)),
         None => state
             .store
-            .delete_daemon_state(namespace, Some(workspace_id))
+            .delete_daemon_state(namespace, Some(key))
             .map(|_| ()),
     };
     if let Err(err) = saved {
-        warn!(workspace_id, namespace, error = %err, "failed to save self-heal state");
+        warn!(key, namespace, error = %err, "failed to save self-heal state");
     }
 }
 
-/// Continue the loops of previous daemons. Must run before anything can change their state.
+/// Continue the loops of previous daemons, and act on the verdicts that a killed one left
+/// unanswered. Must run before anything can change their state.
 pub async fn restore(state: &Arc<DaemonState>) -> Result<()> {
-    if !state.config.gate.self_heal {
+    let unrouted = state.blocking(unrouted_verdicts).await?;
+    if state.config.gate.self_heal {
+        restore_loops(state, &unrouted).await?;
+    }
+    if unrouted.is_empty() {
         return Ok(());
     }
+    warn!(
+        verdicts = unrouted.len(),
+        "the previous daemon died during a gate run; acting on its verdicts now"
+    );
+    let mut processed = Vec::with_capacity(unrouted.len());
+    for node in unrouted {
+        let status = current_status(state, &node.workspace_id).await;
+        // Killed after the loop was saved, right before the journal was.
+        if status.is_some_and(|s| s.last_failed_state_id.as_ref() == Some(&node.id)) {
+            continue;
+        }
+        processed.push(GateCandidateResult {
+            state_node_id: node.id,
+            workspace_id: node.workspace_id,
+            agent_id: node.agent_id,
+            state: node.verification,
+            shadow_tree_sha: None,
+            reverify_target: None,
+        });
+    }
+    post_process(state, &processed).await;
+    Ok(())
+}
+
+/// The journaled states that have been judged, in the order of their verdicts.
+fn unrouted_verdicts(state: &DaemonState) -> Result<Vec<StateNode>> {
+    let mut journaled: Vec<String> = Vec::new();
+    for (key, json) in state.store.list_daemon_state(DAEMON_NS_GATE_RUN)? {
+        match serde_json::from_str::<Vec<String>>(&json) {
+            Ok(ids) => journaled.extend(ids),
+            Err(err) => warn!(key, error = %err, "unreadable gate run journal"),
+        }
+    }
+    let mut nodes = Vec::new();
+    for id in &journaled {
+        let Some(node) = state.store.get_state_node(id)? else {
+            continue;
+        };
+        // The others are still queued, for the next run to judge.
+        if !node.verification.is_pending_gate()
+            && is_active(state, &node.workspace_id)?
+            && !is_settled(state, &node, &journaled)?
+        {
+            nodes.push(node);
+        }
+    }
+    if nodes.is_empty() {
+        write_journal(state, &[]);
+    }
+    Ok(nodes)
+}
+
+/// Whether a later checkpoint of the workspace has passed a gate run without a daemon since.
+fn is_settled(state: &DaemonState, node: &StateNode, journaled: &[String]) -> Result<bool> {
+    let nodes = state.store.list_state_nodes(Some(&node.workspace_id))?;
+    let mut later = nodes.iter().skip_while(|n| n.id != node.id).skip(1);
+    Ok(later.any(|n| n.verification.is_integrated() && !journaled.contains(&n.id)))
+}
+
+fn is_active(state: &DaemonState, workspace_id: &str) -> Result<bool> {
+    let workspace = state.store.get_workspace(workspace_id)?;
+    Ok(workspace.is_some_and(|ws| ws.status != WorkspaceStatus::Archived))
+}
+
+/// Load the loops as they were before the `unrouted` verdicts.
+async fn restore_loops(state: &Arc<DaemonState>, unrouted: &[StateNode]) -> Result<()> {
+    let unrouted: Vec<String> = unrouted.iter().map(|node| node.id.clone()).collect();
     let (statuses, prompts) = state
-        .blocking(|state| {
+        .blocking(move |state| {
             let statuses = load_rows(state, DAEMON_NS_SELF_HEAL, |id, s: &mut SelfHealStatus| {
                 let failed = s.last_failed_state_id.clone().unwrap_or_default();
-                let Some(failure) = latest_failure(state, id, &failed)? else {
+                let Some(failure) = latest_failure(state, id, &failed, &unrouted)? else {
                     return Ok(false);
                 };
                 if failure.id != failed {
@@ -534,7 +705,8 @@ pub async fn restore(state: &Arc<DaemonState>) -> Result<()> {
                 Ok(s.workspace_id == id)
             })?;
             let prompts = load_rows(state, DAEMON_NS_OPEN_PROMPTS, |id, p: &mut OpenPrompt| {
-                let Some(failure) = latest_failure(state, id, &p.failed_state_id)? else {
+                let failure = latest_failure(state, id, &p.failed_state_id, &unrouted)?;
+                let Some(failure) = failure else {
                     return Ok(false);
                 };
                 p.failed_state_id = failure.id;
@@ -585,20 +757,22 @@ fn load_rows<T: DeserializeOwned>(
 ///
 /// The gate may have run without a daemon since (`rly gate run`): a later rejection takes over,
 /// and `None` means that there is nothing left to fix (integrated, or the workspace is gone).
+/// Later verdicts among `unrouted` do not count yet.
 fn latest_failure(
     state: &DaemonState,
     workspace_id: &str,
     failed_state_id: &str,
+    unrouted: &[String],
 ) -> Result<Option<StateNode>> {
-    let workspace = state.store.get_workspace(workspace_id)?;
-    if workspace.is_none_or(|ws| ws.status == WorkspaceStatus::Archived) {
+    if !is_active(state, workspace_id)? {
         return Ok(None);
     }
     let mut nodes = state.store.list_state_nodes(Some(workspace_id))?;
     let Some(start) = nodes.iter().position(|n| n.id == failed_state_id) else {
         return Ok(None);
     };
-    let since = nodes.split_off(start);
+    let mut since = nodes.split_off(start);
+    since.retain(|n| n.id == failed_state_id || !unrouted.contains(&n.id));
     if since.iter().any(|n| n.verification.is_integrated()) {
         return Ok(None);
     }

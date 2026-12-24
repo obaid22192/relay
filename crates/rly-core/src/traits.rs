@@ -26,6 +26,12 @@ pub const DAEMON_NS_SELF_HEAL: &str = "self_heal";
 pub const DAEMON_NS_OPEN_PROMPTS: &str = "open_prompts";
 /// `daemon_state` namespace: key = `<workspace_id>\n<file_path>`, value = release marker.
 pub const DAEMON_NS_RELEASED_FILES: &str = "released_files";
+/// `daemon_state` namespace: key = agent id, value = the persisted `AgentTelemetry` JSON
+/// (billing totals, cost and counters that continue across a daemon restart).
+pub const DAEMON_NS_TELEMETRY: &str = "agent_telemetry";
+/// `daemon_state` namespace: the journal of the gate run in progress (ids of the states
+/// queued before the run), so verdicts not yet acted on are picked up at the next start.
+pub const DAEMON_NS_GATE_RUN: &str = "gate_run";
 pub const NODES_REF_PREFIX: &str = "refs/relay/nodes/";
 
 /// Transactional SQLite WAL metadata & DAG store (`.relay/relay.db`).
@@ -120,6 +126,24 @@ pub trait GitPlumbing: Send + Sync {
 
     fn resolve_ref(&self, ref_name: &str) -> Result<Option<String>>;
     fn update_ref(&self, ref_name: &str, object_sha: &str) -> Result<()>;
+    /// Compare-and-swap ref update: point `ref_name` at `new_sha` only if it currently
+    /// resolves to `expected_old` (`None` = the ref must not exist yet). Returns `Ok(false)`
+    /// and changes nothing when the ref holds another value.
+    ///
+    /// The default implementation is a non-atomic check-then-write for in-memory test
+    /// doubles; `GitCliPlumbing` lets Git do the comparison under its ref lock.
+    fn update_ref_if(
+        &self,
+        ref_name: &str,
+        new_sha: &str,
+        expected_old: Option<&str>,
+    ) -> Result<bool> {
+        if self.resolve_ref(ref_name)?.as_deref() != expected_old {
+            return Ok(false);
+        }
+        self.update_ref(ref_name, new_sha)?;
+        Ok(true)
+    }
     fn delete_ref(&self, ref_name: &str) -> Result<()>;
     fn list_tracked_files(&self, tree_sha: &str) -> Result<Vec<String>>;
 
@@ -162,6 +186,17 @@ pub trait GitPlumbing: Send + Sync {
     /// Sync the canonical repository index & working tree to `tree_sha` after promoting
     /// onto the currently checked-out branch.
     fn sync_head_worktree(&self, tree_sha: &str) -> Result<()>;
+
+    /// Move the canonical index and working tree from `old_tree` (what the checked-out branch
+    /// held before a promote) to `new_tree`, like a fast-forward: files that do not differ
+    /// between the two trees are left alone, local edits included. If a file that does differ
+    /// was changed in the working tree or the index in the meantime, this fails and changes
+    /// nothing, instead of overwriting the edit as [`GitPlumbing::sync_head_worktree`] would.
+    ///
+    /// The default implementation falls back to `sync_head_worktree` for test doubles.
+    fn sync_head_worktree_from(&self, _old_tree: &str, new_tree: &str) -> Result<()> {
+        self.sync_head_worktree(new_tree)
+    }
 }
 
 /// Cross-platform workspace materializer & isolation guard driver.

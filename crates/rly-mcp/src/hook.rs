@@ -378,7 +378,8 @@ mod tests {
 
     #[test]
     fn parses_claude_and_antigravity_hook_stdin_json() {
-        let claude = r#"{"tool_name":"Edit","tool_input":{"file_path":"crates/rly-cli/src/main.rs"}}"#;
+        let claude =
+            r#"{"tool_name":"Edit","tool_input":{"file_path":"crates/rly-cli/src/main.rs"}}"#;
         let parsed = parse_hook_stdin_json(claude);
         assert_eq!(parsed.tool_name.as_deref(), Some("Edit"));
         assert_eq!(
@@ -386,7 +387,8 @@ mod tests {
             Some("crates/rly-cli/src/main.rs")
         );
 
-        let agy = r#"{"agent_id":"worker-2","toolName":"write_file","arguments":{"path":"src/lib.rs"}}"#;
+        let agy =
+            r#"{"agent_id":"worker-2","toolName":"write_file","arguments":{"path":"src/lib.rs"}}"#;
         let parsed2 = parse_hook_stdin_json(agy);
         assert_eq!(parsed2.agent_id.as_deref(), Some("worker-2"));
         assert_eq!(parsed2.tool_name.as_deref(), Some("write_file"));
@@ -394,7 +396,10 @@ mod tests {
 
         // Invalid or empty stdin never panics.
         assert_eq!(parse_hook_stdin_json(""), HookStdinPayload::default());
-        assert_eq!(parse_hook_stdin_json("not json"), HookStdinPayload::default());
+        assert_eq!(
+            parse_hook_stdin_json("not json"),
+            HookStdinPayload::default()
+        );
     }
 
     #[test]
@@ -475,7 +480,10 @@ mod tests {
         let out = &claude["hookSpecificOutput"];
         assert_eq!(out["additionalContext"], "Pinned #team-decisions");
         assert!(out.get("permissionDecision").is_none());
-        assert_eq!(agy_pre_edit_output(&resp, &HookStdinPayload::default()), None);
+        assert_eq!(
+            agy_pre_edit_output(&resp, &HookStdinPayload::default()),
+            None
+        );
     }
 
     #[test]
@@ -532,7 +540,10 @@ mod tests {
             tool_result: None,
             ..post
         };
-        assert_eq!(agy_pre_edit_output(&collision_response(true), &unknown), None);
+        assert_eq!(
+            agy_pre_edit_output(&collision_response(true), &unknown),
+            None
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 rly-core.workspace = true
+rly-runtime.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

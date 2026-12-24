@@ -24,11 +24,12 @@ chrono.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
+tokio-tungstenite.workspace = true
+ratatui.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 walkdir.workspace = true
-tokio-tungstenite.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 junction.workspace = true

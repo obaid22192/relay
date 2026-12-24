@@ -995,6 +995,7 @@ async fn failed_gate_prompts_worker_until_healed() {
 
 fn team_spec(name: &str, role: AgentRole) -> TeamAgentSpec {
     TeamAgentSpec {
+        permission_mode: None,
         name: name.to_string(),
         role,
         cli: "claude".to_string(),

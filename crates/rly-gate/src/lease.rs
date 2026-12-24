@@ -40,7 +40,10 @@ impl SoftLeaseEngine {
     /// Symbols of `current` that were added or whose `content_hash` differs from `base`, plus
     /// symbols of `base` that were removed (returned with their base definition).
     /// With `base = None` every symbol of `current` counts as changed.
-    pub fn changed_symbols(base: Option<&FileIndex>, current: Option<&FileIndex>) -> Vec<SymbolDef> {
+    pub fn changed_symbols(
+        base: Option<&FileIndex>,
+        current: Option<&FileIndex>,
+    ) -> Vec<SymbolDef> {
         match (base, current) {
             (None, None) => Vec::new(),
             (None, Some(cur)) => dedup_symbols_by_name(&cur.symbols),
@@ -196,8 +199,8 @@ impl SoftLeaseEngine {
         symbols: &[String],
     ) -> Result<Vec<LeaseCollision>> {
         let raw_target = normalize_rel_path(rel_path);
-        let target_file =
-            crate::indexer::canonicalize_existing_rel(editor_root, &raw_target).unwrap_or(raw_target);
+        let target_file = crate::indexer::canonicalize_existing_rel(editor_root, &raw_target)
+            .unwrap_or(raw_target);
         let all_leases = self.store.list_semantic_leases()?;
         let other_leases: Vec<SemanticLease> = all_leases
             .into_iter()
@@ -263,7 +266,9 @@ impl SoftLeaseEngine {
                         continue;
                     }
                     let lease_file = normalize_rel_path(&lease.file_path);
-                    if resolved_norm.iter().any(|rf| same_rel_path(rf, &lease_file))
+                    if resolved_norm
+                        .iter()
+                        .any(|rf| same_rel_path(rf, &lease_file))
                         && import_edge_matches_lease(edge, lease)
                         && seen_lease_ids.insert(lease.id.clone())
                     {

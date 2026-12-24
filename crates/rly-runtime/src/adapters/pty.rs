@@ -4,7 +4,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child as PtyChild, CommandBuilder, MasterPty, PtySize};
-use rly_core::{AdapterMode, AgentAdapter, CommandSpec, Result, RlyError, SpawnConfig, StreamEvent};
+use rly_core::{
+    AdapterMode, AgentAdapter, CommandSpec, Result, RlyError, SpawnConfig, StreamEvent,
+};
 
 #[derive(Debug, Default, Clone)]
 pub struct GenericPtyAdapter;
@@ -129,10 +131,12 @@ impl PtySession {
             cmd.env(k, v);
         }
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|err| RlyError::Runtime(format!("failed to spawn PTY command `{}`: {err}", spec.program)))?;
+        let child = pair.slave.spawn_command(cmd).map_err(|err| {
+            RlyError::Runtime(format!(
+                "failed to spawn PTY command `{}`: {err}",
+                spec.program
+            ))
+        })?;
         let pid = child.process_id();
 
         // Drop the slave handle so EOF is observed cleanly when the child exits.
@@ -180,7 +184,9 @@ impl PtySession {
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         let Some(master) = self.master.as_ref() else {
-            return Err(RlyError::Runtime("PTY session already terminated".to_string()));
+            return Err(RlyError::Runtime(
+                "PTY session already terminated".to_string(),
+            ));
         };
         master
             .resize(PtySize {
@@ -194,7 +200,9 @@ impl PtySession {
 
     pub fn write_input(&mut self, data: &[u8]) -> Result<()> {
         let Some(writer) = self.writer.as_mut() else {
-            return Err(RlyError::Runtime("PTY session writer is closed".to_string()));
+            return Err(RlyError::Runtime(
+                "PTY session writer is closed".to_string(),
+            ));
         };
         writer.write_all(data)?;
         writer.flush()?;

@@ -230,7 +230,10 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
     // `main` then moves on, outside Relay. That must not drop the promoted work from shadow-main.
     write_file_utf8(&repo.root.join("NOTES.md"), "unrelated work on main\n");
     run_git_ok(&repo.root, &["add", "NOTES.md"]);
-    run_git_ok(&repo.root, &["commit", "-m", "docs: unrelated commit on main"]);
+    run_git_ok(
+        &repo.root,
+        &["commit", "-m", "docs: unrelated commit on main"],
+    );
 
     // 3. Edit the SAME line of src/checkout.rs in the same workspace and checkpoint ready.
     //    Regression: previously, after promoting everything to a non-checked-out branch, the

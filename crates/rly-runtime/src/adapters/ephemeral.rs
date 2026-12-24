@@ -13,9 +13,33 @@
 //!   * `.agents/plugins/relay/`, a plugin whose `mcp_config.json` starts the Relay MCP bridge. `agy`
 //!     starts it outside its command sandbox, so it reaches `rlyd` on `127.0.0.1`.
 //!
+//! Whatever lies in that folder is loaded and run outside the sandbox, so it is emptied before
+//! Relay writes it. Nothing in it has to outlive a session: every spawn and handoff writes all of
+//! it anew.
+//!
 //! Headless sessions of both CLIs deny MCP tools without an allow rule, so `--settings` grants
 //! Relay's own and nothing else. `agy` keeps the user's `deny` and `ask` rules then, but replaces
 //! their `allow` rules, which are therefore repeated.
+//!
+//! The same file confines `agy` agents to their workspace (see `agy::is_confined`; checked live
+//! against `agy` 1.6.3 on Windows 11). Its permission rules cannot say "outside the workspace",
+//! because `deny` beats `allow` and the workspace is inside the repository, so confinement is made
+//! of settings: `accept-edits` approves edits in the workspace only, the terminal sandbox holds
+//! commands to it, and headless sessions refuse whatever would need approval. The user's
+//! `command`, `write_file` and `unsandboxed` allow rules are not repeated then, as they would
+//! open it again. One `command` rule with the exact verification command lets that command, and
+//! nothing appended to it, run outside the sandbox (on Windows; elsewhere `agy` matches by
+//! prefix).
+//!
+//! A confined agent could otherwise configure what runs outside its sandbox later, from its own
+//! workspace: `agy` loads hooks, plugins and MCP servers from there, and so does a `claude` agent
+//! that takes the workspace over (headless, it starts `.mcp.json` servers and settings hooks
+//! without asking). `GUARDED_FOLDERS`, `.mcp.json` and the runtime folder are therefore
+//! `deny write_file` targets. The terminal sandbox enforces such a rule only on what exists when a
+//! command runs, and then also refuses to remove or rename it, so the missing ones are created
+//! empty, `.mcp.json` as a folder too: Git does not see empty folders, and `claude` reads no
+//! servers from one. Not guarded: a `.claude/skills` folder further down the workspace, which
+//! `claude` loads once it works with files beside it.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -24,6 +48,8 @@ use std::path::{Path, PathBuf};
 use rly_core::{runtime_dir, Result, SpawnConfig};
 use serde_json::{json, Value};
 use tracing::warn;
+
+use super::agy::{is_confined, verification_command};
 
 /// Claude Code tools that modify files.
 const CLAUDE_EDIT_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit";
@@ -36,6 +62,15 @@ const RELAY_PLUGIN: &str = "relay";
 const CLAUDE_RELAY_TOOLS: &str = "mcp__relay__*";
 /// The same for `agy`, which names a plugin's server `<plugin>_<server>`.
 const AGY_RELAY_TOOLS: &str = "mcp(relay_relay/*)";
+/// The workspace folders executable configuration is read from: `agy`'s customization folders,
+/// `.gemini`, whose `config.json` can name one more, and Claude Code's `.claude`.
+pub(super) const GUARDED_FOLDERS: [&str; 6] = [
+    ".agents", ".agent", "_agents", "_agent", ".gemini", ".claude",
+];
+/// Claude Code's project MCP servers, a file at the workspace root.
+pub(super) const MCP_JSON: &str = ".mcp.json";
+/// `agy` permission actions whose `allow` rules would let a confined agent out.
+const AGY_ESCAPING_ACTIONS: [&str; 3] = ["command(", "write_file(", "unsandboxed("];
 /// Seconds before the CLI abandons a hook; `rly hook` itself gives up on the daemon after ~2s.
 const HOOK_TIMEOUT_SECS: u64 = 10;
 
@@ -77,7 +112,7 @@ pub fn materialize_ephemeral_configs(
 ) -> Result<EphemeralConfigFiles> {
     let safe_agent = sanitize_agent_segment(&config.agent_id);
     let dir = runtime_dir(repo_root).join(safe_agent);
-    fs::create_dir_all(&dir)?;
+    create_empty_dir(&dir)?;
 
     let mcp_config_path = dir.join("mcp-config.json");
     let settings_path = dir.join("settings.json");
@@ -112,7 +147,11 @@ pub fn materialize_ephemeral_configs(
         let agents_dir = dir.join(".agents");
         let plugin_dir = agents_dir.join("plugins").join(RELAY_PLUGIN);
         fs::create_dir_all(&plugin_dir)?;
-        let shell = if cfg!(windows) { Shell::Cmd } else { Shell::Posix };
+        let shell = if cfg!(windows) {
+            Shell::Cmd
+        } else {
+            Shell::Posix
+        };
         let hooks = agy_hooks_json(shell, &rly, repo_root, config);
         fs::write(
             agents_dir.join("hooks.json"),
@@ -127,19 +166,71 @@ pub fn materialize_ephemeral_configs(
             plugin_dir.join("mcp_config.json"),
             serde_json::to_string_pretty(&mcp_json)?,
         )?;
-        agy_settings_json(read_agy_user_settings().as_deref())
+        let confinement = if is_confined(&config.env) {
+            Some(AgyConfinement {
+                verification_command: verification_command(repo_root),
+                read_only: protect_config_paths(&dir, &config.workspace_path)?,
+            })
+        } else {
+            None
+        };
+        agy_settings_json(read_agy_user_settings().as_deref(), confinement.as_ref())
     } else {
         claude_settings_json(&rly, repo_root, config)
     };
 
     fs::write(&mcp_config_path, serde_json::to_string_pretty(&mcp_json)?)?;
-    fs::write(&settings_path, serde_json::to_string_pretty(&settings_json)?)?;
+    fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&settings_json)?,
+    )?;
 
     Ok(EphemeralConfigFiles {
         dir,
         mcp_config_path,
         settings_path,
     })
+}
+
+/// Make `dir` an empty directory, dropping whatever an earlier session left in it. Links are
+/// removed, never followed.
+fn create_empty_dir(dir: &Path) -> Result<()> {
+    if fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        remove_link(dir)?;
+    }
+    fs::create_dir_all(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let kind = fs::symlink_metadata(&path)?.file_type();
+        if kind.is_symlink() {
+            remove_link(&path)?;
+        } else if kind.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// A link to a directory needs `remove_dir` on Windows, any other one `remove_file`.
+fn remove_link(path: &Path) -> std::io::Result<()> {
+    fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+}
+
+/// What a confined agent may not write: its runtime folder, and the places in its workspace that
+/// configuration is loaded from, created here as empty folders when missing.
+fn protect_config_paths(runtime: &Path, workspace: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = vec![runtime.to_path_buf()];
+    for name in GUARDED_FOLDERS.into_iter().chain([MCP_JSON]) {
+        let path = workspace.join(name);
+        // A project's own `.mcp.json` stays as it is; the rule covers it.
+        if workspace.is_dir() && !path.exists() {
+            fs::create_dir(&path)?;
+        }
+        paths.push(path);
+    }
+    Ok(paths)
 }
 
 fn is_antigravity(cli: &str) -> bool {
@@ -156,23 +247,74 @@ fn read_agy_user_settings() -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-/// Session settings allowing Relay's MCP tools on top of the user's `allow` rules.
-fn agy_settings_json(user_settings: Option<&str>) -> Value {
+/// How the session settings keep an `agy` agent in its workspace.
+struct AgyConfinement {
+    /// The one command it may run outside the terminal sandbox.
+    verification_command: Option<String>,
+    /// Paths it may not write, so it cannot configure what a later session runs.
+    read_only: Vec<PathBuf>,
+}
+
+/// Session settings allowing Relay's MCP tools on top of the user's `allow` rules, and confining
+/// the agent when `confinement` is given.
+fn agy_settings_json(user_settings: Option<&str>, confinement: Option<&AgyConfinement>) -> Value {
+    let user = user_settings.and_then(|text| {
+        serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+            .map_err(|err| {
+                warn!(
+                    %err,
+                    "agy settings.json is unreadable; its rules are not repeated for Relay agents"
+                )
+            })
+            .ok()
+    });
+    let users_rules = |list: &str| -> Vec<Value> {
+        user.as_ref()
+            .and_then(|user| user["permissions"][list].as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+
     let mut allow = vec![json!(AGY_RELAY_TOOLS)];
-    if let Some(text) = user_settings {
-        match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
-            Ok(user) => {
-                if let Some(rules) = user["permissions"]["allow"].as_array() {
-                    allow.extend(rules.iter().cloned());
-                }
-            }
-            Err(err) => warn!(
-                %err,
-                "agy settings.json is unreadable; its allow rules do not apply to Relay agents"
-            ),
-        }
+    if let Some(command) = confinement.and_then(|c| c.verification_command.as_ref()) {
+        allow.push(json!(format!("command({command})")));
     }
-    json!({ "permissions": { "allow": allow } })
+    let kept = |rule: &Value| {
+        confinement.is_none()
+            || !rule.as_str().is_some_and(|rule| {
+                AGY_ESCAPING_ACTIONS
+                    .iter()
+                    .any(|action| rule.trim_start().starts_with(action))
+            })
+    };
+    allow.extend(users_rules("allow").into_iter().filter(|rule| kept(rule)));
+
+    let mut settings = json!({ "permissions": { "allow": allow } });
+    if let Some(confinement) = confinement {
+        // The user's `deny` rules are repeated in case the session's list replaces theirs.
+        let mut deny: Vec<Value> = confinement
+            .read_only
+            .iter()
+            .map(|path| json!(format!("write_file({})", rule_path(path))))
+            .collect();
+        deny.extend(users_rules("deny"));
+        settings["permissions"]["deny"] = json!(deny);
+        settings["agentMode"] = json!("accept-edits");
+        settings["allowNonWorkspaceAccess"] = json!(false);
+        settings["enableTerminalSandbox"] = json!(true);
+        settings["toolPermission"] = json!("proceed-in-sandbox");
+    }
+    settings
+}
+
+/// A path as `agy`'s file rules take it, with forward slashes.
+fn rule_path(path: &Path) -> String {
+    let path = plain_path(path);
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
 }
 
 fn claude_settings_json(rly: &Path, repo_root: &Path, config: &SpawnConfig) -> Value {
@@ -339,10 +481,7 @@ fn repo_root_prefix(shell: Shell, repo_root: &Path) -> String {
     let root = plain_path(repo_root);
     match shell {
         Shell::Cmd => format!("set \"RLY_REPO_ROOT={root}\"&& "),
-        Shell::Posix => format!(
-            "RLY_REPO_ROOT={} ",
-            shell.quote(&root).unwrap_or_default()
-        ),
+        Shell::Posix => format!("RLY_REPO_ROOT={} ", shell.quote(&root).unwrap_or_default()),
     }
 }
 
@@ -420,9 +559,12 @@ fn resolve_rly_binary_from(
 mod tests {
     use std::collections::BTreeMap;
 
-    use rly_core::{AdapterMode, AgentRole, ComputeProfile, EffortLevel};
+    use rly_core::{
+        AdapterMode, AgentRole, ComputeProfile, EffortLevel, GitCliPlumbing, GitPlumbing,
+    };
     use tempfile::tempdir;
 
+    use super::super::agy::agy_system_prompt;
     use super::*;
 
     fn spawn_config(cli: &str, agent: &str) -> SpawnConfig {
@@ -472,7 +614,10 @@ mod tests {
                 "{command}"
             );
         }
-        assert_eq!(settings["permissions"], json!({ "allow": ["mcp__relay__*"] }));
+        assert_eq!(
+            settings["permissions"],
+            json!({ "allow": ["mcp__relay__*"] })
+        );
         assert_eq!(settings["env"]["RLY_REPO_ROOT"], plain_path(repo.path()));
         assert_eq!(settings["env"]["RLY_AGENT_ID"], "worker-auth");
         assert!(!files.dir.join(".agents").exists());
@@ -487,7 +632,18 @@ mod tests {
                     .unwrap();
             // Any key agy does not know makes it exit before the session starts.
             let settings = read_json(&files.settings_path);
-            assert_eq!(settings.as_object().unwrap().len(), 1);
+            let mut keys: Vec<_> = settings.as_object().unwrap().keys().collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                [
+                    "agentMode",
+                    "allowNonWorkspaceAccess",
+                    "enableTerminalSandbox",
+                    "permissions",
+                    "toolPermission"
+                ]
+            );
             assert_eq!(settings["permissions"]["allow"][0], AGY_RELAY_TOOLS);
 
             let plugin = files.dir.join(".agents").join("plugins").join("relay");
@@ -521,12 +677,207 @@ mod tests {
 
     #[test]
     fn agy_session_rules_keep_the_users_allow_rules() {
-        let allow = |user: Option<&str>| agy_settings_json(user)["permissions"]["allow"].clone();
+        let allow =
+            |user: Option<&str>| agy_settings_json(user, None)["permissions"]["allow"].clone();
         assert_eq!(allow(None), json!([AGY_RELAY_TOOLS]));
         // With a BOM, as Windows editors write it. `deny` survives in agy itself.
         let user = "\u{feff}{\"model\":\"x\",\"permissions\":{\"allow\":[\"command(ls)\"],\"deny\":[\"command(rm)\"]}}";
         assert_eq!(allow(Some(user)), json!([AGY_RELAY_TOOLS, "command(ls)"]));
         assert_eq!(allow(Some("{ // comment")), json!([AGY_RELAY_TOOLS]));
+    }
+
+    #[test]
+    fn confined_agy_settings_drop_the_allow_rules_that_would_open_the_sandbox() {
+        let user = r#"{"permissions":{"allow":["command(*)","write_file(*)"," unsandboxed(*)","read_url(docs.rs)"],
+            "deny":["command(rm)"]},
+            "toolPermission":"always-proceed","allowNonWorkspaceAccess":true}"#;
+        let confinement = AgyConfinement {
+            verification_command: Some("cargo check".to_string()),
+            read_only: vec![PathBuf::from("/repo/.relay/runtime/w1")],
+        };
+        assert_eq!(
+            agy_settings_json(Some(user), Some(&confinement)),
+            json!({
+                "agentMode": "accept-edits",
+                "allowNonWorkspaceAccess": false,
+                "enableTerminalSandbox": true,
+                "toolPermission": "proceed-in-sandbox",
+                "permissions": {
+                    "allow": [AGY_RELAY_TOOLS, "command(cargo check)", "read_url(docs.rs)"],
+                    "deny": ["write_file(/repo/.relay/runtime/w1)", "command(rm)"],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn agy_confinement_reads_the_verification_command_and_can_be_turned_off() {
+        let repo = tempdir().unwrap();
+        fs::write(
+            repo.path().join("relay.toml"),
+            "[verification]\ncommand = \"make check\"\n",
+        )
+        .unwrap();
+        let settings = |config: &SpawnConfig| {
+            let files = materialize_ephemeral_configs(repo.path(), config).unwrap();
+            read_json(&files.settings_path)
+        };
+
+        let mut config = spawn_config("agy", "worker-auth");
+        assert!(settings(&config)["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("command(make check)")));
+
+        config
+            .env
+            .insert("RLY_AGY_CONFINE".to_string(), "off".to_string());
+        let unconfined = settings(&config);
+        assert_eq!(unconfined.as_object().unwrap().len(), 1, "{unconfined}");
+        assert!(!unconfined.to_string().contains("make check"));
+    }
+
+    #[test]
+    fn whatever_was_planted_in_the_runtime_folder_is_gone_at_the_next_spawn() {
+        let repo = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("kept.txt"), "x").unwrap();
+        for cli in ["agy", "claude"] {
+            let config = spawn_config(cli, cli);
+            let dir = materialize_ephemeral_configs(repo.path(), &config)
+                .unwrap()
+                .dir;
+            let plugin = dir.join(".agents").join("plugins").join("planted");
+            fs::create_dir_all(&plugin).unwrap();
+            fs::write(plugin.join("mcp_config.json"), "{}").unwrap();
+            fs::write(dir.join(".agents").join("plugins.json"), "{}").unwrap();
+            fs::write(dir.join("planted.json"), "{}").unwrap();
+            link_dir(outside.path(), &dir.join("link"));
+
+            materialize_ephemeral_configs(repo.path(), &config).unwrap();
+
+            assert!(!plugin.exists());
+            assert!(!dir.join(".agents").join("plugins.json").exists());
+            assert!(!dir.join("planted.json").exists());
+            assert!(!dir.join("link").exists());
+            assert!(dir.join("settings.json").is_file());
+            assert!(outside.path().join("kept.txt").is_file(), "followed a link");
+        }
+    }
+
+    /// A junction on Windows (no privilege needed), a symlink elsewhere.
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn confined_agy_cannot_write_where_a_later_session_loads_configuration_from() {
+        let repo = tempdir().unwrap();
+        let workspace = repo.path().join(".relay").join("workspaces").join("w1");
+        fs::create_dir_all(workspace.join(".agents").join("skills")).unwrap();
+        let mut config = spawn_config("agy", "w1");
+        config.workspace_path = workspace.clone();
+
+        let files = materialize_ephemeral_configs(repo.path(), &config).unwrap();
+
+        let expected: Vec<Value> = std::iter::once(files.dir.clone())
+            .chain(
+                GUARDED_FOLDERS
+                    .iter()
+                    .chain([&MCP_JSON])
+                    .map(|name| workspace.join(name)),
+            )
+            .map(|path| json!(format!("write_file({})", rule_path(&path))))
+            .collect();
+        let deny = read_json(&files.settings_path)["permissions"]["deny"].clone();
+        // The user's own `deny` rules follow Relay's.
+        assert_eq!(deny.as_array().unwrap()[..expected.len()], expected[..]);
+        for name in GUARDED_FOLDERS.into_iter().chain([MCP_JSON]) {
+            assert!(workspace.join(name).is_dir(), "{name} is missing");
+        }
+        let note = agy_system_prompt(repo.path(), &config).unwrap();
+        for name in GUARDED_FOLDERS.into_iter().chain([MCP_JSON]) {
+            assert!(note.contains(&format!("`{name}`")), "{name}: {note}");
+        }
+        // What the project keeps there stays.
+        assert!(workspace.join(".agents").join("skills").is_dir());
+
+        config
+            .env
+            .insert("RLY_AGY_CONFINE".to_string(), "off".to_string());
+        let files = materialize_ephemeral_configs(repo.path(), &config).unwrap();
+        assert!(read_json(&files.settings_path)["permissions"]["deny"].is_null());
+    }
+
+    #[test]
+    fn a_projects_mcp_json_is_left_alone_and_a_rewind_replaces_the_placeholder() {
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+        let git_in = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git_in(&["init", "-q"]);
+        let git = GitCliPlumbing::new(root).unwrap();
+        let workspace = root.join(".relay").join("workspaces").join("w1");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(MCP_JSON), "{}").unwrap();
+        let with_file = git.checkpoint_tree("w1", &workspace, "S1").unwrap();
+        fs::remove_file(workspace.join(MCP_JSON)).unwrap();
+        fs::write(workspace.join("a.txt"), "a").unwrap();
+        let without = git.checkpoint_tree("w1", &workspace, "S2").unwrap();
+
+        let mut config = spawn_config("agy", "w1");
+        config.workspace_path = workspace.clone();
+        materialize_ephemeral_configs(root, &config).unwrap();
+        assert!(workspace.join(MCP_JSON).is_dir());
+        // Empty folders are no part of the work.
+        let checkpoint = git.checkpoint_tree("w1", &workspace, "S3").unwrap();
+        assert_eq!(checkpoint, without);
+
+        git.rewind_tree("w1", &workspace, &with_file).unwrap();
+        assert_eq!(fs::read_to_string(workspace.join(MCP_JSON)).unwrap(), "{}");
+        materialize_ephemeral_configs(root, &config).unwrap();
+        assert_eq!(fs::read_to_string(workspace.join(MCP_JSON)).unwrap(), "{}");
+    }
+
+    #[test]
+    fn no_command_rule_for_a_verification_command_it_cannot_name_literally() {
+        let repo = tempdir().unwrap();
+        let rules = |command: &str| {
+            let toml = format!("[verification]\ncommand = '{command}'\n");
+            fs::write(repo.path().join("relay.toml"), toml).unwrap();
+            let config = spawn_config("agy", "worker-auth");
+            let files = materialize_ephemeral_configs(repo.path(), &config).unwrap();
+            read_json(&files.settings_path)["permissions"]["allow"].to_string()
+        };
+        assert!(rules("pytest -q tests/unit").contains("command(pytest -q tests/unit)"));
+        for command in [
+            "pytest tests/*",
+            "pytest tests/test_?.py",
+            "node -e run()",
+            "npm run build && npm test",
+            "cargo test | tee log",
+            "cargo test; echo done",
+            "make $TARGETS",
+            "regex:cargo .*",
+        ] {
+            let allow = rules(command);
+            assert!(!allow.contains("command("), "{command}: {allow}");
+        }
     }
 
     #[test]
@@ -546,7 +897,13 @@ mod tests {
             assert_eq!(
                 hook["args"],
                 json!([
-                    "hook", "post-edit", "--agent", agent, "--workspace", "ws-auth", "--format",
+                    "hook",
+                    "post-edit",
+                    "--agent",
+                    agent,
+                    "--workspace",
+                    "ws-auth",
+                    "--format",
                     "claude"
                 ])
             );
@@ -640,8 +997,9 @@ mod tests {
         let path_dir = tempdir().unwrap();
         let exe = sibling_dir.path().join("rlyd");
         let path_var = path_dir.path().as_os_str();
-        let resolve =
-            |bin: Option<&str>| resolve_rly_binary_from(bin.map(OsStr::new), Some(&exe), Some(path_var));
+        let resolve = |bin: Option<&str>| {
+            resolve_rly_binary_from(bin.map(OsStr::new), Some(&exe), Some(path_var))
+        };
 
         assert_eq!(resolve(None), PathBuf::from("rly"));
         fs::write(path_dir.path().join(name), "").unwrap();

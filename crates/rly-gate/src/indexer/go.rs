@@ -37,10 +37,24 @@ fn visit_top_level(
                 extract_type_declaration(child, source, file_path, symbols);
             }
             "const_declaration" => {
-                extract_value_specs(child, "const_spec", SymbolKind::Const, source, file_path, symbols);
+                extract_value_specs(
+                    child,
+                    "const_spec",
+                    SymbolKind::Const,
+                    source,
+                    file_path,
+                    symbols,
+                );
             }
             "var_declaration" => {
-                extract_value_specs(child, "var_spec", SymbolKind::Variable, source, file_path, symbols);
+                extract_value_specs(
+                    child,
+                    "var_spec",
+                    SymbolKind::Variable,
+                    source,
+                    file_path,
+                    symbols,
+                );
             }
             "import_declaration" => {
                 extract_import_declaration(child, source, file_path, imports);
@@ -57,12 +71,7 @@ fn is_go_exported(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_uppercase)
 }
 
-fn extract_function(
-    node: Node<'_>,
-    source: &str,
-    file_path: &str,
-    symbols: &mut Vec<SymbolDef>,
-) {
+fn extract_function(node: Node<'_>, source: &str, file_path: &str, symbols: &mut Vec<SymbolDef>) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
@@ -86,12 +95,7 @@ fn extract_function(
     ));
 }
 
-fn extract_method(
-    node: Node<'_>,
-    source: &str,
-    file_path: &str,
-    symbols: &mut Vec<SymbolDef>,
-) {
+fn extract_method(node: Node<'_>, source: &str, file_path: &str, symbols: &mut Vec<SymbolDef>) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
@@ -146,7 +150,9 @@ fn unwrap_go_type_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
         "qualified_type" => node
             .child_by_field_name("name")
             .and_then(|inner| unwrap_go_type_name(inner, source)),
-        _ => node_text(node, source).map(str::trim).filter(|s| !s.is_empty()),
+        _ => node_text(node, source)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     }
 }
 
@@ -294,12 +300,7 @@ fn extract_import_declaration(
     }
 }
 
-fn push_import_spec(
-    spec: Node<'_>,
-    source: &str,
-    file_path: &str,
-    imports: &mut Vec<ImportEdge>,
-) {
+fn push_import_spec(spec: Node<'_>, source: &str, file_path: &str, imports: &mut Vec<ImportEdge>) {
     let Some(path_node) = spec.child_by_field_name("path") else {
         return;
     };

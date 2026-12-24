@@ -1,6 +1,7 @@
 //! Opt-in permission modes, passed to the CLIs through `SpawnConfig::extra_args`.
 //!
-//! Relay never sets a mode by itself. The two CLIs name both the flag and its values differently, so
+//! Relay passes no mode flag by itself (a confined `agy` agent gets `accept-edits` in its session
+//! settings, and `auto` is not passed to it). The two CLIs name both the flag and its values differently, so
 //! a handoff to the other CLI has to translate a mode the user chose.
 
 use rly_core::{Result, RlyError};

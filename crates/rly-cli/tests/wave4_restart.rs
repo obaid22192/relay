@@ -14,15 +14,15 @@ use common::{
 use reqwest::StatusCode;
 use rly_core::{
     daemon_lock_path, relay_db_path, save_team_blueprint, AdapterMode, AgentMessage, AgentRole,
-    AgentStatus, DaemonStatusResponse, DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_SELF_HEAL, ROUTE_STATUS,
-    CheckpointApiRequest, CheckpointApiResponse, ContextPolicy, DaemonLockInfo, EffortLevel,
-    GateAutomationConfig, GateStatus, GovernanceMode, HealthResponse, LeaseReleaseRequest,
-    LeaseReleaseResponse, LeaseTouchRequest, LeasesResponse, RelayConfig, RuntimeAgentInfo,
-    SelfHealPhase, SelfHealResponse, SelfHealStatus, SemanticConfig, SpawnAgentRequest,
-    SqliteStateStore, StateStore, TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest,
-    TeamUpResponse, VerificationConfig, ROUTE_BUS_MESSAGES, ROUTE_CHECKPOINTS, ROUTE_GATE_HEAL,
-    ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH,
-    ROUTE_TEAMS_UP, SELF_HEAL_PROMPT_PREFIX,
+    AgentStatus, CheckpointApiRequest, CheckpointApiResponse, ContextPolicy, DaemonLockInfo,
+    DaemonStatusResponse, EffortLevel, GateAutomationConfig, GateStatus, GovernanceMode,
+    HealthResponse, LeaseReleaseRequest, LeaseReleaseResponse, LeaseTouchRequest, LeasesResponse,
+    RelayConfig, RuntimeAgentInfo, SelfHealPhase, SelfHealResponse, SelfHealStatus, SemanticConfig,
+    SpawnAgentRequest, SqliteStateStore, StateStore, TeamAgentSpec, TeamBlueprint, TeamMeta,
+    TeamUpRequest, TeamUpResponse, VerificationConfig, DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_SELF_HEAL,
+    ROUTE_BUS_MESSAGES, ROUTE_CHECKPOINTS, ROUTE_GATE_HEAL, ROUTE_GATE_STATUS, ROUTE_HEALTH,
+    ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_STATUS, ROUTE_TEAMS_UP,
+    SELF_HEAL_PROMPT_PREFIX,
 };
 use rly_runtime::is_pid_alive;
 use tempfile::TempDir;
@@ -238,7 +238,10 @@ async fn wait_for_pids_reaped(pids: &[u32]) {
     }
     panic!(
         "orphan processes still alive: {:?}",
-        pids.iter().copied().filter(|&p| is_pid_alive(p)).collect::<Vec<_>>()
+        pids.iter()
+            .copied()
+            .filter(|&p| is_pid_alive(p))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -274,6 +277,7 @@ async fn restart_continues_self_heal_attempts_and_persists_exhausted_and_healed_
         },
         agents: vec![
             TeamAgentSpec {
+                permission_mode: None,
                 name: "lead-architect".to_string(),
                 role: AgentRole::Lead,
                 cli: "agy".to_string(),
@@ -285,6 +289,7 @@ async fn restart_continues_self_heal_attempts_and_persists_exhausted_and_healed_
                 context_policy: manual_policy(),
             },
             TeamAgentSpec {
+                permission_mode: None,
                 name: "worker-b".to_string(),
                 role: AgentRole::Worker,
                 cli: "claude".to_string(),
@@ -385,7 +390,10 @@ async fn restart_continues_self_heal_attempts_and_persists_exhausted_and_healed_
         |s| s.phase == SelfHealPhase::AwaitingFix && s.attempts == 1,
     )
     .await;
-    assert_eq!(heal1.last_failed_state_id.as_deref(), Some(ckpt1.node.id.as_str()));
+    assert_eq!(
+        heal1.last_failed_state_id.as_deref(),
+        Some(ckpt1.node.id.as_str())
+    );
 
     daemon1.stop(Duration::from_secs(10)).await;
     wait_for_pids_reaped(&pids_1).await;
@@ -630,7 +638,9 @@ async fn restart_continues_self_heal_attempts_and_persists_exhausted_and_healed_
     // --- Daemon #4: the healed loop is cleaned up, in the store and in memory ---
     let store = SqliteStateStore::open(&relay_db_path(&repo.root)).expect("open relay.db");
     for namespace in [DAEMON_NS_SELF_HEAL, DAEMON_NS_OPEN_PROMPTS] {
-        let rows = store.list_daemon_state(namespace).expect("list daemon_state");
+        let rows = store
+            .list_daemon_state(namespace)
+            .expect("list daemon_state");
         assert!(
             rows.iter().all(|(key, _)| key != &ws_b),
             "healed workspace must leave no `{namespace}` row: {rows:?}"
@@ -773,6 +783,21 @@ async fn restart_preserves_open_prompt_and_auto_checkpoints_when_turn_finishes()
     // First, worker-open finishes a turn WITHOUT modifying any files: must NOT create a spurious
     // checkpoint and MUST keep the open prompt open.
     let daemon2 = RealDaemonProcess::start(&repo.root).await;
+    // Billing totals go on across a restart, so the turns below are counted from here.
+    let status_after_restart: DaemonStatusResponse = client
+        .get(format!("{}{ROUTE_STATUS}", daemon2.base_url()))
+        .bearer_auth(daemon2.token())
+        .send()
+        .await
+        .expect("GET /api/v1/status after restart")
+        .json()
+        .await
+        .expect("parse DaemonStatusResponse");
+    let billed_before = status_after_restart
+        .telemetry
+        .iter()
+        .find(|t| t.agent_id == "worker-open")
+        .map_or(0, |t| t.usage.billed_tokens());
 
     let mock_finish = create_stdin_recording_mock_cli(
         mock_dir.path(),
@@ -813,7 +838,7 @@ async fn restart_preserves_open_prompt_and_auto_checkpoints_when_turn_finishes()
         Duration::from_secs(15),
         |p| p.contains("Inspect only"),
     );
-    wait_for_billed_turns(&client, &daemon2, "worker-open", 190 + 335).await;
+    wait_for_billed_turns(&client, &daemon2, "worker-open", billed_before + 190 + 335).await;
     // Turn-end handling (auto-checkpoint) runs after the telemetry update.
     tokio::time::sleep(Duration::from_millis(750)).await;
     let store_mid = SqliteStateStore::open(&relay_db_path(&repo.root)).expect("open relay.db");
@@ -853,7 +878,10 @@ async fn restart_preserves_open_prompt_and_auto_checkpoints_when_turn_finishes()
          }\n",
     );
     let prompt_resp = client
-        .post(format!("{}/api/v1/agents/worker-open/prompt", daemon2.base_url()))
+        .post(format!(
+            "{}/api/v1/agents/worker-open/prompt",
+            daemon2.base_url()
+        ))
         .bearer_auth(daemon2.token())
         .json(&rly_core::PromptAgentRequest {
             prompt: "Finish your fix turn".to_string(),
@@ -1059,7 +1087,10 @@ export function createSession(userId: string, token: string): UserSession {
     let check_still_released: LeasesResponse = client
         .get(format!("{}{ROUTE_LEASES}", daemon2.base_url()))
         .bearer_auth(daemon2.token())
-        .query(&[("workspace", "ws-auth"), ("file_path", "src/auth/session.ts")])
+        .query(&[
+            ("workspace", "ws-auth"),
+            ("file_path", "src/auth/session.ts"),
+        ])
         .send()
         .await
         .expect("check session.ts still released")
@@ -1095,7 +1126,10 @@ export function createSession(userId: string, token: string): UserSession {
         let resp: LeasesResponse = client
             .get(format!("{}{ROUTE_LEASES}", daemon2.base_url()))
             .bearer_auth(daemon2.token())
-            .query(&[("workspace", "ws-auth"), ("file_path", "src/auth/session.ts")])
+            .query(&[
+                ("workspace", "ws-auth"),
+                ("file_path", "src/auth/session.ts"),
+            ])
             .send()
             .await
             .expect("poll reacquired lease")
@@ -1234,7 +1268,8 @@ async fn startup_runs_leftover_ready_queue_once_when_auto_run_enabled() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_stop_during_slow_verification_returns_promptly_reaps_tree_and_leaves_candidate_queued() {
+async fn daemon_stop_during_slow_verification_returns_promptly_reaps_tree_and_leaves_candidate_queued(
+) {
     let marker_dir = TempDir::new().expect("marker dir");
     let pid_file = marker_dir.path().join("verifier_pids.txt");
 
@@ -1501,7 +1536,11 @@ async fn restart_persists_self_heal_independently_for_one_agent_with_two_failing
     assert_eq!(resp.status(), StatusCode::OK);
 
     // Wait for ws-multi-1 attempts=1
-    let poll_ws = |base: String, token: String, ws_id: String, expected_attempts: u32, expected_phase: SelfHealPhase| {
+    let poll_ws = |base: String,
+                   token: String,
+                   ws_id: String,
+                   expected_attempts: u32,
+                   expected_phase: SelfHealPhase| {
         let client = client.clone();
         async move {
             let deadline = Instant::now() + Duration::from_secs(15);

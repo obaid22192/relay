@@ -157,7 +157,10 @@ pub(crate) fn validate_relative_subpath(raw: &str) -> Result<PathBuf> {
         )));
     }
     for comp in candidate.components() {
-        if matches!(comp, Component::ParentDir | Component::Prefix(_) | Component::RootDir) {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::Prefix(_) | Component::RootDir
+        ) {
             return Err(RlyError::InvalidArgument(format!(
                 "configured path `{raw}` must not traverse outside repository root"
             )));
@@ -464,9 +467,7 @@ fn glob_match_slice(pat: &[char], txt: &[char]) -> bool {
 mod tests {
     use super::*;
     use crate::git::GitCliPlumbing;
-    use crate::types::{
-        AgentRole, ComputeProfile, WorkspaceDriverKind, WorkspaceStatus,
-    };
+    use crate::types::{AgentRole, ComputeProfile, WorkspaceDriverKind, WorkspaceStatus};
     use std::collections::BTreeMap;
     use std::process::Command;
     use tempfile::tempdir;
@@ -537,10 +538,22 @@ mod tests {
         let env = driver.build_env(&ws, &cfg);
         assert_eq!(env.workspace_id, "ws_ulid_1");
         assert_eq!(env.port_offset, 200);
-        assert_eq!(env.vars.get("RLY_WORKSPACE_ID").map(String::as_str), Some("ws_ulid_1"));
-        assert_eq!(env.vars.get("RLY_PORT_OFFSET").map(String::as_str), Some("200"));
-        assert_eq!(env.vars.get("RUSTC_WRAPPER").map(String::as_str), Some("sccache"));
-        assert_eq!(env.vars.get("PNPM_STORE_DIR").map(String::as_str), Some("/cache/pnpm"));
+        assert_eq!(
+            env.vars.get("RLY_WORKSPACE_ID").map(String::as_str),
+            Some("ws_ulid_1")
+        );
+        assert_eq!(
+            env.vars.get("RLY_PORT_OFFSET").map(String::as_str),
+            Some("200")
+        );
+        assert_eq!(
+            env.vars.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("sccache")
+        );
+        assert_eq!(
+            env.vars.get("PNPM_STORE_DIR").map(String::as_str),
+            Some("/cache/pnpm")
+        );
     }
 
     #[test]
@@ -568,8 +581,14 @@ mod tests {
             .unwrap();
         assert_eq!(copied.len(), 3);
         assert_eq!(fs::read_to_string(ws.join(".env")).unwrap(), "KEY=1\n");
-        assert_eq!(fs::read_to_string(ws.join(".env.local")).unwrap(), "LOCAL=2\n");
-        assert_eq!(fs::read_to_string(ws.join("secrets/token.txt")).unwrap(), "tok\n");
+        assert_eq!(
+            fs::read_to_string(ws.join(".env.local")).unwrap(),
+            "LOCAL=2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("secrets/token.txt")).unwrap(),
+            "tok\n"
+        );
 
         // Reject traversal patterns.
         assert!(matches!(
@@ -603,7 +622,15 @@ mod tests {
             .status
             .success());
         assert!(Command::new("git")
-            .args(["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-m", "init"])
+            .args([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-m",
+                "init"
+            ])
             .current_dir(repo)
             .output()
             .unwrap()
@@ -613,7 +640,11 @@ mod tests {
         // Add ignored .env and dependency dir node_modules after commit.
         fs::write(repo.join(".env"), "API_URL=http://localhost\n").unwrap();
         fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
-        fs::write(repo.join("node_modules/pkg/index.js"), "module.exports = 42;\n").unwrap();
+        fs::write(
+            repo.join("node_modules/pkg/index.js"),
+            "module.exports = 42;\n",
+        )
+        .unwrap();
 
         let git = GitCliPlumbing::new(repo).unwrap();
         let head_tree = git.head_tree_sha().unwrap();
@@ -655,7 +686,11 @@ mod tests {
 
         // Now checkpoint an edit in ws-mat and materialize a forked workspace from that
         // non-HEAD StateNode tree using FallbackWorkspaceDriver to verify non-HEAD materialization.
-        fs::write(ws_path.join("src/main.rs"), "fn main() { println!(\"forked\"); }\n").unwrap();
+        fs::write(
+            ws_path.join("src/main.rs"),
+            "fn main() { println!(\"forked\"); }\n",
+        )
+        .unwrap();
         let forked_tree = git.checkpoint_tree("ws-mat", &ws_path, "S_FORK").unwrap();
         assert_ne!(forked_tree, head_tree);
 

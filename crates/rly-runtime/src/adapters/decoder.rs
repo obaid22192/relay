@@ -83,8 +83,8 @@ impl StreamDecoder {
                     return;
                 };
                 let session_cost = self.session.cost_usd.max(usage.cost_usd);
-                usage.cost_usd = cost_since_last_result(val)
-                    .unwrap_or(session_cost - self.session.cost_usd);
+                usage.cost_usd =
+                    cost_since_last_result(val).unwrap_or(session_cost - self.session.cost_usd);
                 self.session.cost_usd = session_cost;
                 if let Some(window) = model_context_window(val, self.model.as_deref()) {
                     usage.context_window = window;
@@ -284,14 +284,23 @@ mod tests {
 
         let turn = total(&first);
         assert_eq!(
-            (turn.input_tokens, turn.output_tokens, turn.cache_read_tokens, turn.cache_write_tokens),
+            (
+                turn.input_tokens,
+                turn.output_tokens,
+                turn.cache_read_tokens,
+                turn.cache_write_tokens
+            ),
             (4, 98, 54_671, 13_403)
         );
         assert_eq!(turn.context_window, 1_000_000);
 
         let second = decode_all(&mut decoder, CLAUDE_TURN_2);
         let gauges: Vec<u64> = usages(&second).iter().map(|u| u.context_used).collect();
-        assert_eq!(gauges, [34_217, 34_798, 34_798], "the subagent call is not counted");
+        assert_eq!(
+            gauges,
+            [34_217, 34_798, 34_798],
+            "the subagent call is not counted"
+        );
 
         let session = total(&[first, second].concat());
         assert_eq!(session.input_tokens, 8);
@@ -328,8 +337,14 @@ mod tests {
             ],
         );
         let second = decode_all(&mut decoder, CLAUDE_TURN_2);
-        assert_eq!(total(&[first.clone(), failed.clone()].concat()).context_used, 34_109);
-        close_to(total(&[first, failed, second].concat()).cost_usd, 0.008_604_22);
+        assert_eq!(
+            total(&[first.clone(), failed.clone()].concat()).context_used,
+            34_109
+        );
+        close_to(
+            total(&[first, failed, second].concat()).cost_usd,
+            0.008_604_22,
+        );
     }
 
     #[test]
@@ -348,7 +363,10 @@ mod tests {
             "claude-haiku-5-5": {"inputTokens": 900_000, "contextWindow": 200_000},
             "claude-opus-5-6[1m]": {"inputTokens": 10, "contextWindow": 1_000_000},
         }});
-        assert_eq!(model_context_window(&result, Some("claude-opus-5-6")), Some(1_000_000));
+        assert_eq!(
+            model_context_window(&result, Some("claude-opus-5-6")),
+            Some(1_000_000)
+        );
         assert_eq!(model_context_window(&result, None), Some(200_000));
         assert_eq!(model_context_window(&serde_json::json!({}), None), None);
     }
@@ -375,7 +393,11 @@ mod tests {
         assert_eq!(gauges, [15_202, 15_299, 15_485, 15_485]);
         let turn = total(&first);
         assert_eq!(
-            (turn.input_tokens, turn.output_tokens, turn.cache_read_tokens),
+            (
+                turn.input_tokens,
+                turn.output_tokens,
+                turn.cache_read_tokens
+            ),
             (19_597, 445, 25_944)
         );
         assert_eq!(turn.context_window, 0, "agy reports no window");
@@ -383,7 +405,11 @@ mod tests {
         let second = decode_all(&mut decoder, AGY_TURN_2);
         let session = total(&[first, second].concat());
         assert_eq!(
-            (session.input_tokens, session.output_tokens, session.cache_read_tokens),
+            (
+                session.input_tokens,
+                session.output_tokens,
+                session.cache_read_tokens
+            ),
             (24_030, 584, 52_742)
         );
         assert_eq!(session.context_used, 15_736);
@@ -402,7 +428,10 @@ mod tests {
             ],
         );
         let usage = total(&events);
-        assert_eq!((usage.billed_tokens(), usage.context_used), (15_959, 15_959));
+        assert_eq!(
+            (usage.billed_tokens(), usage.context_used),
+            (15_959, 15_959)
+        );
     }
 
     #[test]

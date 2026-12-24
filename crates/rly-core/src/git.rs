@@ -224,7 +224,11 @@ impl GitCliPlumbing {
         // disturbing ignored caches (`target/`, `node_modules/`, `.env`) or touching
         // mtimes of unchanged files.
         self.run_worktree_checked(index_id, work_tree, &["add", "-A"])?;
-        self.run_worktree_checked(index_id, work_tree, &["read-tree", "--reset", "-u", tree_sha])?;
+        self.run_worktree_checked(
+            index_id,
+            work_tree,
+            &["read-tree", "--reset", "-u", tree_sha],
+        )?;
         Ok(())
     }
 }
@@ -284,6 +288,28 @@ impl GitPlumbing for GitCliPlumbing {
     fn update_ref(&self, ref_name: &str, object_sha: &str) -> Result<()> {
         self.run_repo_checked(&["update-ref", ref_name, object_sha])?;
         Ok(())
+    }
+
+    fn update_ref_if(
+        &self,
+        ref_name: &str,
+        new_sha: &str,
+        expected_old: Option<&str>,
+    ) -> Result<bool> {
+        // An empty old value tells Git the ref must not exist (in SHA-1 and SHA-256
+        // repositories alike).
+        let old = expected_old.unwrap_or("");
+        let args = ["update-ref", ref_name, new_sha, old];
+        let output = self.run_repo_raw(&args)?;
+        if output.status.success() {
+            return Ok(true);
+        }
+        // Git refused. A ref that holds another value is a lost race, not an error;
+        // anything else (bad object, lock held, I/O) is reported.
+        if self.resolve_ref(ref_name)?.as_deref() != expected_old {
+            return Ok(false);
+        }
+        check_git_output(&args, output).map(|_| true)
     }
 
     fn delete_ref(&self, ref_name: &str) -> Result<()> {
@@ -394,8 +420,8 @@ impl GitPlumbing for GitCliPlumbing {
                 let (merged_tree_sha, mut conflicts) = parse_merge_tree_conflicts(&stdout);
                 for conflict in &mut conflicts {
                     if conflict.conflict_markers.is_none() {
-                        conflict.conflict_markers = self
-                            .read_conflict_markers(&merged_tree_sha, &conflict.file_path);
+                        conflict.conflict_markers =
+                            self.read_conflict_markers(&merged_tree_sha, &conflict.file_path);
                     }
                 }
                 let raw_output = if stderr.trim().is_empty() {
@@ -449,6 +475,71 @@ impl GitPlumbing for GitCliPlumbing {
         self.run_repo_checked(&["read-tree", "--reset", "-u", tree_sha])?;
         Ok(())
     }
+
+    fn sync_head_worktree_from(&self, old_tree: &str, new_tree: &str) -> Result<()> {
+        // Stat-only differences (a touched but unchanged file) must not look like edits.
+        let _ = self.run_repo_raw(&["update-index", "-q", "--refresh"])?;
+        // A two-tree merge is Git's fast-forward: it refuses, before touching anything, when
+        // a path that differs between the trees is not at `old_tree` in the index and on disk.
+        self.run_repo_checked(&["read-tree", "-m", "-u", old_tree, new_tree])?;
+        Ok(())
+    }
+}
+
+/// Oldest Git that Relay works with: `git merge-tree --write-tree` arrived in 2.38.
+pub const MIN_GIT_VERSION: (u32, u32) = (2, 38);
+
+/// Parse the output of `git --version` (`git version 2.44.0.windows.1`) into
+/// `(major, minor, patch)`. A missing patch number is read as `0`.
+pub fn parse_git_version(text: &str) -> Option<(u32, u32, u32)> {
+    let rest = text.trim().strip_prefix("git version")?.trim();
+    let mut parts = rest.split('.').map(|part| {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok()
+    });
+    let major = parts.next()??;
+    let minor = parts.next()??;
+    let patch = parts.next().flatten().unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// The version of the `git` on `PATH`.
+pub fn installed_git_version() -> Result<(u32, u32, u32)> {
+    let output = base_git_command()
+        .arg("--version")
+        .output()
+        .map_err(|err| {
+            RlyError::Config(format!(
+                "Relay needs Git {}.{} or newer, but `git` could not be run: {err}",
+                MIN_GIT_VERSION.0, MIN_GIT_VERSION.1
+            ))
+        })?;
+    let text = check_git_output(&["--version"], output)?;
+    parse_git_version(&text).ok_or_else(|| {
+        RlyError::Config(format!(
+            "could not read the Git version from `{}`",
+            text.trim()
+        ))
+    })
+}
+
+/// `Ok` when `version` is at least [`MIN_GIT_VERSION`], otherwise a `Config` error that
+/// names both versions.
+pub fn check_git_version(version: (u32, u32, u32)) -> Result<()> {
+    if (version.0, version.1) >= MIN_GIT_VERSION {
+        return Ok(());
+    }
+    Err(RlyError::Config(format!(
+        "Relay needs Git {}.{} or newer (for `git merge-tree --write-tree`); found Git {}.{}.{}. \
+         Install a newer Git and put it first on PATH.",
+        MIN_GIT_VERSION.0, MIN_GIT_VERSION.1, version.0, version.1, version.2
+    )))
+}
+
+/// Fail with a clear message when the installed Git is too old for Relay. Call this from
+/// `rly init` and at daemon start.
+pub fn ensure_supported_git() -> Result<()> {
+    check_git_version(installed_git_version()?)
 }
 
 fn base_git_command() -> Command {
@@ -571,10 +662,8 @@ pub(crate) fn ensure_git_info_excludes(git_dir: &Path) -> Result<()> {
 
 fn parse_merge_tree_conflicts(stdout: &str) -> (String, Vec<ConflictDetail>) {
     let lines: Vec<&str> = stdout.lines().collect();
-    let Some((first_idx, first_line)) = lines
-        .iter()
-        .enumerate()
-        .find(|(_, l)| !l.trim().is_empty())
+    let Some((first_idx, first_line)) =
+        lines.iter().enumerate().find(|(_, l)| !l.trim().is_empty())
     else {
         return (
             String::new(),
@@ -670,8 +759,11 @@ mod tests {
         fs::write(root.join(".gitignore"), "target/\nnode_modules/\n.env\n").unwrap();
         fs::write(root.join("README.md"), "hello relay\n").unwrap();
         fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n")
-            .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n",
+        )
+        .unwrap();
 
         let add = Command::new("git")
             .args(["add", "-A"])
@@ -681,7 +773,15 @@ mod tests {
         assert!(add.status.success());
 
         let commit = Command::new("git")
-            .args(["-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "initial"])
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-m",
+                "initial",
+            ])
             .current_dir(root)
             .output()
             .unwrap();
@@ -689,6 +789,106 @@ mod tests {
 
         let git = GitCliPlumbing::new(root).unwrap();
         (dir, git)
+    }
+
+    #[test]
+    fn update_ref_if_swaps_only_on_expected_value() {
+        let (_dir, git) = init_test_repo();
+        let first = git.head_commit_sha().unwrap();
+        let tree = git.head_tree_sha().unwrap();
+        let second = git
+            .commit_tree(&tree, std::slice::from_ref(&first), "second")
+            .unwrap();
+        let third = git
+            .commit_tree(&tree, std::slice::from_ref(&second), "third")
+            .unwrap();
+        let name = "refs/heads/cas-test";
+
+        // The ref does not exist: `None` creates it, a stale expectation does not.
+        assert!(!git.update_ref_if(name, &second, Some(&first)).unwrap());
+        assert_eq!(git.resolve_ref(name).unwrap(), None);
+        assert!(git.update_ref_if(name, &first, None).unwrap());
+        assert_eq!(git.resolve_ref(name).unwrap(), Some(first.clone()));
+
+        // It exists now, so "must not exist" loses.
+        assert!(!git.update_ref_if(name, &second, None).unwrap());
+        assert!(git.update_ref_if(name, &second, Some(&first)).unwrap());
+
+        // Someone else moved it: the swap is refused and the ref is left alone.
+        assert!(!git.update_ref_if(name, &third, Some(&first)).unwrap());
+        assert_eq!(git.resolve_ref(name).unwrap(), Some(second.clone()));
+
+        // A matching expectation with a bad new object is an error, not a lost race.
+        assert!(git.update_ref_if(name, "not-a-sha", Some(&second)).is_err());
+        assert_eq!(git.resolve_ref(name).unwrap(), Some(second));
+    }
+
+    #[test]
+    fn sync_head_worktree_from_fast_forwards_and_never_overwrites_an_edit() {
+        let (_dir, git) = init_test_repo();
+        let root = git.repo_root().to_path_buf();
+        let old_tree = git.head_tree_sha().unwrap();
+
+        // The promoted tree changes `src/lib.rs` and adds `src/new.rs`.
+        let ws = root.join(".relay/workspaces/w");
+        git.materialize_tree("w", &ws, &old_tree).unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn a() -> i32 { 7 }\n").unwrap();
+        fs::write(ws.join("src/new.rs"), "pub fn n() {}\n").unwrap();
+        let new_tree = git.checkpoint_tree("w", &ws, "01SYNC").unwrap();
+
+        // An edit to a file the promote also changes: refused, nothing touched.
+        fs::write(root.join("src/lib.rs"), "my unsaved edit\n").unwrap();
+        assert!(git.sync_head_worktree_from(&old_tree, &new_tree).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "my unsaved edit\n"
+        );
+        assert!(!root.join("src/new.rs").exists());
+
+        // With that file back as it was, an edit to an unrelated file survives the sync.
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        fs::write(root.join("README.md"), "my other edit\n").unwrap();
+        git.sync_head_worktree_from(&old_tree, &new_tree).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "pub fn a() -> i32 { 7 }\n"
+        );
+        assert!(root.join("src/new.rs").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "my other edit\n"
+        );
+    }
+
+    #[test]
+    fn git_version_is_parsed_and_checked() {
+        assert_eq!(
+            parse_git_version("git version 2.44.0.windows.1\n"),
+            Some((2, 44, 0))
+        );
+        assert_eq!(parse_git_version("git version 2.25.1"), Some((2, 25, 1)));
+        assert_eq!(parse_git_version("git version 2.38"), Some((2, 38, 0)));
+        assert_eq!(
+            parse_git_version("git version 2.39.5 (Apple Git-154)"),
+            Some((2, 39, 5))
+        );
+        assert_eq!(
+            parse_git_version("git version 2.50.0-rc1"),
+            Some((2, 50, 0))
+        );
+        assert_eq!(parse_git_version("hg 6.1"), None);
+
+        assert!(check_git_version((2, 38, 0)).is_ok());
+        assert!(check_git_version((3, 0, 0)).is_ok());
+        let err = check_git_version((2, 25, 1)).unwrap_err().to_string();
+        assert!(err.contains("2.38") && err.contains("2.25.1"), "{err}");
+
+        // The machine running the tests has a supported Git.
+        ensure_supported_git().unwrap();
     }
 
     #[test]
@@ -732,8 +932,11 @@ mod tests {
         fs::write(ws_path.join(".env"), "SECRET=123\n").unwrap();
 
         // Edit tracked file + create a new tracked file and checkpoint.
-        fs::write(ws_path.join("src/lib.rs"), "pub fn a() -> i32 { 10 }\npub fn b() -> i32 { 2 }\n")
-            .unwrap();
+        fs::write(
+            ws_path.join("src/lib.rs"),
+            "pub fn a() -> i32 { 10 }\npub fn b() -> i32 { 2 }\n",
+        )
+        .unwrap();
         fs::write(ws_path.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
         let tree_s1 = git.checkpoint_tree("ws1", &ws_path, "S1").unwrap();
         assert_ne!(tree_s1, head_tree);
@@ -745,7 +948,9 @@ mod tests {
         // Ignored files must NOT be included in checkpointed tree.
         let s1_files = git.list_tracked_files(&tree_s1).unwrap();
         assert!(s1_files.contains(&"src/extra.rs".to_string()));
-        assert!(!s1_files.iter().any(|f| f.starts_with("target/") || f == ".env"));
+        assert!(!s1_files
+            .iter()
+            .any(|f| f.starts_with("target/") || f == ".env"));
 
         // Make an uncheckpointed edit + extra untracked file, then rewind to base head_tree.
         fs::write(ws_path.join("src/lib.rs"), "dirty uncheckpointed\n").unwrap();
@@ -763,7 +968,10 @@ mod tests {
             fs::read(ws_path.join("target/debug/cache.bin")).unwrap(),
             b"warm-cache"
         );
-        assert_eq!(fs::read_to_string(ws_path.join(".env")).unwrap(), "SECRET=123\n");
+        assert_eq!(
+            fs::read_to_string(ws_path.join(".env")).unwrap(),
+            "SECRET=123\n"
+        );
 
         // Canonical repo must remain 100% untouched!
         assert_eq!(git.head_commit_sha().unwrap(), head_commit_before);
@@ -796,8 +1004,11 @@ mod tests {
         fs::write(ws_a.join("README.md"), "updated by A\n").unwrap();
         let tree_a = git.checkpoint_tree("ws-a", &ws_a, "SA").unwrap();
 
-        fs::write(ws_b.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 99 }\n")
-            .unwrap();
+        fs::write(
+            ws_b.join("src/lib.rs"),
+            "pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 99 }\n",
+        )
+        .unwrap();
         let tree_b = git.checkpoint_tree("ws-b", &ws_b, "SB").unwrap();
 
         let clean = git
@@ -812,9 +1023,15 @@ mod tests {
 
         // Verify merged tree contains both edits.
         let shadow = root.join(".relay/shadow");
-        git.materialize_tree("shadow", &shadow, &merged_tree).unwrap();
-        assert_eq!(fs::read_to_string(shadow.join("README.md")).unwrap(), "updated by A\n");
-        assert!(fs::read_to_string(shadow.join("src/lib.rs")).unwrap().contains("99"));
+        git.materialize_tree("shadow", &shadow, &merged_tree)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(shadow.join("README.md")).unwrap(),
+            "updated by A\n"
+        );
+        assert!(fs::read_to_string(shadow.join("src/lib.rs"))
+            .unwrap()
+            .contains("99"));
 
         // Pin shadow main ref.
         git.update_ref(SHADOW_MAIN_REF, &merged_tree).unwrap();

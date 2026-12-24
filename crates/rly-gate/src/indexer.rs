@@ -59,9 +59,7 @@ impl SymbolIndexer for TreeSitterIndexer {
     fn index_source(&self, file_path: &str, source: &str) -> Result<FileIndex> {
         let norm_path = normalize_rel_path(file_path);
         let language = SourceLanguage::from_path(&norm_path).ok_or_else(|| {
-            RlyError::InvalidArgument(format!(
-                "unsupported source language for `{norm_path}`"
-            ))
+            RlyError::InvalidArgument(format!("unsupported source language for `{norm_path}`"))
         })?;
 
         if source.len() as u64 > MAX_INDEXED_FILE_BYTES {

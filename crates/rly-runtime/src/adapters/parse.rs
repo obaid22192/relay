@@ -88,9 +88,9 @@ pub(crate) fn parse_token_usage(usage_obj: Option<&Value>, top: &Value) -> Optio
             top.get("modelUsage")
                 .and_then(Value::as_object)
                 .and_then(|models| {
-                    models.values().find_map(|entry| {
-                        first_u64(entry, &["contextWindow", "context_window"])
-                    })
+                    models
+                        .values()
+                        .find_map(|entry| first_u64(entry, &["contextWindow", "context_window"]))
                 })
         });
 
@@ -174,7 +174,12 @@ pub(crate) fn parse_stream_json_value(val: &Value, default_cli: &str) -> Option<
             let subtype = val.get("subtype").and_then(Value::as_str);
             let session_id = first_str(
                 val,
-                &["session_id", "sessionId", "conversation_id", "conversationId"],
+                &[
+                    "session_id",
+                    "sessionId",
+                    "conversation_id",
+                    "conversationId",
+                ],
             );
             if event_type == "system" && subtype != Some("init") && session_id.is_none() {
                 return None;
@@ -368,7 +373,12 @@ pub(crate) fn parse_stream_json_value(val: &Value, default_cli: &str) -> Option<
         "result" | "turn_complete" => {
             let session_id = first_str(
                 val,
-                &["session_id", "sessionId", "conversation_id", "conversationId"],
+                &[
+                    "session_id",
+                    "sessionId",
+                    "conversation_id",
+                    "conversationId",
+                ],
             )
             .map(ToString::to_string);
             let result_text = first_str(val, &["result", "result_text", "text", "output"])

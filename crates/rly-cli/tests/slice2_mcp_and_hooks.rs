@@ -3,11 +3,11 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
-use common::{rly_bin, run_rly_ok, write_file_utf8, resolve_workspace_path, FixtureOptions, TestRepo};
-use reqwest::StatusCode;
-use rly_core::{
-    BusSendRequest, CHANNEL_AST_ALERTS, CHANNEL_TEAM_DECISIONS, ROUTE_BUS_SEND,
+use common::{
+    resolve_workspace_path, rly_bin, run_rly_ok, write_file_utf8, FixtureOptions, TestRepo,
 };
+use reqwest::StatusCode;
+use rly_core::{BusSendRequest, CHANNEL_AST_ALERTS, CHANNEL_TEAM_DECISIONS, ROUTE_BUS_SEND};
 use rly_daemon::{start_daemon, DaemonConfig};
 use serde_json::{json, Value};
 
@@ -22,7 +22,10 @@ fn read_mcp_response(reader: &mut BufReader<impl std::io::Read>, expected_id: i6
     loop {
         line.clear();
         let n = reader.read_line(&mut line).expect("read MCP stdout line");
-        assert!(n > 0, "MCP server closed stdout unexpectedly before id={expected_id}");
+        assert!(
+            n > 0,
+            "MCP server closed stdout unexpectedly before id={expected_id}"
+        );
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

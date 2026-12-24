@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+pub mod daemon;
+pub mod exe;
+pub mod promote;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -19,8 +23,24 @@ pub struct CmdOutput {
     pub stderr: String,
 }
 
+/// The `rly` under test. `RLY_TEST_BIN` points repeated runs at a copy, so that they do not keep
+/// the one in `target/` locked while others build.
 pub fn rly_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_rly"))
+    let Some(copy) = std::env::var_os("RLY_TEST_BIN") else {
+        return PathBuf::from(env!("CARGO_BIN_EXE_rly"));
+    };
+    // Written to the handle itself, which the test harness does not capture: a run against an old
+    // binary has to be visible even when every test passes.
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "note: testing RLY_TEST_BIN={}, not the `rly` built with these tests",
+            Path::new(&copy).display()
+        );
+    });
+    PathBuf::from(copy)
 }
 
 pub fn run_rly(repo_root: &Path, args: &[&str]) -> CmdOutput {
@@ -215,7 +235,10 @@ impl TestRepo {
             gitignore_lines.push("relay.toml".to_string());
         }
         gitignore_lines.extend(opts.extra_gitignore);
-        write_file_utf8(&root.join(".gitignore"), &(gitignore_lines.join("\n") + "\n"));
+        write_file_utf8(
+            &root.join(".gitignore"),
+            &(gitignore_lines.join("\n") + "\n"),
+        );
 
         write_file_utf8(
             &root.join("Cargo.toml"),
@@ -562,7 +585,10 @@ export function guestCheckout(): UserSession {
         write_file_utf8(&root.join("relay.toml"), &toml_str);
 
         run_git_ok(&root, &["add", "-A"]);
-        run_git_ok(&root, &["commit", "-m", "chore: initial ts session fixture"]);
+        run_git_ok(
+            &root,
+            &["commit", "-m", "chore: initial ts session fixture"],
+        );
 
         Self { dir, root }
     }
@@ -663,7 +689,10 @@ pub fn health_check() -> bool {
         write_file_utf8(&root.join("relay.toml"), &toml_str);
 
         run_git_ok(&root, &["add", "-A"]);
-        run_git_ok(&root, &["commit", "-m", "chore: initial rust session fixture"]);
+        run_git_ok(
+            &root,
+            &["commit", "-m", "chore: initial rust session fixture"],
+        );
 
         Self { dir, root }
     }
@@ -1007,14 +1036,8 @@ pub fn create_scripted_usage_mock_cli(
     let mut session_totals = MockSessionTotals::default();
     let mut rendered_turns = Vec::with_capacity(turns.len());
     for (idx, turn) in turns.iter().enumerate() {
-        let (before_hold, after_hold, result_line) = render_mock_turn_ndjson(
-            cli,
-            &session_id,
-            model,
-            idx + 1,
-            turn,
-            &mut session_totals,
-        );
+        let (before_hold, after_hold, result_line) =
+            render_mock_turn_ndjson(cli, &session_id, model, idx + 1, turn, &mut session_totals);
         rendered_turns.push(serde_json::json!({
             "before_hold": before_hold,
             "after_hold": after_hold,
@@ -1185,7 +1208,16 @@ pub fn create_mock_cli_with_turn_control(
         "sonnet"
     };
 
-    let (init_line, ready_call1, ready_step, ready_result, ack_call1, ack_step, ack_result, expected_tag) = if is_agy {
+    let (
+        init_line,
+        ready_call1,
+        ready_step,
+        ready_result,
+        ack_call1,
+        ack_step,
+        ack_result,
+        expected_tag,
+    ) = if is_agy {
         (
             format!(
                 r#"{{"event":"init","conversation_id":"{session_id}","init":{{"model":"{model}"}}}}"#
@@ -1349,10 +1381,7 @@ pub fn decode_mock_stdin_prompts(stdin_log: &Path) -> Vec<String> {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(arr) = val
-                .pointer("/message/content")
-                .and_then(Value::as_array)
-            {
+            if let Some(arr) = val.pointer("/message/content").and_then(Value::as_array) {
                 let mut parts = Vec::new();
                 for item in arr {
                     if let Some(t) = item.get("text").and_then(Value::as_str) {

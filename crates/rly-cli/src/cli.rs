@@ -9,6 +9,7 @@ use rly_core::{AgentRole, EffortLevel, GovernanceMode, DEFAULT_DAEMON_HOST, DEFA
     name = "rly",
     version,
     about = "Relay (rly): AgentVCS, isolated workspaces, cross-vendor runtime, and Shadow Gate",
+    after_help = format!("Keys in `rly tui`:\n{}", crate::tui::KEYS_HELP),
     propagate_version = true
 )]
 pub struct Cli {
@@ -64,6 +65,12 @@ pub enum Commands {
 
     /// Attach to or resume a managed agent session interactively.
     Attach(AttachArgs),
+
+    /// Open the live dashboard: agents, State DAG, Shadow Gate, approvals (requires `rlyd`).
+    Tui(TuiArgs),
+
+    /// Print the address of the read-only operator web page (requires `rlyd`).
+    Ui(UiArgs),
 
     /// Trigger deterministic `Checkpoint -> HandoffBrief -> Respawn` for an agent.
     Handoff(HandoffArgs),
@@ -343,6 +350,11 @@ pub enum TeamCommand {
     List,
 
     /// Create a starter Team Blueprint under `.relay/teams/<name>.toml`.
+    ///
+    /// A headless `claude` agent cannot edit files by default. To allow it, set
+    /// `permission_mode = "accept-edits"` (or `auto`, `plan`) on that agent in the blueprint.
+    /// `agy` agents can edit files without it, but only in their workspace: see
+    /// `rly run --help`.
     Create(TeamCreateArgs),
 
     /// Export a Team Blueprint as TOML to stdout or a file.
@@ -395,10 +407,17 @@ pub struct RunArgs {
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Permission mode for this agent. Relay never sets one by itself.
+    /// Permission mode for this agent; what holds without it depends on the CLI.
     ///
-    /// Without it a headless `claude` agent cannot edit files, because nobody is there to approve
-    /// the edit. `accept-edits` lets it edit its workspace.
+    /// claude: Relay sets no mode by itself. Without one a headless `claude` agent cannot edit
+    /// files, because nobody is there to approve the edit. `accept-edits` lets it edit its
+    /// workspace.
+    ///
+    /// agy: by default Relay confines a headless `agy` agent to its workspace. It can edit files
+    /// there without this option, its terminal commands run in a sandbox without network access
+    /// (except the verification command from relay.toml), and `auto` is ignored with a warning in
+    /// the log of `rlyd`. To turn the confinement off, start `rlyd` with RLY_AGY_CONFINE=off in
+    /// its environment; setting it for `rly run` has no effect.
     #[arg(long, value_name = "MODE", value_parser = ["accept-edits", "auto", "plan"])]
     pub permission_mode: Option<String>,
 
@@ -418,6 +437,42 @@ pub struct AttachArgs {
     /// Force native `--resume <session_id>` when a session ID is recorded.
     #[arg(long)]
     pub resume: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(after_help = format!("Keys:\n{}", crate::tui::KEYS_HELP))]
+pub struct TuiArgs {
+    /// Print one frame as plain text and exit (with `--json`: the snapshot behind it).
+    #[arg(long)]
+    pub snapshot: bool,
+
+    /// Frame width for `--snapshot`.
+    #[arg(long, value_name = "N", default_value_t = 120, requires = "snapshot",
+          value_parser = clap::value_parser!(u16).range(1..=1000))]
+    pub width: u16,
+
+    /// Frame height for `--snapshot`.
+    #[arg(long, value_name = "N", default_value_t = 40, requires = "snapshot",
+          value_parser = clap::value_parser!(u16).range(1..=1000))]
+    pub height: u16,
+
+    /// Draw lines and symbols with ASCII characters only.
+    #[arg(long)]
+    pub ascii: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UiArgs {
+    /// Print the address without the session token; the page then asks for it.
+    #[arg(long)]
+    pub no_token: bool,
+
+    /// Also open the page in the default browser.
+    ///
+    /// On Linux it opens without the token, which other users could otherwise read from the
+    /// browser's command line; the page then asks for it.
+    #[arg(long)]
+    pub open: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1190,15 +1245,83 @@ mod tests {
             other => panic!("unexpected command {other:?}"),
         };
         assert_eq!(mode(&["rly", "run", "--cli", "claude", "x"]), None);
-        let with_mode = |mode| ["rly", "run", "--cli", "claude", "--permission-mode", mode, "x"];
-        assert_eq!(mode(&with_mode("accept-edits")).as_deref(), Some("accept-edits"));
+        let with_mode = |mode| {
+            [
+                "rly",
+                "run",
+                "--cli",
+                "claude",
+                "--permission-mode",
+                mode,
+                "x",
+            ]
+        };
+        assert_eq!(
+            mode(&with_mode("accept-edits")).as_deref(),
+            Some("accept-edits")
+        );
         assert!(Cli::try_parse_from(with_mode("bypassPermissions")).is_err());
 
         let help = Cli::try_parse_from(["rly", "run", "--help"])
             .unwrap_err()
             .to_string();
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains("a headless `claude` agent cannot edit files"), "{help}");
+        assert!(
+            help.contains("a headless `claude` agent cannot edit files"),
+            "{help}"
+        );
+        let opt_out = format!("start `rlyd` with {}=off", rly_runtime::AGY_CONFINE_ENV);
+        assert!(
+            help.contains("confines a headless `agy` agent") && help.contains(&opt_out),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn tui_flags_and_their_defaults() {
+        let tui = |args: &[&str]| match parse(args) {
+            Commands::Tui(tui) => (tui.snapshot, tui.width, tui.height, tui.ascii),
+            other => panic!("unexpected command {other:?}"),
+        };
+        assert_eq!(tui(&["rly", "tui"]), (false, 120, 40, false));
+        assert_eq!(tui(&["rly", "tui", "--ascii"]), (false, 120, 40, true));
+        assert_eq!(
+            tui(&[
+                "rly",
+                "tui",
+                "--snapshot",
+                "--width",
+                "80",
+                "--height",
+                "24"
+            ]),
+            (true, 80, 24, false)
+        );
+        for bad in [
+            &["rly", "tui", "--width", "80"][..],
+            &["rly", "tui", "--snapshot", "--height", "0"],
+            &["rly", "tui", "--snapshot", "--width", "1001"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ui_flags() {
+        let ui = |args: &[&str]| match parse(args) {
+            Commands::Ui(ui) => (ui.no_token, ui.open),
+            other => panic!("unexpected command {other:?}"),
+        };
+        assert_eq!(ui(&["rly", "ui"]), (false, false));
+        assert_eq!(ui(&["rly", "ui", "--no-token", "--open"]), (true, true));
+    }
+
+    #[test]
+    fn help_lists_the_tui_keys() {
+        for args in [&["rly", "--help"][..], &["rly", "tui", "--help"]] {
+            let help = Cli::try_parse_from(args).unwrap_err().to_string();
+            assert!(help.contains("hand off the selected agent"), "{help}");
+        }
     }
 
     #[test]
@@ -1227,7 +1350,15 @@ mod tests {
         assert_eq!(args.filter.agent.as_deref(), Some("worker-auth"));
 
         let Commands::Leases(args) = parse(&[
-            "rly", "leases", "list", "--workspace", "ws-a", "--agent", "a", "--file", "src/x.ts",
+            "rly",
+            "leases",
+            "list",
+            "--workspace",
+            "ws-a",
+            "--agent",
+            "a",
+            "--file",
+            "src/x.ts",
         ]) else {
             panic!("expected leases list");
         };
@@ -1244,7 +1375,10 @@ mod tests {
         let Some(LeasesCommand::Touch(touch)) = args.command else {
             panic!("expected touch");
         };
-        assert_eq!((touch.workspace.as_str(), touch.file.as_str()), ("ws-a", "src/x.ts"));
+        assert_eq!(
+            (touch.workspace.as_str(), touch.file.as_str()),
+            ("ws-a", "src/x.ts")
+        );
 
         let Commands::Leases(args) =
             parse(&["rly", "leases", "release", "ws-a", "--file", "src/x.ts"])
@@ -1263,9 +1397,9 @@ mod tests {
 
     #[test]
     fn parse_slice3_alerts_and_gate_heal() {
-        let Commands::Alerts(args) =
-            parse(&["rly", "alerts", "--agent", "worker-b", "--since", "01J", "--json"])
-        else {
+        let Commands::Alerts(args) = parse(&[
+            "rly", "alerts", "--agent", "worker-b", "--since", "01J", "--json",
+        ]) else {
             panic!("expected alerts");
         };
         assert_eq!(args.agent.as_deref(), Some("worker-b"));
@@ -1298,7 +1432,15 @@ mod tests {
         ] {
             let Commands::Hook(HookArgs {
                 command: HookCommand::PostEdit(args),
-            }) = parse(&["rly", "hook", "post-edit", "--file", "a.rs", "--format", name])
+            }) = parse(&[
+                "rly",
+                "hook",
+                "post-edit",
+                "--file",
+                "a.rs",
+                "--format",
+                name,
+            ])
             else {
                 panic!("expected post-edit");
             };

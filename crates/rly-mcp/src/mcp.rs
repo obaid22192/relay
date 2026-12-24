@@ -7,6 +7,7 @@ use rly_core::{
     CheckpointApiRequest, EffortLevel, ForkApiRequest, HandoffTrigger, JsonRpcResponse, Result,
     RewindApiRequest, RlyError, SpawnAgentRequest, TeamControlRequest, CHANNEL_TEAM_DECISIONS,
 };
+use rly_runtime::permission_mode_args;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -261,7 +262,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "cli": {
                         "type": "string",
-                        "description": "Target CLI (e.g. claude, agy)."
+                        "enum": AGENT_CLIS,
+                        "description": "Coding CLI to run. Other programs cannot be started with this tool."
                     },
                     "model": {
                         "type": "string",
@@ -279,6 +281,11 @@ pub fn tool_definitions() -> Vec<Value> {
                     "prompt": {
                         "type": "string",
                         "description": "Initial prompt when action is spawn."
+                    },
+                    "permission_mode": {
+                        "type": "string",
+                        "enum": SPAWN_PERMISSION_MODES,
+                        "description": "Permission mode of the spawned agent. Without it a headless claude worker cannot edit files; accept-edits lets it edit its workspace. An agy worker can edit files in its workspace without it. Limited to these modes because an agent, not the user, chooses it here."
                     },
                     "reason": {
                         "type": "string",
@@ -463,6 +470,9 @@ async fn dispatch_tool(
 
             let target_agent_id = optional_string(args, "target_agent_id");
             let cli = optional_string(args, "cli");
+            if let Some(cli) = &cli {
+                check_agent_cli(cli)?;
+            }
             let model = optional_string(args, "model");
             let effort = match optional_string(args, "effort") {
                 Some(raw) => Some(EffortLevel::from_str(&raw)?),
@@ -473,16 +483,19 @@ async fn dispatch_tool(
             let reason = optional_string(args, "reason");
 
             let spawn = if action == "spawn" {
-                let worker_name = name
-                    .or_else(|| target_agent_id.clone())
-                    .ok_or_else(|| {
-                        RlyError::InvalidArgument(
-                            "rly_team_control spawn requires `name`".to_string(),
-                        )
-                    })?;
+                let worker_name = name.or_else(|| target_agent_id.clone()).ok_or_else(|| {
+                    RlyError::InvalidArgument("rly_team_control spawn requires `name`".to_string())
+                })?;
                 let worker_cli = cli.clone().ok_or_else(|| {
                     RlyError::InvalidArgument("rly_team_control spawn requires `cli`".to_string())
                 })?;
+                let extra_args = match optional_string(args, "permission_mode") {
+                    Some(mode) => {
+                        check_spawn_permission_mode(&mode)?;
+                        permission_mode_args(&worker_cli, &mode)?
+                    }
+                    None => Vec::new(),
+                };
                 Some(SpawnAgentRequest {
                     name: worker_name,
                     role: Some(AgentRole::Worker),
@@ -493,7 +506,7 @@ async fn dispatch_tool(
                     prompt,
                     workspace_name: None,
                     cli_binary_override: None,
-                    extra_args: Vec::new(),
+                    extra_args,
                     env: BTreeMap::new(),
                     dry_run: false,
                 })
@@ -544,6 +557,36 @@ async fn dispatch_tool(
     }
 }
 
+/// CLIs a Lead agent may start. Relay runs any other name as a program of its own, outside every
+/// confinement, so that choice is left to people.
+const AGENT_CLIS: [&str; 4] = ["claude", "claude-code", "agy", "antigravity"];
+
+fn check_agent_cli(cli: &str) -> Result<()> {
+    if AGENT_CLIS.contains(&cli) {
+        return Ok(());
+    }
+    Err(RlyError::InvalidArgument(format!(
+        "`{cli}` cannot be started through rly_team_control (only {}); the user can start other \
+         programs with `rly run --cli`",
+        AGENT_CLIS.join(", ")
+    )))
+}
+
+/// Permission modes a Lead agent may give to a worker. `auto` is left to people.
+const SPAWN_PERMISSION_MODES: [&str; 2] = ["accept-edits", "plan"];
+
+fn check_spawn_permission_mode(mode: &str) -> Result<()> {
+    if SPAWN_PERMISSION_MODES.contains(&mode) {
+        return Ok(());
+    }
+    Err(RlyError::InvalidArgument(format!(
+        "permission mode `{mode}` cannot be set through rly_team_control (only {}); the user can \
+         set other modes with `rly run --permission-mode` or `permission_mode` in the team \
+         blueprint",
+        SPAWN_PERMISSION_MODES.join(" and ")
+    )))
+}
+
 fn normalize_bus_channel(target: &str, pin_decision: bool) -> String {
     let trimmed = target.trim();
     if trimmed.starts_with('#') || trimmed.starts_with("dm:") {
@@ -580,7 +623,9 @@ fn optional_string_array(args: &Value, key: &str) -> Result<Vec<String>> {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 let s = item.as_str().ok_or_else(|| {
-                    RlyError::InvalidArgument(format!("argument `{key}` must be an array of strings"))
+                    RlyError::InvalidArgument(format!(
+                        "argument `{key}` must be an array of strings"
+                    ))
                 })?;
                 out.push(s.to_string());
             }
@@ -687,8 +732,8 @@ mod tests {
         assert!(text.contains("Lead-only"));
     }
 
-    #[tokio::test]
-    async fn bus_post_forwards_to_daemon_client() {
+    /// A daemon that answers one request with `body` and yields the raw request text.
+    async fn one_shot_daemon(body: String) -> (DaemonHttpClient, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -696,17 +741,6 @@ mod tests {
             let mut buf = vec![0u8; 8192];
             let n = socket.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
-
-            let msg = AgentMessage {
-                id: "01JMSG00000000000000000001".to_string(),
-                channel: "#team-decisions".to_string(),
-                from_agent: "worker-1".to_string(),
-                state_node_id: String::new(),
-                pinned: true,
-                body: "Use Zod v4".to_string(),
-                timestamp_ms: 1_700_000_000_000,
-            };
-            let body = serde_json::to_string(&msg).unwrap();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -716,7 +750,6 @@ mod tests {
             let _ = socket.shutdown().await;
             req
         });
-
         let client = DaemonHttpClient::from_lock(DaemonLockInfo {
             pid: 99,
             host: "127.0.0.1".to_string(),
@@ -726,6 +759,108 @@ mod tests {
             started_at_ms: 1_700_000_000_000,
             version: "0.1.0".to_string(),
         });
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn spawn_turns_a_permission_mode_into_the_clis_own_arguments() {
+        let spawn = |cli: &str, mode: &str| {
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "rly_team_control", "arguments": {
+                    "action": "spawn", "name": "w", "cli": cli, "permission_mode": mode
+                }}
+            })
+            .to_string()
+        };
+
+        let body = r#"{"action":"spawn","status":"ok"}"#.to_string();
+        let (client, server) = one_shot_daemon(body).await;
+        let request = spawn("claude", "accept-edits");
+        let responses = run_session(test_config(AgentRole::Lead), Some(client), &[&request]).await;
+        assert_eq!(responses[0].result.as_ref().unwrap()["isError"], false);
+        let sent = server.await.unwrap();
+        assert!(
+            sent.contains(r#""extra_args":["--permission-mode","acceptEdits"]"#),
+            "{sent}"
+        );
+
+        // `auto` is a mode the CLIs know, but not one for an agent to hand out. Both are rejected
+        // before anything is sent: there is no daemon behind this session.
+        for mode in ["auto", "bypassPermissions"] {
+            let request = spawn("claude", mode);
+            let responses = run_session(test_config(AgentRole::Lead), None, &[&request]).await;
+            let result = responses[0].result.as_ref().unwrap();
+            assert_eq!(result["isError"], true);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains(&format!("`{mode}` cannot be set through rly_team_control"))
+                    && text.contains("`rly run --permission-mode`")
+                    && text.contains("team blueprint"),
+                "{text}"
+            );
+        }
+
+        let tools = tool_definitions();
+        let control = tools.iter().find(|t| t["name"] == "rly_team_control");
+        let schema = &control.unwrap()["inputSchema"]["properties"]["permission_mode"];
+        assert_eq!(schema["enum"], json!(["accept-edits", "plan"]));
+    }
+
+    #[tokio::test]
+    async fn team_control_starts_only_agent_clis() {
+        let call = |action: &str, cli: &str| {
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "rly_team_control", "arguments": {
+                    "action": action, "name": "w", "target_agent_id": "w", "cli": cli, "model": "m"
+                }}
+            })
+            .to_string()
+        };
+        // Rejected before anything is sent: there is no daemon behind this session.
+        for action in ["spawn", "escalate"] {
+            for cli in ["powershell", "pty", "agy.exe", "/bin/sh", "Claude"] {
+                let request = call(action, cli);
+                let responses = run_session(test_config(AgentRole::Lead), None, &[&request]).await;
+                let result = responses[0].result.as_ref().unwrap();
+                assert_eq!(result["isError"], true);
+                let text = result["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    text.contains(&format!("`{cli}` cannot be started through")),
+                    "{action}: {text}"
+                );
+            }
+            for cli in AGENT_CLIS {
+                let body = json!({ "action": action, "status": "ok" }).to_string();
+                let (client, server) = one_shot_daemon(body).await;
+                let request = call(action, cli);
+                let lead = test_config(AgentRole::Lead);
+                let responses = run_session(lead, Some(client), &[&request]).await;
+                assert_eq!(responses[0].result.as_ref().unwrap()["isError"], false);
+                let sent = server.await.unwrap();
+                assert!(sent.contains(&format!(r#""cli":"{cli}""#)), "{sent}");
+            }
+        }
+
+        let tools = tool_definitions();
+        let control = tools.iter().find(|t| t["name"] == "rly_team_control");
+        let schema = &control.unwrap()["inputSchema"]["properties"]["cli"];
+        assert_eq!(schema["enum"], json!(AGENT_CLIS));
+    }
+
+    #[tokio::test]
+    async fn bus_post_forwards_to_daemon_client() {
+        let msg = AgentMessage {
+            id: "01JMSG00000000000000000001".to_string(),
+            channel: "#team-decisions".to_string(),
+            from_agent: "worker-1".to_string(),
+            state_node_id: String::new(),
+            pinned: true,
+            body: "Use Zod v4".to_string(),
+            timestamp_ms: 1_700_000_000_000,
+        };
+        let (client, server) = one_shot_daemon(serde_json::to_string(&msg).unwrap()).await;
 
         let responses = run_session(
             test_config(AgentRole::Lead),

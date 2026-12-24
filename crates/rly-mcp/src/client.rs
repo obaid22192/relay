@@ -6,19 +6,20 @@ use reqwest::{header, Client, Response, StatusCode};
 use rly_core::{
     daemon_lock_path, AgentMessage, AlertsQuery, ApiComputeRequest, ApiErrorBody,
     ApiHandoffRequest, BusMessagesQuery, BusSendRequest, CheckpointApiRequest,
-    CheckpointApiResponse, DaemonLockInfo, DaemonStatusResponse, ForkApiRequest, GateRunOutcome,
-    GateStatus, HandoffOutcome, HealthResponse, HookPreEditRequest, HookPreEditResponse,
-    JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseReleaseResponse, LeaseTouchRequest,
-    LeaseTouchResponse, LeasesQuery, LeasesResponse, PendingApproval, PromoteApiRequest, PromoteResult,
-    PromptAgentRequest,
-    ResolveApprovalRequest, ResolveApprovalResponse, Result, RewindApiRequest, RewindApiResponse,
-    RlyError, RuntimeAgentInfo, SelfHealResponse, SemanticAlert, SpawnAgentRequest, TeamBlueprint,
-    TeamControlRequest, TeamControlResponse, TeamUpRequest, TeamUpResponse, TelemetryIngestRequest,
-    TelemetryIngestResponse, WorkspaceRecord, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS,
-    ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_FORK,
-    ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT,
-    ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC,
-    ROUTE_SHUTDOWN, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL,
+    CheckpointApiResponse, DaemonLockInfo, DaemonStatusResponse, DashboardSnapshot, ForkApiRequest,
+    GateRunOutcome, GateStatus, HandoffOutcome, HealthResponse, HookPreEditRequest,
+    HookPreEditResponse, JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest,
+    LeaseReleaseResponse, LeaseTouchRequest, LeaseTouchResponse, LeasesQuery, LeasesResponse,
+    PendingApproval, PromoteApiRequest, PromoteResult, PromptAgentRequest, ResolveApprovalRequest,
+    ResolveApprovalResponse, Result, RewindApiRequest, RewindApiResponse, RlyError,
+    RuntimeAgentInfo, SelfHealResponse, SemanticAlert, SpawnAgentRequest, StateNode, StatesQuery,
+    StatesResponse, TeamBlueprint, TeamControlRequest, TeamControlResponse, TeamUpRequest,
+    TeamUpResponse, TelemetryIngestRequest, TelemetryIngestResponse, WorkspaceRecord, ROUTE_AGENTS,
+    ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND,
+    ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK, ROUTE_GATE_HEAL, ROUTE_GATE_RUN,
+    ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_LEASES_RELEASE,
+    ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN, ROUTE_STATES,
+    ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WORKSPACES,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -237,10 +238,7 @@ impl DaemonHttpClient {
         agent_id: &str,
         req: &TelemetryIngestRequest,
     ) -> Result<TelemetryIngestResponse> {
-        let route = format!(
-            "{ROUTE_AGENTS}/{}/telemetry",
-            encode_path_segment(agent_id)
-        );
+        let route = format!("{ROUTE_AGENTS}/{}/telemetry", encode_path_segment(agent_id));
         self.post_json(&route, req).await
     }
 
@@ -312,15 +310,50 @@ impl DaemonHttpClient {
             .send()
             .await
             .map_err(|e| RlyError::Daemon(format!("POST {ROUTE_PROMOTE} failed: {e}")))?;
-        // An unknown workspace is a 404 with a JSON body; an unknown route has none.
+        self.reject_unknown_route(&resp, "cannot promote yet")?;
+        parse_json_response(resp, ROUTE_PROMOTE).await
+    }
+
+    /// Tell an rlyd without the route from a 404 about its contents: an unknown workspace is a
+    /// 404 with a JSON body; an unknown route has none.
+    fn reject_unknown_route(&self, resp: &Response, lacks: &str) -> Result<()> {
         if resp.status() == StatusCode::NOT_FOUND && resp.content_length() == Some(0) {
             return Err(RlyError::Daemon(format!(
-                "the running rlyd (version {}) cannot promote yet; restart it (`rly daemon stop`) \
-                 and try again",
+                "the running rlyd (version {}) {lacks}; restart it (`rly daemon stop`) and try \
+                 again",
                 self.lock.version
             )));
         }
-        parse_json_response(resp, ROUTE_PROMOTE).await
+        Ok(())
+    }
+
+    /// Everything an operator surface draws, in one call (`GET /api/v1/dashboard`).
+    pub async fn dashboard(&self) -> Result<DashboardSnapshot> {
+        let resp = self
+            .http
+            .get(self.url(ROUTE_DASHBOARD))
+            .header(header::AUTHORIZATION, self.auth_header_value())
+            .send()
+            .await
+            .map_err(|e| RlyError::Daemon(format!("GET {ROUTE_DASHBOARD} failed: {e}")))?;
+        self.reject_unknown_route(&resp, "has no dashboard yet")?;
+        parse_json_response(resp, ROUTE_DASHBOARD).await
+    }
+
+    /// The newest state nodes, oldest first, with shortened reports (`GET /api/v1/states`).
+    pub async fn states(&self, query: &StatesQuery) -> Result<StatesResponse> {
+        self.get_json_with_query(ROUTE_STATES, query).await
+    }
+
+    /// One state node with its full verification report (`GET /api/v1/states/:id`).
+    pub async fn state(&self, id_or_prefix: &str) -> Result<StateNode> {
+        let route = format!("{ROUTE_STATES}/{}", encode_path_segment(id_or_prefix));
+        self.get_json(&route).await
+    }
+
+    /// All workspaces (`GET /api/v1/workspaces`).
+    pub async fn workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
+        self.get_json(ROUTE_WORKSPACES).await
     }
 
     pub async fn gate_status(&self) -> Result<GateStatus> {
@@ -520,9 +553,8 @@ mod tests {
 
     #[tokio::test]
     async fn probe_tells_live_stale_and_unresponsive_daemons_apart() {
-        let probe = |port| {
-            DaemonHttpClient::probe(sample_lock(port, "tok"), Duration::from_secs(5))
-        };
+        let probe =
+            |port| DaemonHttpClient::probe(sample_lock(port, "tok"), Duration::from_secs(5));
 
         let (port, _server) = spawn_mock_http_server("200 OK", "{}".to_string()).await;
         assert!(probe(port).await.unwrap().is_some());
@@ -603,11 +635,8 @@ mod tests {
 
     #[tokio::test]
     async fn json_rpc_roundtrip_over_rpc_route() {
-        let body = serde_json::to_string(&JsonRpcResponse::ok(
-            json!(1),
-            json!({ "status": "ok" }),
-        ))
-        .unwrap();
+        let body = serde_json::to_string(&JsonRpcResponse::ok(json!(1), json!({ "status": "ok" })))
+            .unwrap();
         let (port, server) = spawn_mock_http_server("200 OK", body).await;
 
         let client = DaemonHttpClient::from_lock(sample_lock(port, "tok-rpc"));
@@ -759,6 +788,81 @@ mod tests {
             assert!(err.contains(expected), "{err}");
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn operator_routes_send_their_paths_and_parse_typed_bodies() {
+        let states = StatesResponse {
+            nodes: Vec::new(),
+            total: 7,
+        };
+        let (port, server) =
+            spawn_mock_http_server("200 OK", serde_json::to_string(&states).unwrap()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let query = StatesQuery {
+            workspace: Some("ws-auth".to_string()),
+            limit: Some(5),
+        };
+        assert_eq!(client.states(&query).await.unwrap(), states);
+        assert!(server
+            .await
+            .unwrap()
+            .starts_with("GET /api/v1/states?workspace=ws-auth&limit=5 HTTP/1.1"));
+
+        let (port, server) = spawn_mock_http_server("200 OK", "[]".to_string()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        assert!(client.workspaces().await.unwrap().is_empty());
+        assert!(server
+            .await
+            .unwrap()
+            .starts_with("GET /api/v1/workspaces HTTP/1.1"));
+
+        let missing = r#"{"error":"StateNode not found: 01J/x","code":"state_node_not_found"}"#;
+        let (port, server) = spawn_mock_http_server("404 Not Found", missing.to_string()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let err = client.state("01J/x").await.unwrap_err().to_string();
+        assert!(err.contains("StateNode not found"), "{err}");
+        assert!(server
+            .await
+            .unwrap()
+            .starts_with("GET /api/v1/states/01J%2Fx HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_parses_the_snapshot_and_names_an_old_daemon() {
+        let body = json!({
+            "generated_at_ms": 1,
+            "status": {
+                "pid": 4242, "host": "127.0.0.1", "port": 7501, "repo_root": "/repo",
+                "active_team": null, "governance_mode": "supervised",
+                "agents": [], "telemetry": [], "pending_approvals": [],
+                "gate": {
+                    "shadow_main_tree_sha": null, "shadow_workspace_path": "/repo/.relay/shadow",
+                    "queued_nodes": [], "integrated_nodes": [], "failed_nodes": [],
+                    "conflict_nodes": []
+                }
+            },
+            "workspaces": [], "nodes": [], "nodes_total": 0,
+            "gate_activity": { "running": false },
+            "self_heal": {
+                "auto_run": true, "self_heal": true, "max_attempts": 3, "agents": []
+            },
+            "leases": [], "promote_target_branch": "main"
+        });
+        let (port, server) = spawn_mock_http_server("200 OK", body.to_string()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let snapshot = client.dashboard().await.unwrap();
+        assert_eq!(snapshot.promote_target_branch, "main");
+        assert_eq!(snapshot.status.pid, 4242);
+        assert!(server
+            .await
+            .unwrap()
+            .starts_with("GET /api/v1/dashboard HTTP/1.1"));
+
+        let (port, _server) = spawn_mock_http_server("404 Not Found", String::new()).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let err = client.dashboard().await.unwrap_err().to_string();
+        assert!(err.contains("has no dashboard yet; restart it"), "{err}");
     }
 
     #[test]

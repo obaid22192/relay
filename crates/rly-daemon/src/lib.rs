@@ -1,5 +1,7 @@
+mod approvals;
 pub mod auth;
 pub mod bus;
+pub mod dashboard;
 pub mod leases;
 pub mod lock;
 pub mod routes;
@@ -15,6 +17,10 @@ mod slice3_tests;
 mod tests;
 #[cfg(test)]
 mod wave4_tests;
+#[cfg(test)]
+mod wave5_control_tests;
+#[cfg(test)]
+mod wave5_tests;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,8 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rly_core::{
-    ensure_relay_dirs, load_config, now_ms, relay_db_path, DaemonLockInfo, GitCliPlumbing,
-    GitPlumbing, Result, RlyError, SqliteStateStore, StateStore, TeamUpRequest,
+    ensure_relay_dirs, ensure_supported_git, load_config, now_ms, relay_db_path, DaemonLockInfo,
+    GitCliPlumbing, GitPlumbing, Result, RlyError, SqliteStateStore, StateStore, TeamUpRequest,
     DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT,
 };
 use rly_gate::ShadowGateEngine;
@@ -62,6 +68,7 @@ pub struct DaemonHandle {
     listener_task: Option<JoinHandle<()>>,
     watcher_task: Option<JoinHandle<()>>,
     gate_task: Option<JoinHandle<()>>,
+    saver_task: Option<JoinHandle<()>>,
 }
 
 impl DaemonHandle {
@@ -82,6 +89,13 @@ impl DaemonHandle {
     pub async fn shutdown(mut self) -> Result<()> {
         self.state.request_shutdown();
 
+        // An agent that is started after `stop_all` would go on running.
+        let started = async {
+            while self.state.is_starting_agents().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), started).await;
         let stop_res = self.state.runtime.stop_all().await;
 
         if let Some(handle) = self.server_task.take() {
@@ -99,6 +113,10 @@ impl DaemonHandle {
             let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
         }
         let _ = tokio::time::timeout(Duration::from_secs(5), self.state.gate_run_lock.lock()).await;
+        if let Some(handle) = self.saver_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+        telemetry::save(&self.state).await;
 
         let lock_res = lock::remove_lock_file(&self.state.repo_root, Some(self.lock_info.pid));
 
@@ -119,13 +137,23 @@ pub(crate) async fn start_daemon_inner(
     config: DaemonConfig,
     runtime_override: Option<RuntimeBackend>,
 ) -> Result<DaemonHandle> {
+    start_daemon_with_git(config, runtime_override, ensure_supported_git).await
+}
+
+pub(crate) async fn start_daemon_with_git(
+    config: DaemonConfig,
+    runtime_override: Option<RuntimeBackend>,
+    check_git: fn() -> Result<()>,
+) -> Result<DaemonHandle> {
+    // First of all: a daemon that cannot work must not leave anything behind.
+    check_git()?;
+
     // Reap any crashed daemon's stale lockfile before starting.
     let _ = lock::reap_stale_lock(&config.repo_root)?;
 
     ensure_relay_dirs(&config.repo_root)?;
-    let store: Arc<dyn StateStore> = Arc::new(SqliteStateStore::open(&relay_db_path(
-        &config.repo_root,
-    ))?);
+    let store: Arc<dyn StateStore> =
+        Arc::new(SqliteStateStore::open(&relay_db_path(&config.repo_root))?);
     let git: Arc<dyn GitPlumbing> = Arc::new(GitCliPlumbing::new(&config.repo_root)?);
     let relay_cfg = load_config(&config.repo_root)?;
     let gate = Arc::new(ShadowGateEngine::new(
@@ -169,7 +197,13 @@ pub(crate) async fn start_daemon_inner(
         shutdown_tx,
     ));
 
+    // Lets a loop that is given up during `restore` reach the Lead of the team to be started.
+    *state.active_team.write().await = config.team.clone();
+
     // What previous daemons left behind, before anything can touch it.
+    if let Err(err) = telemetry::restore(&state).await {
+        warn!(error = %err, "cannot restore telemetry");
+    }
     if let Err(err) = selfheal::restore(&state).await {
         warn!(error = %err, "cannot restore self-heal state");
     }
@@ -180,6 +214,7 @@ pub(crate) async fn start_daemon_inner(
     let listener_task = telemetry::spawn_stream_listener(Arc::clone(&state));
     let watcher_task = watcher::spawn_workspace_watcher(Arc::clone(&state));
     let gate_task = selfheal::spawn_gate_worker(Arc::clone(&state));
+    let saver_task = telemetry::spawn_saver(Arc::clone(&state));
     let router = server::build_router(Arc::clone(&state));
     let server_task = tokio::spawn(async move {
         if let Err(err) = server::serve_until_shutdown(listener, router, shutdown_rx).await {
@@ -194,6 +229,7 @@ pub(crate) async fn start_daemon_inner(
         listener_task: Some(listener_task),
         watcher_task,
         gate_task: Some(gate_task),
+        saver_task: Some(saver_task),
     };
 
     if let Some(team_name) = config.team {

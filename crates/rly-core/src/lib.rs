@@ -16,15 +16,18 @@ pub use config::{
     teams_dir, workspaces_dir, write_default_config,
 };
 pub use error::{Result, RlyError};
-pub use git::GitCliPlumbing;
+pub use git::{
+    check_git_version, ensure_supported_git, installed_git_version, parse_git_version,
+    GitCliPlumbing, MIN_GIT_VERSION,
+};
 pub use runtime::*;
 pub use semantic::*;
 pub use store::SqliteStateStore;
 pub use traits::{
     GitPlumbing, PromoteCompiler, ShadowGate, StateStore, WorkspaceDriver, DAEMON_LOCK_FILE,
-    DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_RELEASED_FILES, DAEMON_NS_SELF_HEAL,
-    INDEXES_SUBDIR, NODES_REF_PREFIX, RELAY_CONFIG_FILE, RELAY_DB_FILE, RELAY_DIR, RUNTIME_SUBDIR,
-    SHADOW_MAIN_REF, SHADOW_SUBDIR, TEAMS_SUBDIR, WORKSPACES_SUBDIR,
+    DAEMON_NS_GATE_RUN, DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_RELEASED_FILES, DAEMON_NS_SELF_HEAL,
+    DAEMON_NS_TELEMETRY, INDEXES_SUBDIR, NODES_REF_PREFIX, RELAY_CONFIG_FILE, RELAY_DB_FILE,
+    RELAY_DIR, RUNTIME_SUBDIR, SHADOW_MAIN_REF, SHADOW_SUBDIR, TEAMS_SUBDIR, WORKSPACES_SUBDIR,
 };
 pub use types::*;
 pub use workspace::default_workspace_driver;

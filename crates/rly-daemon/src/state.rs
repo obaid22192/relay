@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -6,21 +7,24 @@ use rly_core::{
     default_workspace_driver, list_team_blueprints, load_team_blueprint, new_ulid, now_ms,
     workspaces_dir, AdapterMode, AgentRole, AgentStatus, AgentTelemetry, ApiComputeRequest,
     ApiHandoffRequest, ApprovalKind, CheckpointApiRequest, ComputeProfile, ContextPolicy,
-    DaemonEvent, DaemonLockInfo, DaemonStatusResponse, EffortLevel, ForkApiRequest, GateRunOutcome,
-    GateStatus, GitPlumbing, GovernanceMode, HandoffOutcome, HandoffRequest, HandoffTrigger,
-    PendingApproval, PromoteApiRequest, PromoteCompiler, PromoteRequest, PromoteResult,
-    RelayConfig, ResolveApprovalResponse, Result, RewindApiRequest, RewindApiResponse, RlyError,
-    RuntimeAgentInfo, SelfHealStatus, ShadowGate, SpawnAgentRequest, SpawnConfig, StateNode,
-    StateStore, StreamEvent, TeamBlueprint, TeamControlRequest, TeamControlResponse, TeamUpRequest,
-    TeamUpResponse, VerificationState, WorkspaceRecord, WorkspaceStatus, NODES_REF_PREFIX,
+    DaemonEvent, DaemonLockInfo, DaemonStatusResponse, EffortLevel, ForkApiRequest, GateActivity,
+    GateRunOutcome, GateStatus, GitPlumbing, GovernanceMode, HandoffOutcome, HandoffRequest,
+    HandoffTrigger, PendingApproval, PromoteApiRequest, PromoteCompiler, PromoteRequest,
+    PromoteResult, RelayConfig, ResolveApprovalResponse, Result, RewindApiRequest,
+    RewindApiResponse, RlyError, RuntimeAgentInfo, SelfHealStatus, ShadowGate, SpawnAgentRequest,
+    SpawnConfig, StateNode, StateStore, StreamEvent, TeamAgentSpec, TeamBlueprint,
+    TeamControlRequest, TeamControlResponse, TeamUpRequest, TeamUpResponse, VerificationState,
+    WorkspaceRecord, WorkspaceStatus, NODES_REF_PREFIX,
 };
 use rly_gate::{ShadowGateEngine, SoftLeaseEngine};
-use rly_runtime::RuntimeManager;
+use rly_runtime::{permission_mode_args, RuntimeManager};
 use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
+use tracing::warn;
 
-use crate::leases::LeaseTracker;
+use crate::approvals::{self, ComputeSwitch};
+use crate::leases::{lock, LeaseTracker};
 use crate::selfheal::{self, OpenPrompt};
-use crate::telemetry::{self, SessionWindow};
+use crate::telemetry::{self, SessionWindow, TelemetryMap};
 
 /// Deferred action attached to a `PendingApproval` so resolving with `approve = true`
 /// executes the exact pending handoff, compute escalation, or worker spawn.
@@ -41,6 +45,8 @@ pub struct AgentPolicyRecord {
     pub context_policy: Option<ContextPolicy>,
     pub pinned_objective: String,
     pub cli_binary_override: Option<PathBuf>,
+    /// What the agent was started with. A handoff carries it over.
+    pub extra_args: Vec<String>,
     pub dry_run: bool,
 }
 
@@ -50,6 +56,7 @@ impl Default for AgentPolicyRecord {
             context_policy: None,
             pinned_objective: "Continue current workspace task".to_string(),
             cli_binary_override: None,
+            extra_args: Vec::new(),
             dry_run: false,
         }
     }
@@ -144,6 +151,17 @@ impl RuntimeBackend {
     }
 }
 
+/// Shows the gate as running until dropped, however the run ends.
+pub struct RunningGate<'a> {
+    activity: &'a std::sync::Mutex<GateActivity>,
+}
+
+impl Drop for RunningGate<'_> {
+    fn drop(&mut self) {
+        *lock(self.activity) = GateActivity::default();
+    }
+}
+
 /// Shared daemon state owned by `rlyd` across HTTP, JSON-RPC, WebSocket, and background tasks.
 pub struct DaemonState {
     pub repo_root: PathBuf,
@@ -157,11 +175,13 @@ pub struct DaemonState {
     pub shutdown_tx: watch::Sender<bool>,
     pub active_team: RwLock<Option<String>>,
     pub governance_mode: RwLock<GovernanceMode>,
-    pub telemetry: RwLock<BTreeMap<String, AgentTelemetry>>,
+    pub telemetry: TelemetryMap,
     /// Context-window facts behind `telemetry`, keyed by agent id.
     pub session_windows: std::sync::Mutex<BTreeMap<String, SessionWindow>>,
     pub agent_policies: RwLock<BTreeMap<String, AgentPolicyRecord>>,
+    /// An unresolved approval without an action is being carried out right now.
     pub approvals: RwLock<BTreeMap<String, (PendingApproval, Option<DeferredApprovalAction>)>>,
+    /// Agents that are being handed off. An agent is never handed off twice at the same time.
     pub handoff_in_flight: RwLock<HashSet<String>>,
     pub soft_leases: Arc<SoftLeaseEngine>,
     pub lease_tracker: LeaseTracker,
@@ -169,6 +189,7 @@ pub struct DaemonState {
     pub gate_trigger: Notify,
     /// Held for a whole gate run including its post-processing.
     pub gate_run_lock: Mutex<()>,
+    gate_activity: std::sync::Mutex<GateActivity>,
     /// Closed-loop self-heal state keyed by workspace id. Change it through `selfheal` only, which
     /// also writes it to the store (same for `open_prompts`).
     pub self_heal: RwLock<BTreeMap<String, SelfHealStatus>>,
@@ -204,7 +225,7 @@ impl DaemonState {
             shutdown_tx,
             active_team: RwLock::new(None),
             governance_mode: RwLock::new(GovernanceMode::Autonomous),
-            telemetry: RwLock::new(BTreeMap::new()),
+            telemetry: TelemetryMap::default(),
             session_windows: std::sync::Mutex::new(BTreeMap::new()),
             agent_policies: RwLock::new(BTreeMap::new()),
             approvals: RwLock::new(BTreeMap::new()),
@@ -213,6 +234,7 @@ impl DaemonState {
             lease_tracker: LeaseTracker::default(),
             gate_trigger: Notify::new(),
             gate_run_lock: Mutex::new(()),
+            gate_activity: std::sync::Mutex::new(GateActivity::default()),
             self_heal: RwLock::new(BTreeMap::new()),
             open_prompts: RwLock::new(BTreeMap::new()),
             checkpoint_lock: std::sync::Mutex::new(()),
@@ -248,7 +270,45 @@ impl DaemonState {
         *self.shutdown_tx.borrow()
     }
 
+    /// Whether a handoff or an approved action, which go on without their client, is running.
+    pub async fn is_starting_agents(&self) -> bool {
+        !self.handoff_in_flight.read().await.is_empty()
+            || self
+                .approvals
+                .read()
+                .await
+                .values()
+                .any(|(approval, action)| !approval.resolved && action.is_none())
+    }
+
+    pub fn gate_activity(&self) -> GateActivity {
+        lock(&self.gate_activity).clone()
+    }
+
+    /// Announce a gate run over `state_ids`. Call it with `gate_run_lock` held.
+    pub fn begin_gate_run(&self, state_ids: Vec<String>) -> RunningGate<'_> {
+        let started_at_ms = now_ms();
+        *lock(&self.gate_activity) = GateActivity {
+            running: true,
+            started_at_ms: Some(started_at_ms),
+            state_ids: state_ids.clone(),
+        };
+        self.broadcast(DaemonEvent::GateRunStarted {
+            state_ids,
+            started_at_ms,
+        });
+        RunningGate {
+            activity: &self.gate_activity,
+        }
+    }
+
     pub async fn status(&self) -> Result<DaemonStatusResponse> {
+        let gate = self.gate_status().await?;
+        Ok(self.status_with(gate).await)
+    }
+
+    /// `status` around gate lists that have been read already.
+    pub async fn status_with(&self, gate: GateStatus) -> DaemonStatusResponse {
         let agents = self.runtime.list_agents().await;
         let telemetry: Vec<AgentTelemetry> =
             self.telemetry.read().await.values().cloned().collect();
@@ -262,9 +322,8 @@ impl DaemonState {
             .collect();
         let active_team = self.active_team.read().await.clone();
         let governance_mode = *self.governance_mode.read().await;
-        let gate = self.gate_status().await?;
 
-        Ok(DaemonStatusResponse {
+        DaemonStatusResponse {
             pid: self.lock_info.pid,
             host: self.lock_info.host.clone(),
             port: self.lock_info.port,
@@ -275,7 +334,7 @@ impl DaemonState {
             telemetry,
             pending_approvals,
             gate,
-        })
+        }
     }
 
     pub fn list_teams(&self) -> Result<Vec<TeamBlueprint>> {
@@ -284,6 +343,12 @@ impl DaemonState {
 
     pub async fn team_up(&self, req: TeamUpRequest) -> Result<TeamUpResponse> {
         let blueprint = load_team_blueprint(&self.repo_root, &req.team_name)?;
+        // Before anything changes: one wrong entry must not leave half a team running.
+        let permission_args = blueprint
+            .agents
+            .iter()
+            .map(blueprint_permission_args)
+            .collect::<Result<Vec<_>>>()?;
         *self.active_team.write().await = Some(blueprint.team.name.clone());
         *self.governance_mode.write().await = blueprint.team.mode;
 
@@ -303,7 +368,7 @@ impl DaemonState {
         let mut workspaces = Vec::with_capacity(blueprint.agents.len());
         let mut agents = Vec::with_capacity(blueprint.agents.len());
 
-        for spec in &blueprint.agents {
+        for (spec, extra_args) in blueprint.agents.iter().zip(permission_args) {
             let compute = ComputeProfile {
                 cli: spec.cli.clone(),
                 model: spec.default_model.clone(),
@@ -318,6 +383,7 @@ impl DaemonState {
                     context_policy: spec.context_policy.clone(),
                     pinned_objective: objective.clone(),
                     cli_binary_override: cli_override.clone(),
+                    extra_args: extra_args.clone(),
                     dry_run: req.dry_run,
                 },
             );
@@ -338,11 +404,12 @@ impl DaemonState {
                 agy_mode: None,
                 env: BTreeMap::new(),
                 cli_binary_override: cli_override,
-                extra_args: Vec::new(),
+                extra_args,
             };
 
             let info = self.runtime.spawn_agent(spawn_cfg, req.dry_run).await?;
             self.register_telemetry_from_info(&info).await;
+            selfheal::deliver_missed(self, &info).await;
             workspaces.push(ws);
             agents.push(info);
         }
@@ -369,15 +436,7 @@ impl DaemonState {
             .unwrap_or(agent_name);
 
         let role = req.role.unwrap_or(AgentRole::Worker);
-        let compute = ComputeProfile {
-            cli: req.cli.clone(),
-            model: req
-                .model
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "default".to_string()),
-            effort: req.effort.unwrap_or(EffortLevel::Medium),
-        };
+        let compute = approvals::spawn_compute(&req);
 
         let ws = self.ensure_workspace(ws_name, agent_name, role, &compute)?;
         let pinned_decisions_prompt = self.render_pinned_decisions_prompt()?;
@@ -393,6 +452,7 @@ impl DaemonState {
                 context_policy: None,
                 pinned_objective: objective,
                 cli_binary_override: req.cli_binary_override.clone(),
+                extra_args: req.extra_args.clone(),
                 dry_run: req.dry_run,
             },
         );
@@ -418,6 +478,7 @@ impl DaemonState {
 
         let info = self.runtime.spawn_agent(spawn_cfg, req.dry_run).await?;
         self.register_telemetry_from_info(&info).await;
+        selfheal::deliver_missed(self, &info).await;
         Ok(info)
     }
 
@@ -450,7 +511,7 @@ impl DaemonState {
     }
 
     pub async fn handoff_agent(
-        &self,
+        self: &Arc<Self>,
         agent_id: &str,
         req: ApiHandoffRequest,
     ) -> Result<HandoffOutcome> {
@@ -489,11 +550,11 @@ impl DaemonState {
                     format!("Supervised approval required for handoff ({trigger})"),
                     None,
                     Some(trigger),
-                    Some(DeferredApprovalAction::Handoff {
+                    DeferredApprovalAction::Handoff {
                         request: handoff_req,
                         cli_binary_override: policy.cli_binary_override,
                         dry_run: policy.dry_run,
-                    }),
+                    },
                 )
                 .await;
             return Err(RlyError::ApprovalRequired {
@@ -507,9 +568,19 @@ impl DaemonState {
     }
 
     pub async fn compute_switch_agent(
-        &self,
+        self: &Arc<Self>,
         agent_id: &str,
         req: ApiComputeRequest,
+    ) -> Result<HandoffOutcome> {
+        self.compute_switch(agent_id, req, None).await
+    }
+
+    /// `lead`: the agent that asks for the switch and its reason, or `None` for an operator.
+    async fn compute_switch(
+        self: &Arc<Self>,
+        agent_id: &str,
+        req: ApiComputeRequest,
+        lead: Option<(&str, Option<&str>)>,
     ) -> Result<HandoffOutcome> {
         let workspace_id = self.resolve_agent_workspace(agent_id).await?;
         let policy = self
@@ -540,21 +611,24 @@ impl DaemonState {
 
         let mode = *self.governance_mode.read().await;
         if mode == GovernanceMode::Supervised && !req.force {
+            let switch = ComputeSwitch {
+                agent_id,
+                compute: &target_compute,
+                extra_args: &policy.extra_args,
+                summary: handoff_req.summary.as_deref(),
+            };
             let approval = self
                 .create_pending_approval(
                     ApprovalKind::ComputeEscalation,
                     agent_id,
-                    format!(
-                        "Supervised approval required for compute switch to {}/{}/{}",
-                        target_compute.cli, target_compute.model, target_compute.effort
-                    ),
+                    approvals::compute_reason(lead, &switch),
                     Some(target_compute),
                     Some(HandoffTrigger::ComputeEscalation),
-                    Some(DeferredApprovalAction::Handoff {
+                    DeferredApprovalAction::Handoff {
                         request: handoff_req,
                         cli_binary_override: cli_override,
                         dry_run: policy.dry_run,
-                    }),
+                    },
                 )
                 .await;
             return Err(RlyError::ApprovalRequired {
@@ -570,6 +644,66 @@ impl DaemonState {
     /// Execute a `Checkpoint -> HandoffBrief -> Respawn` transition through `RuntimeBackend`,
     /// update live telemetry, and broadcast `HandoffCompleted` + `TelemetryUpdate`.
     pub async fn execute_handoff_now(
+        self: &Arc<Self>,
+        req: HandoffRequest,
+        cli_binary_override: Option<PathBuf>,
+        dry_run: bool,
+    ) -> Result<HandoffOutcome> {
+        let agent_id = req.agent_id.clone();
+        self.handoff_unless_running(req, cli_binary_override, dry_run)
+            .await?
+            .ok_or_else(|| {
+                RlyError::Handoff(format!("agent `{agent_id}` is already being handed off"))
+            })
+    }
+
+    /// `None` when the agent is being handed off already.
+    ///
+    /// Detached from the caller, which may be the very agent (through its MCP bridge) that the
+    /// handoff stops.
+    pub(crate) async fn handoff_unless_running(
+        self: &Arc<Self>,
+        req: HandoffRequest,
+        cli_binary_override: Option<PathBuf>,
+        dry_run: bool,
+    ) -> Result<Option<HandoffOutcome>> {
+        let state = Arc::clone(self);
+        detached("handoff", async move {
+            let agent_id = req.agent_id.clone();
+            if !state
+                .handoff_in_flight
+                .write()
+                .await
+                .insert(agent_id.clone())
+            {
+                return Ok(None);
+            }
+            // Checked after the insert: from then on, a shutdown waits for this handoff.
+            let result = if state.is_shutting_down() {
+                Err(RlyError::Daemon("rlyd is shutting down".to_string()))
+            } else {
+                let status_before = state.telemetry.write().await.get_mut(&agent_id).map(|tel| {
+                    tel.updated_at_ms = now_ms();
+                    std::mem::replace(&mut tel.status, AgentStatus::HandingOff)
+                });
+                // A task of its own, so that this one can still tidy up after a panic in it.
+                let run = Arc::clone(&state);
+                let result = detached("handoff", async move {
+                    run.run_handoff(req, cli_binary_override, dry_run).await
+                })
+                .await;
+                if result.is_err() {
+                    state.end_failed_handoff(&agent_id, status_before).await;
+                }
+                result
+            };
+            state.handoff_in_flight.write().await.remove(&agent_id);
+            result.map(Some)
+        })
+        .await
+    }
+
+    async fn run_handoff(
         &self,
         req: HandoffRequest,
         cli_binary_override: Option<PathBuf>,
@@ -577,11 +711,6 @@ impl DaemonState {
     ) -> Result<HandoffOutcome> {
         let agent_id = req.agent_id.clone();
         let workspace_id = req.workspace_id.clone();
-
-        if let Some(tel) = self.telemetry.write().await.get_mut(&agent_id) {
-            tel.status = AgentStatus::HandingOff;
-            tel.updated_at_ms = now_ms();
-        }
 
         let outcome = self
             .runtime
@@ -591,7 +720,7 @@ impl DaemonState {
         let updated_tel = {
             let mut map = self.telemetry.write().await;
             let entry = map.entry(agent_id.clone()).or_insert_with(|| {
-                self.new_telemetry(&agent_id, workspace_id, outcome.new_compute.clone())
+                self.new_telemetry(&agent_id, workspace_id.clone(), outcome.new_compute.clone())
             });
             entry.compute = outcome.new_compute.clone();
             entry.status = AgentStatus::Running;
@@ -604,6 +733,10 @@ impl DaemonState {
             entry.clone()
         };
 
+        self.broadcast(DaemonEvent::StateNodeCreated {
+            node: outcome.anchored_state_node.clone(),
+        });
+        self.broadcast_workspace(&workspace_id);
         self.broadcast(DaemonEvent::HandoffCompleted {
             outcome: Box::new(outcome.clone()),
         });
@@ -615,6 +748,26 @@ impl DaemonState {
         Ok(outcome)
     }
 
+    /// Show what a failed handoff left behind: the old process, or none.
+    async fn end_failed_handoff(&self, agent_id: &str, status_before: Option<AgentStatus>) {
+        let left = self.runtime.get_agent(agent_id).await;
+        let pid = left.as_ref().and_then(|agent| agent.pid);
+        let mut telemetry = self.telemetry.write().await;
+        let Some(tel) = telemetry.get_mut(agent_id) else {
+            return;
+        };
+        tel.status = match (left, status_before) {
+            (Some(_), Some(before)) if pid == tel.pid => before,
+            (Some(agent), _) => agent.status,
+            (None, _) => AgentStatus::Stopped,
+        };
+        tel.pid = pid;
+        tel.updated_at_ms = now_ms();
+        self.broadcast(DaemonEvent::TelemetryUpdate {
+            telemetry: tel.clone(),
+        });
+    }
+
     pub async fn create_pending_approval(
         &self,
         kind: ApprovalKind,
@@ -622,7 +775,7 @@ impl DaemonState {
         reason: String,
         requested_compute: Option<ComputeProfile>,
         trigger: Option<HandoffTrigger>,
-        deferred: Option<DeferredApprovalAction>,
+        action: DeferredApprovalAction,
     ) -> PendingApproval {
         let approval = PendingApproval {
             id: new_ulid(),
@@ -638,13 +791,14 @@ impl DaemonState {
         self.approvals
             .write()
             .await
-            .insert(approval.id.clone(), (approval.clone(), deferred));
+            .insert(approval.id.clone(), (approval.clone(), Some(action)));
         self.broadcast(DaemonEvent::ApprovalRequired {
             approval: approval.clone(),
         });
         approval
     }
 
+    /// Oldest first: they are kept by id, and `new_ulid` only counts up.
     pub async fn list_approvals(&self) -> Vec<PendingApproval> {
         self.approvals
             .read()
@@ -654,12 +808,26 @@ impl DaemonState {
             .collect()
     }
 
+    /// Answer an approval, and carry out its action when it is approved. An action that fails
+    /// leaves the approval pending, with the error in its reason, to be tried again or rejected.
     pub async fn resolve_approval(
-        &self,
+        self: &Arc<Self>,
         approval_id: &str,
         approve: bool,
     ) -> Result<ResolveApprovalResponse> {
-        let (approval, deferred) = {
+        let (state, approval_id) = (Arc::clone(self), approval_id.to_string());
+        detached("approval", async move {
+            state.carry_out_approval(&approval_id, approve).await
+        })
+        .await
+    }
+
+    async fn carry_out_approval(
+        self: &Arc<Self>,
+        approval_id: &str,
+        approve: bool,
+    ) -> Result<ResolveApprovalResponse> {
+        let action = {
             let mut guard = self.approvals.write().await;
             let entry = guard.get_mut(approval_id).ok_or_else(|| {
                 RlyError::InvalidArgument(format!("approval `{approval_id}` not found"))
@@ -669,38 +837,76 @@ impl DaemonState {
                     "approval `{approval_id}` is already resolved"
                 )));
             }
-            entry.0.resolved = true;
-            entry.0.approved = Some(approve);
-            let deferred = entry.1.take();
-            (entry.0.clone(), deferred)
+            entry.1.take().ok_or_else(|| {
+                RlyError::InvalidArgument(format!(
+                    "approval `{approval_id}` is already being carried out"
+                ))
+            })?
         };
-
-        self.broadcast(DaemonEvent::ApprovalResolved {
-            approval: approval.clone(),
-        });
 
         let mut handoff = None;
         if approve {
-            if let Some(action) = deferred {
-                match action {
-                    DeferredApprovalAction::Handoff {
-                        request,
-                        cli_binary_override,
-                        dry_run,
-                    } => {
-                        let outcome = self
-                            .execute_handoff_now(request, cli_binary_override, dry_run)
-                            .await?;
-                        handoff = Some(outcome);
-                    }
-                    DeferredApprovalAction::Spawn { request } => {
-                        let _ = self.spawn_agent(request).await?;
-                    }
+            let done = match action.clone() {
+                // As in `handoff_unless_running`: a shutdown waits for what has got past this.
+                _ if self.is_shutting_down() => {
+                    Err(RlyError::Daemon("rlyd is shutting down".to_string()))
+                }
+                DeferredApprovalAction::Handoff {
+                    request,
+                    cli_binary_override,
+                    dry_run,
+                } => self
+                    .execute_handoff_now(request, cli_binary_override, dry_run)
+                    .await
+                    .map(Some),
+                DeferredApprovalAction::Spawn { request } => {
+                    self.spawn_agent(request).await.map(|_| None)
+                }
+            };
+            match done {
+                Ok(outcome) => handoff = outcome,
+                Err(err) => {
+                    self.reopen_approval(approval_id, action, &err).await;
+                    return Err(err);
                 }
             }
         }
 
+        let approval = {
+            let mut guard = self.approvals.write().await;
+            let (approval, _) = guard
+                .get_mut(approval_id)
+                .expect("approvals are never removed");
+            approval.resolved = true;
+            approval.approved = Some(approve);
+            approval.clone()
+        };
+        self.broadcast(DaemonEvent::ApprovalResolved {
+            approval: approval.clone(),
+        });
         Ok(ResolveApprovalResponse { approval, handoff })
+    }
+
+    /// Make an approval whose action failed answerable again.
+    async fn reopen_approval(
+        &self,
+        approval_id: &str,
+        action: DeferredApprovalAction,
+        err: &RlyError,
+    ) {
+        warn!(approval_id, error = %err, "an approved action failed");
+        let mut guard = self.approvals.write().await;
+        let Some((approval, pending)) = guard.get_mut(approval_id) else {
+            return;
+        };
+        let note = approvals::failure_note(err);
+        if !approval.reason.ends_with(&note) {
+            approval.reason.push_str(&note);
+        }
+        *pending = Some(action);
+        self.broadcast(DaemonEvent::ApprovalRequired {
+            approval: approval.clone(),
+        });
     }
 
     pub fn checkpoint(&self, req: CheckpointApiRequest) -> Result<StateNode> {
@@ -794,6 +1000,7 @@ impl DaemonState {
 
         self.store.insert_state_node(&node)?;
         self.store.update_workspace_head(&ws.id, Some(&node.id))?;
+        self.broadcast(DaemonEvent::StateNodeCreated { node: node.clone() });
         if node.ready_for_gate && self.config.gate.auto_run {
             self.gate_trigger.notify_one();
         }
@@ -812,6 +1019,7 @@ impl DaemonState {
 
         self.git.rewind_tree(&ws.id, &ws.path, &node.git_tree_sha)?;
         self.store.update_workspace_head(&ws.id, Some(&node.id))?;
+        self.broadcast_workspace(&ws.id);
 
         Ok(RewindApiResponse {
             workspace_id: ws.id,
@@ -873,6 +1081,9 @@ impl DaemonState {
         };
 
         self.store.insert_workspace(&forked)?;
+        self.broadcast(DaemonEvent::WorkspaceUpdated {
+            workspace: forked.clone(),
+        });
         Ok(forked)
     }
 
@@ -905,9 +1116,15 @@ impl DaemonState {
             if state.is_shutting_down() {
                 return Err(RlyError::Daemon("rlyd is shutting down".to_string()));
             }
-            state
+            // `CheckoutNotSynced` means that the branch did move, but the error has no result to
+            // announce. Snapshots show nothing of a promote, so they are right without the event.
+            let result = state
                 .blocking(move |state| state.gate.promote(&promote))
-                .await
+                .await?;
+            state.broadcast(DaemonEvent::Promoted {
+                result: result.clone(),
+            });
+            Ok(result)
         });
         work.await
             .map_err(|err| RlyError::Daemon(format!("promote task failed: {err}")))?
@@ -920,7 +1137,10 @@ impl DaemonState {
             .map_err(|err| RlyError::Daemon(format!("gate status join error: {err}")))?
     }
 
-    pub async fn team_control(&self, req: TeamControlRequest) -> Result<TeamControlResponse> {
+    pub async fn team_control(
+        self: &Arc<Self>,
+        req: TeamControlRequest,
+    ) -> Result<TeamControlResponse> {
         if req.caller_role != AgentRole::Lead {
             return Err(RlyError::Auth(format!(
                 "team_control action `{}` is restricted to Lead agents (caller `{}` has role `{}`)",
@@ -935,23 +1155,22 @@ impl DaemonState {
                         "team_control action `spawn` requires `spawn` payload".to_string(),
                     )
                 })?;
+                approvals::check_agent_cli(&spawn_req.cli)?;
                 let mode = *self.governance_mode.read().await;
                 if mode == GovernanceMode::Supervised {
                     let worker_name = spawn_req.name.clone();
-                    let reason = req.reason.unwrap_or_else(|| {
-                        format!(
-                            "Lead `{}` requested spawning worker `{}`",
-                            req.caller_agent_id, worker_name
-                        )
-                    });
                     let approval = self
                         .create_pending_approval(
                             ApprovalKind::WorkerSpawn,
                             &worker_name,
-                            reason,
+                            approvals::spawn_reason(
+                                &req.caller_agent_id,
+                                req.reason.as_deref(),
+                                &spawn_req,
+                            ),
+                            Some(approvals::spawn_compute(&spawn_req)),
                             None,
-                            None,
-                            Some(DeferredApprovalAction::Spawn { request: spawn_req }),
+                            DeferredApprovalAction::Spawn { request: spawn_req },
                         )
                         .await;
                     return Ok(TeamControlResponse {
@@ -978,13 +1197,18 @@ impl DaemonState {
                         "team_control action `escalate` requires `target_agent_id`".to_string(),
                     )
                 })?;
-                let compute_req = req.compute.ok_or_else(|| {
+                let mut compute_req = req.compute.ok_or_else(|| {
                     RlyError::InvalidArgument(
                         "team_control action `escalate` requires `compute` payload".to_string(),
                     )
                 })?;
 
-                match self.compute_switch_agent(&target_id, compute_req).await {
+                approvals::check_agent_cli(&compute_req.cli)?;
+                // Only an operator may skip supervision.
+                compute_req.force = false;
+
+                let lead = Some((req.caller_agent_id.as_str(), req.reason.as_deref()));
+                match self.compute_switch(&target_id, compute_req, lead).await {
                     Ok(outcome) => Ok(TeamControlResponse {
                         action: "escalate".to_string(),
                         status: "escalated".to_string(),
@@ -1045,8 +1269,11 @@ impl DaemonState {
         };
         {
             let mut map = self.telemetry.write().await;
+            // The agent's totals go on, whether this or an earlier daemon started them.
             if let Some(previous) = map.get(&info.agent_id) {
                 tel.usage = previous.usage.clone();
+                tel.handoff_count = previous.handoff_count.max(info.handoff_count);
+                tel.consecutive_gate_failures = previous.consecutive_gate_failures;
             }
             telemetry::begin_session(self, &mut tel, info.pid);
             map.insert(info.agent_id.clone(), tel.clone());
@@ -1075,6 +1302,15 @@ impl DaemonState {
             warn_triggered: false,
             compact_triggered: false,
             updated_at_ms: now_ms(),
+        }
+    }
+
+    /// Announce the record of `workspace_id` as it is in the store now.
+    fn broadcast_workspace(&self, workspace_id: &str) {
+        match self.store.get_workspace(workspace_id) {
+            Ok(Some(workspace)) => self.broadcast(DaemonEvent::WorkspaceUpdated { workspace }),
+            Ok(None) => {}
+            Err(err) => warn!(workspace_id, error = %err, "cannot announce the workspace"),
         }
     }
 
@@ -1134,6 +1370,9 @@ impl DaemonState {
         };
 
         self.store.insert_workspace(&ws)?;
+        self.broadcast(DaemonEvent::WorkspaceUpdated {
+            workspace: ws.clone(),
+        });
         Ok(ws)
     }
 
@@ -1148,6 +1387,30 @@ impl DaemonState {
         }
         Ok(Some(out))
     }
+}
+
+/// Run `work` to its end even if the caller goes away: a request is dropped with its connection.
+async fn detached<T: Send + 'static>(
+    what: &str,
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(work)
+        .await
+        .map_err(|err| RlyError::Daemon(format!("{what} task failed: {err}")))?
+}
+
+/// `extra_args` for the permission mode of a blueprint agent. A handoff or compute switch carries
+/// them over like those of `rly run --permission-mode`.
+fn blueprint_permission_args(spec: &TeamAgentSpec) -> Result<Vec<String>> {
+    let Some(mode) = &spec.permission_mode else {
+        return Ok(Vec::new());
+    };
+    permission_mode_args(&spec.cli, mode).map_err(|err| match err {
+        RlyError::InvalidArgument(reason) => {
+            RlyError::InvalidArgument(format!("agent `{}`: {reason}", spec.name))
+        }
+        other => other,
+    })
 }
 
 fn validate_workspace_name(name: &str) -> Result<()> {

@@ -80,7 +80,8 @@ fn claude_adapter_build_command_and_ndjson_parsing() {
     assert_has_flag_value(&spec.args, "--resume", "sess_prev_001");
 
     // 1. Session init
-    let init_line = r#"{"type":"system","subtype":"init","session_id":"sess_abc","model":"claude-sonnet-4"}"#;
+    let init_line =
+        r#"{"type":"system","subtype":"init","session_id":"sess_abc","model":"claude-sonnet-4"}"#;
     match adapter.parse_stream_line(init_line) {
         Some(StreamEvent::SessionInit {
             session_id,
@@ -95,7 +96,8 @@ fn claude_adapter_build_command_and_ndjson_parsing() {
     }
 
     // 2. Assistant text
-    let text_line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Working on auth"}]}}"#;
+    let text_line =
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Working on auth"}]}}"#;
     match adapter.parse_stream_line(text_line) {
         Some(StreamEvent::AssistantText { text, .. }) => {
             assert!(text.contains("Working on auth"));
@@ -171,7 +173,9 @@ fn antigravity_adapter_build_command_and_ndjson_parsing() {
     assert_eq!(adapter_for_cli("agy").cli_name(), "agy");
 
     let cfg = sample_spawn_config("agy", "gemini-4-neon-high", EffortLevel::High);
-    let spec = adapter.build_command(&cfg).expect("Antigravity build_command");
+    let spec = adapter
+        .build_command(&cfg)
+        .expect("Antigravity build_command");
     assert_eq!(spec.program, "agy");
     assert!(
         !spec.args.contains(&"-p".to_string()),
@@ -196,7 +200,9 @@ fn antigravity_adapter_build_command_and_ndjson_parsing() {
     assert_has_flag_value(&spec.args, "--json-schema", r#"{"type":"object"}"#);
     assert_has_flag_value(&spec.args, "--resume", "sess_prev_001");
     assert_eq!(
-        spec.env.get("RLY_HANDOFF_SYSTEM_PROMPT").map(String::as_str),
+        spec.env
+            .get("RLY_HANDOFF_SYSTEM_PROMPT")
+            .map(String::as_str),
         Some("Obey #team-decisions")
     );
 
@@ -215,7 +221,8 @@ fn antigravity_adapter_build_command_and_ndjson_parsing() {
     );
 
     // Real agy 1.6.3 `init` event
-    let init_line = r#"{"event":"init","conversation_id":"conv_999","init":{"model":"gemini-4-neon-high"}}"#;
+    let init_line =
+        r#"{"event":"init","conversation_id":"conv_999","init":{"model":"gemini-4-neon-high"}}"#;
     match adapter.parse_stream_line(init_line) {
         Some(StreamEvent::SessionInit {
             session_id,

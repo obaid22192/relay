@@ -73,7 +73,10 @@ async fn wait_for_pids_reaped(pids: &[u32]) {
     }
     panic!(
         "orphan processes still alive after shutdown: {:?}",
-        pids.iter().copied().filter(|&p| is_pid_alive(p)).collect::<Vec<_>>()
+        pids.iter()
+            .copied()
+            .filter(|&p| is_pid_alive(p))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -89,6 +92,7 @@ async fn multi_call_claude_turn_uses_gauge_not_billing_sum_then_hands_off_and_re
             mode: GovernanceMode::Autonomous,
         },
         agents: vec![TeamAgentSpec {
+            permission_mode: None,
             name: "worker-claude".to_string(),
             role: AgentRole::Worker,
             cli: "claude".to_string(),
@@ -270,9 +274,18 @@ async fn multi_call_claude_turn_uses_gauge_not_billing_sum_then_hands_off_and_re
         "turn 1 costs 0.06, got {}",
         tel1.usage.cost_usd
     );
-    assert_eq!(tel1.handoff_count, 0, "multi-call turn must not trigger false handoff");
-    assert!(!tel1.warn_triggered, "23% utilization must not set warn_triggered");
-    assert!(!tel1.compact_triggered, "23% utilization must not set compact_triggered");
+    assert_eq!(
+        tel1.handoff_count, 0,
+        "multi-call turn must not trigger false handoff"
+    );
+    assert!(
+        !tel1.warn_triggered,
+        "23% utilization must not set warn_triggered"
+    );
+    assert!(
+        !tel1.compact_triggered,
+        "23% utilization must not set compact_triggered"
+    );
 
     let second = client
         .post(format!("{base}/api/v1/agents/worker-claude/prompt"))
@@ -325,7 +338,10 @@ async fn multi_call_claude_turn_uses_gauge_not_billing_sum_then_hands_off_and_re
     )
     .await;
     tracked_pids.push(tel2.pid.expect("respawned agent has a PID"));
-    assert_eq!(tel2.handoff_count, 1, "exactly one handoff for one full context");
+    assert_eq!(
+        tel2.handoff_count, 1,
+        "exactly one handoff for one full context"
+    );
 
     // Billing and cost accumulate across the respawn; only the gauge restarts. Claude's
     // `total_cost_usd` is cumulative for the session (0.06, 0.07, 0.13). The respawned mock may or
@@ -389,6 +405,7 @@ async fn multi_call_agy_turn_uses_gauge_and_config_resolved_context_window() {
             mode: GovernanceMode::Autonomous,
         },
         agents: vec![TeamAgentSpec {
+            permission_mode: None,
             name: "worker-agy".to_string(),
             role: AgentRole::Worker,
             cli: "agy".to_string(),
@@ -514,7 +531,10 @@ async fn multi_call_agy_turn_uses_gauge_and_config_resolved_context_window() {
         "utilization must resolve gemini-4-neon-low to 2_000_000 window (125k/2M = 0.0625), got {}",
         tel.utilization
     );
-    assert_eq!(tel.handoff_count, 0, "6.25% utilization must not trigger handoff");
+    assert_eq!(
+        tel.handoff_count, 0,
+        "6.25% utilization must not trigger handoff"
+    );
     assert!(!tel.warn_triggered && !tel.compact_triggered);
 
     handle.shutdown().await.expect("shutdown daemon");
@@ -534,6 +554,7 @@ async fn mid_turn_usage_never_fires_handoff_from_billing_counters_only() {
             mode: GovernanceMode::Autonomous,
         },
         agents: vec![TeamAgentSpec {
+            permission_mode: None,
             name: "worker-mid".to_string(),
             role: AgentRole::Worker,
             cli: "claude".to_string(),
@@ -625,8 +646,15 @@ async fn mid_turn_usage_never_fires_handoff_from_billing_counters_only() {
     )
     .await;
 
-    assert_eq!(mid_tel.handoff_count, 0, "mid-turn usage must not trigger handoff");
-    assert_eq!(mid_tel.pid, Some(initial_pid), "agent must not be respawned mid-turn");
+    assert_eq!(
+        mid_tel.handoff_count, 0,
+        "mid-turn usage must not trigger handoff"
+    );
+    assert_eq!(
+        mid_tel.pid,
+        Some(initial_pid),
+        "agent must not be respawned mid-turn"
+    );
     assert_eq!(mid_tel.usage.context_used, 60_000);
     assert!((mid_tel.utilization - 0.30).abs() < 0.01);
 
@@ -652,8 +680,10 @@ async fn mid_turn_usage_never_fires_handoff_from_billing_counters_only() {
         .await
         .expect("POST billing-only telemetry");
     assert_eq!(billing_only_resp.status(), StatusCode::OK);
-    let billing_only: TelemetryIngestResponse =
-        billing_only_resp.json().await.expect("parse TelemetryIngestResponse");
+    let billing_only: TelemetryIngestResponse = billing_only_resp
+        .json()
+        .await
+        .expect("parse TelemetryIngestResponse");
     assert!(
         billing_only.handoff.is_none(),
         "billing-only delta must never trigger a handoff when gauge is below compact_at: {billing_only:#?}"
@@ -698,6 +728,7 @@ async fn high_gauge_mid_turn_waits_for_turn_complete_before_triggering_handoff()
             mode: GovernanceMode::Autonomous,
         },
         agents: vec![TeamAgentSpec {
+            permission_mode: None,
             name: "worker-defer".to_string(),
             role: AgentRole::Worker,
             cli: "claude".to_string(),
@@ -787,7 +818,10 @@ async fn high_gauge_mid_turn_waits_for_turn_complete_before_triggering_handoff()
     let still_mid = fetch_agent_telemetry(&client, &base, &lock.token, "worker-defer")
         .await
         .expect("telemetry exists");
-    assert_eq!(still_mid.handoff_count, 0, "handoff still must not fire before TurnComplete");
+    assert_eq!(
+        still_mid.handoff_count, 0,
+        "handoff still must not fire before TurnComplete"
+    );
     assert_eq!(still_mid.pid, Some(initial_pid));
 
     // Once the turn completes (`result` emitted), handoff fires and resets the gauge.
@@ -839,6 +873,7 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
         },
         agents: vec![
             TeamAgentSpec {
+                permission_mode: None,
                 name: "worker-configured".to_string(),
                 role: AgentRole::Worker,
                 cli: "agy".to_string(),
@@ -854,6 +889,7 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
                 }),
             },
             TeamAgentSpec {
+                permission_mode: None,
                 name: "worker-legacy".to_string(),
                 role: AgentRole::Worker,
                 cli: "claude".to_string(),
@@ -918,7 +954,10 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
         .json()
         .await
         .expect("parse r1");
-    assert!(r1.handoff.is_none(), "200k / 1M = 20% must not trigger handoff");
+    assert!(
+        r1.handoff.is_none(),
+        "200k / 1M = 20% must not trigger handoff"
+    );
     assert!(
         (r1.telemetry.utilization - 0.20).abs() < 1e-6,
         "expected utilization 0.20 against 1M config window, got {}",
@@ -1031,12 +1070,22 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
             .json()
             .await
             .expect("parse threshold response");
-        assert_eq!(at.handoff.is_some(), fires, "handoff at gauge {gauge}: {at:#?}");
+        assert_eq!(
+            at.handoff.is_some(),
+            fires,
+            "handoff at gauge {gauge}: {at:#?}"
+        );
         if fires {
             assert_eq!(at.telemetry.handoff_count, 2);
         } else {
-            assert_eq!(at.telemetry.warn_triggered, warned, "warn flag at gauge {gauge}");
-            assert!(!at.telemetry.compact_triggered, "compact flag at gauge {gauge}");
+            assert_eq!(
+                at.telemetry.warn_triggered, warned,
+                "warn flag at gauge {gauge}"
+            );
+            assert!(
+                !at.telemetry.compact_triggered,
+                "compact flag at gauge {gauge}"
+            );
         }
     }
 

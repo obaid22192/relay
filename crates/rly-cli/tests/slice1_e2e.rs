@@ -183,10 +183,7 @@ pub fn health_check() -> bool {
     );
 
     // Promote verified work to canonical branch
-    let promote_val = run_rly_json(
-        &repo.root,
-        &["promote", "--team", "relay-wave1", "--json"],
-    );
+    let promote_val = run_rly_json(&repo.root, &["promote", "--team", "relay-wave1", "--json"]);
     let promote_res: PromoteResult = serde_json::from_value(promote_val.clone())
         .unwrap_or_else(|e| panic!("failed to deserialize PromoteResult: {e}\n{promote_val}"));
 
@@ -276,11 +273,21 @@ fn textual_conflict_quarantine_e2e() {
     run_rly_ok(&repo.root, &["init"]);
     run_rly_ok(
         &repo.root,
-        &["ws", "create", "ws-first", "--agent", "worker-1", "--cli", "claude"],
+        &[
+            "ws", "create", "ws-first", "--agent", "worker-1", "--cli", "claude",
+        ],
     );
     run_rly_ok(
         &repo.root,
-        &["ws", "create", "ws-second", "--agent", "worker-2", "--cli", "agy"],
+        &[
+            "ws",
+            "create",
+            "ws-second",
+            "--agent",
+            "worker-2",
+            "--cli",
+            "agy",
+        ],
     );
 
     let ws_first = resolve_workspace_path(&repo.root, "ws-first");
@@ -344,7 +351,10 @@ fn textual_conflict_quarantine_e2e() {
         VerificationState::Conflict(report) => {
             assert_eq!(second_res.state.status_label(), "CONFLICT");
             assert!(
-                report.conflicts.iter().any(|c| c.file_path.contains("auth.rs")),
+                report
+                    .conflicts
+                    .iter()
+                    .any(|c| c.file_path.contains("auth.rs")),
                 "conflict report should identify src/auth.rs, got {:?}",
                 report
             );
@@ -366,10 +376,7 @@ fn textual_conflict_quarantine_e2e() {
     );
 
     // Promote should promote ws-first and exclude conflicted ws-second
-    let promote_val = run_rly_json(
-        &repo.root,
-        &["promote", "--team", "relay-wave1", "--json"],
-    );
+    let promote_val = run_rly_json(&repo.root, &["promote", "--team", "relay-wave1", "--json"]);
     let promote_res: PromoteResult = serde_json::from_value(promote_val).expect("PromoteResult");
     assert!(promote_res.promoted_state_ids.contains(&first_state.id));
     assert!(!promote_res.promoted_state_ids.contains(&second_state.id));

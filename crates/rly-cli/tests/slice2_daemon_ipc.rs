@@ -63,7 +63,10 @@ async fn daemon_ipc_auth_rpc_ws_and_clean_shutdown() {
 
     // Verify .relay/daemon.json exists and matches lock_info
     let lock_path = daemon_lock_path(&repo.root);
-    assert!(lock_path.exists(), ".relay/daemon.json must exist while daemon is running");
+    assert!(
+        lock_path.exists(),
+        ".relay/daemon.json must exist while daemon is running"
+    );
     let disk_lock: DaemonLockInfo =
         serde_json::from_str(&fs::read_to_string(&lock_path).expect("read daemon.json"))
             .expect("parse daemon.json");
@@ -125,7 +128,10 @@ async fn daemon_ipc_auth_rpc_ws_and_clean_shutdown() {
         .await
         .expect("send status");
     assert_eq!(status_resp.status(), StatusCode::OK);
-    let status: DaemonStatusResponse = status_resp.json().await.expect("parse DaemonStatusResponse");
+    let status: DaemonStatusResponse = status_resp
+        .json()
+        .await
+        .expect("parse DaemonStatusResponse");
     assert_eq!(status.port, lock.port);
 
     // 3. JSON-RPC 2.0 POST /rpc

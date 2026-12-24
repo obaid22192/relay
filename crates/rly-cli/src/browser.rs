@@ -1,0 +1,170 @@
+//! Opening the web page in the default browser.
+//!
+//! Other local users can read the command line of every process, so the session token must not be
+//! on one. It goes into a file only the user can read, whose page leads the browser to the link.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use rly_core::{new_ulid, Result, RlyError};
+
+/// How long the browser has to read the file.
+pub const REDIRECT_LIFETIME: Duration = Duration::from_secs(15);
+
+const FILE_PREFIX: &str = "rly-ui-";
+const FILE_SUFFIX: &str = ".html";
+
+/// Where a redirect file can be put so that only the user, but also their browser, can read it.
+///
+/// `None` on Linux: browsers installed as Snap or Flatpak packages see neither `/tmp` nor hidden
+/// folders, so there is no place that is known to work.
+pub fn redirect_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        // Not `%TEMP%`, which may point to a folder shared with other users.
+        std::env::var_os("LOCALAPPDATA")
+            .map(|local| PathBuf::from(local).join("Temp"))
+            .filter(|dir| dir.is_dir())
+    } else if cfg!(target_os = "macos") {
+        Some(std::env::temp_dir())
+    } else {
+        None
+    }
+}
+
+/// A page that leads to `url`; deleted when dropped.
+#[derive(Debug)]
+pub struct RedirectFile {
+    path: PathBuf,
+}
+
+impl RedirectFile {
+    pub fn create(dir: &Path, url: &str) -> Result<Self> {
+        let path = dir.join(format!("{FILE_PREFIX}{}{FILE_SUFFIX}", new_ulid()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        let redirect = Self { path };
+        file.write_all(redirect_page(url)?.as_bytes())?;
+        Ok(redirect)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RedirectFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn redirect_page(url: &str) -> Result<String> {
+    // A JSON string is a JavaScript string; without `<` it cannot end the script element.
+    let url = serde_json::to_string(url)?.replace('<', "\\u003c");
+    // `replace` leaves no history entry for this file.
+    Ok(format!(
+        "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Relay</title>\n\
+         <script>location.replace({url});</script>\n"
+    ))
+}
+
+/// Delete files that an interrupted run left behind.
+pub fn remove_leftovers(dir: &Path, older_than: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(FILE_PREFIX) && name.ends_with(FILE_SUFFIX)) {
+            continue;
+        }
+        let modified = entry.metadata().and_then(|meta| meta.modified());
+        // A younger one may belong to another `rly ui --open` that is still running.
+        if modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= older_than)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Open a file or address with the program the user has chosen for it.
+pub fn open(target: impl AsRef<std::ffi::OsStr>) -> Result<()> {
+    let mut command = if cfg!(windows) {
+        // Not `cmd /c start`, which would interpret special characters in the address.
+        let mut command = Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else {
+        Command::new("xdg-open")
+    };
+    command
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            RlyError::Runtime(format!(
+                "cannot open a browser ({e}); open the address that `rly ui` prints yourself"
+            ))
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINK: &str = "http://127.0.0.1:7501/ui#token=ab-1_2.C%26d";
+
+    #[test]
+    fn the_redirect_file_leads_to_the_link_and_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = RedirectFile::create(dir.path(), LINK).unwrap();
+        let path = file.path().to_path_buf();
+        let page = fs::read_to_string(&path).unwrap();
+        assert!(
+            page.contains(&format!("location.replace(\"{LINK}\")")),
+            "{page}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(file);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_address_cannot_break_out_of_the_script() {
+        let page = redirect_page("http://x/\"</script><b>").unwrap();
+        assert_eq!(page.matches("</script>").count(), 1, "{page}");
+        assert!(page.contains(r#"http://x/\"\u003c/script>"#), "{page}");
+    }
+
+    #[test]
+    fn leftovers_are_deleted_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = RedirectFile::create(dir.path(), LINK).unwrap();
+        let other = dir.path().join("rly-ui-notes.txt");
+        fs::write(&other, "mine").unwrap();
+        remove_leftovers(dir.path(), Duration::from_secs(60));
+        assert!(left.path().exists(), "it may still be in use");
+        remove_leftovers(dir.path(), Duration::ZERO);
+        assert!(!left.path().exists());
+        assert!(other.exists());
+    }
+}
