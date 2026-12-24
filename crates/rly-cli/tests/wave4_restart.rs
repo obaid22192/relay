@@ -563,7 +563,7 @@ async fn restart_continues_self_heal_attempts_and_persists_exhausted_and_healed_
              Ok(0)\n\
          }\n",
     );
-    let ckpt4: CheckpointApiResponse = client
+    let ckpt4 = client
         .post(format!("{}{ROUTE_CHECKPOINTS}", daemon3.base_url()))
         .bearer_auth(daemon3.token())
         .json(&CheckpointApiRequest {
@@ -576,9 +576,11 @@ async fn restart_continues_self_heal_attempts_and_persists_exhausted_and_healed_
         .send()
         .await
         .expect("checkpoint 4")
-        .json()
+        .text()
         .await
-        .expect("parse ckpt4");
+        .expect("read ckpt4");
+    let ckpt4: CheckpointApiResponse =
+        serde_json::from_str(&ckpt4).unwrap_or_else(|e| panic!("parse ckpt4: {e}: {ckpt4}"));
 
     let still_ex = poll_heal_status(
         &client,

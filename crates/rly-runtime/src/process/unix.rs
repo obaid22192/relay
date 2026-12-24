@@ -83,11 +83,8 @@ impl PlatformGuard {
 /// Whether a failed `killpg` means the group has nobody left to signal. Linux answers `ESRCH`.
 /// macOS answers `EPERM` when every member has exited and is only waiting to be reaped.
 fn group_is_gone(err: &std::io::Error) -> bool {
-    match err.raw_os_error() {
-        Some(libc::ESRCH) => true,
-        Some(libc::EPERM) => cfg!(target_os = "macos"),
-        _ => false,
-    }
+    let code = err.raw_os_error();
+    code == Some(libc::ESRCH) || (cfg!(target_os = "macos") && code == Some(libc::EPERM))
 }
 
 impl Drop for PlatformGuard {
