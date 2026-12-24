@@ -3,6 +3,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use common::start_daemon;
 use common::{
     create_scripted_usage_mock_cli, run_rly_ok, write_file_utf8, FixtureOptions, MockModelCall,
     MockUsageTurn, TestRepo,
@@ -14,7 +15,7 @@ use rly_core::{
     TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest, TeamUpResponse, TelemetryConfig,
     TelemetryIngestRequest, TelemetryIngestResponse, TokenUsage, ROUTE_STATUS, ROUTE_TEAMS_UP,
 };
-use rly_daemon::{start_daemon, DaemonConfig};
+use rly_daemon::DaemonConfig;
 use rly_runtime::is_pid_alive;
 use tempfile::TempDir;
 
@@ -219,6 +220,7 @@ async fn multi_call_claude_turn_uses_gauge_not_billing_sum_then_hands_off_and_re
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -227,7 +229,7 @@ async fn multi_call_claude_turn_uses_gauge_not_billing_sum_then_hands_off_and_re
 
     let up_resp = client
         .post(format!("{base}{ROUTE_TEAMS_UP}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TeamUpRequest {
             team_name: "w4-tel-claude".to_string(),
             initial_objective: Some("Turn 1 multi-call check".to_string()),
@@ -289,7 +291,7 @@ async fn multi_call_claude_turn_uses_gauge_not_billing_sum_then_hands_off_and_re
 
     let second = client
         .post(format!("{base}/api/v1/agents/worker-claude/prompt"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&PromptAgentRequest {
             prompt: "Proceed with the small turn".to_string(),
         })
@@ -319,7 +321,7 @@ async fn multi_call_claude_turn_uses_gauge_not_billing_sum_then_hands_off_and_re
     // Send Turn 3: gauge reaches 176_000 / 200_000 = 88% (>= compact_at 85%) -> triggers handoff!
     let prompt_resp = client
         .post(format!("{base}/api/v1/agents/worker-claude/prompt"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&PromptAgentRequest {
             prompt: "Proceed with the heavy context turn".to_string(),
         })
@@ -484,6 +486,7 @@ async fn multi_call_agy_turn_uses_gauge_and_config_resolved_context_window() {
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -492,7 +495,7 @@ async fn multi_call_agy_turn_uses_gauge_and_config_resolved_context_window() {
 
     let up_resp = client
         .post(format!("{base}{ROUTE_TEAMS_UP}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TeamUpRequest {
             team_name: "w4-tel-agy".to_string(),
             initial_objective: Some("Check agy multi-call gauge and 2M window".to_string()),
@@ -613,6 +616,7 @@ async fn mid_turn_usage_never_fires_handoff_from_billing_counters_only() {
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -621,7 +625,7 @@ async fn mid_turn_usage_never_fires_handoff_from_billing_counters_only() {
 
     let up_resp = client
         .post(format!("{base}{ROUTE_TEAMS_UP}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TeamUpRequest {
             team_name: "w4-midturn".to_string(),
             initial_objective: Some("Held mid-turn billing counter check".to_string()),
@@ -662,7 +666,7 @@ async fn mid_turn_usage_never_fires_handoff_from_billing_counters_only() {
     // and NO handoff may fire!
     let billing_only_resp = client
         .post(format!("{base}/api/v1/agents/worker-mid/telemetry"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TelemetryIngestRequest {
             usage: Some(TokenUsage {
                 input_tokens: 180_000,
@@ -778,6 +782,7 @@ async fn high_gauge_mid_turn_waits_for_turn_complete_before_triggering_handoff()
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -786,7 +791,7 @@ async fn high_gauge_mid_turn_waits_for_turn_complete_before_triggering_handoff()
 
     let team_up: TeamUpResponse = client
         .post(format!("{base}{ROUTE_TEAMS_UP}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TeamUpRequest {
             team_name: "w4-midturn-high".to_string(),
             initial_objective: Some("Defer handoff until turn complete".to_string()),
@@ -912,13 +917,14 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
     // Use dry_run: true so no mock process emits startup usage before our deterministic API calls.
     let up_resp = client
         .post(format!("{base}{ROUTE_TEAMS_UP}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TeamUpRequest {
             team_name: "w4-api-tel".to_string(),
             initial_objective: Some("Verify telemetry API contracts".to_string()),
@@ -934,7 +940,7 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
     // 1. Config-resolved window: context_window=0 -> resolves "gemini-4-neon-low" to 1_000_000.
     let r1: TelemetryIngestResponse = client
         .post(format!("{base}/api/v1/agents/worker-configured/telemetry"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TelemetryIngestRequest {
             usage: Some(TokenUsage {
                 input_tokens: 200_000,
@@ -968,7 +974,7 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
     //    context_used=180_000 / 200_000 = 0.90 >= 0.85 -> triggers handoff!
     let r2: TelemetryIngestResponse = client
         .post(format!("{base}/api/v1/agents/worker-configured/telemetry"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TelemetryIngestRequest {
             usage: Some(TokenUsage {
                 input_tokens: 10_000,
@@ -1007,7 +1013,7 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
     // After respawn, posting a small gauge (100_000 on 1M config window) must be 10%, not 90%.
     let r3: TelemetryIngestResponse = client
         .post(format!("{base}/api/v1/agents/worker-configured/telemetry"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TelemetryIngestRequest {
             usage: Some(TokenUsage {
                 input_tokens: 100_000,
@@ -1038,7 +1044,7 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
     assert_eq!(TokenUsage::default().context_window, 0);
     let omitted: TelemetryIngestResponse = client
         .post(format!("{base}/api/v1/agents/worker-configured/telemetry"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&serde_json::json!({ "usage": { "input_tokens": 1_000, "context_used": 300_000 } }))
         .send()
         .await
@@ -1062,7 +1068,7 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
     ] {
         let at: TelemetryIngestResponse = client
             .post(format!("{base}/api/v1/agents/worker-configured/telemetry"))
-            .bearer_auth(&lock.token)
+            .bearer_auth(&operator.token)
             .json(&serde_json::json!({ "usage": { "context_used": gauge } }))
             .send()
             .await
@@ -1093,7 +1099,7 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
     // First delta: 55_000 / 100_000 = 0.55 (no handoff).
     let leg1: TelemetryIngestResponse = client
         .post(format!("{base}/api/v1/agents/worker-legacy/telemetry"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TelemetryIngestRequest {
             usage: Some(TokenUsage {
                 input_tokens: 50_000,
@@ -1123,7 +1129,7 @@ async fn telemetry_api_resolves_config_windows_legacy_fallback_and_resets_gauge_
     // Second delta: +35_000 -> 90_000 / 100_000 = 0.90 >= 0.85 -> triggers handoff!
     let leg2: TelemetryIngestResponse = client
         .post(format!("{base}/api/v1/agents/worker-legacy/telemetry"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TelemetryIngestRequest {
             usage: Some(TokenUsage {
                 input_tokens: 35_000,

@@ -12,7 +12,7 @@ use rly_core::{
     ResolveApprovalRequest, ResolveApprovalResponse, Result, RlyError, SemanticAlert, StateNode,
     TeamBlueprint,
 };
-use rly_mcp::{read_daemon_lock, DaemonHttpClient};
+use rly_mcp::{read_operator_lock, DaemonHttpClient};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::model::{Action, Connection, Fetched};
-use crate::format::{short_id, short_sha};
+use crate::format::{explain_promote_refusal, short_id, short_sha};
 
 /// Refetch even without an event, in case one was missed.
 const REFETCH_EVERY: Duration = Duration::from_secs(5);
@@ -94,7 +94,7 @@ impl Daemon {
 
     fn reload(&self) {
         // Without a lock file no daemon is running; the old address then fails to connect.
-        if let Ok(lock) = read_daemon_lock(&self.repo_root) {
+        if let Ok(lock) = read_operator_lock(&self.repo_root) {
             let mut client = self.client.lock().unwrap_or_else(PoisonError::into_inner);
             if *client.lock_info() != lock {
                 *client = DaemonHttpClient::from_lock(lock);
@@ -309,9 +309,11 @@ pub async fn run_action(api: &impl OperatorApi, action: &Action) -> Result<Strin
                 .promote(&PromoteApiRequest {
                     workspace: workspace.as_ref().map(|(id, _)| id.clone()),
                     target_branch: Some(target_branch.clone()),
+                    // `allow_config_change` stays off: that takes the command line.
                     ..PromoteApiRequest::default()
                 })
-                .await?;
+                .await
+                .map_err(explain_promote_refusal)?;
             format!(
                 "Promoted {} state(s) to {} as commit {}",
                 result.promoted_state_ids.len(),
@@ -533,6 +535,7 @@ mod tests {
             assert_eq!(call, "promote");
             assert_eq!(body["workspace"], id);
             assert_eq!(body["target_branch"], "main");
+            assert_eq!(body["allow_config_change"], false);
             let err = result.unwrap_err().to_string();
             assert!(
                 err.contains("run `rly gate run` (promote_conflict)"),
@@ -613,6 +616,7 @@ mod tests {
             let root = dir.path().to_path_buf();
             async move {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let operator_path = root.join(format!("operator-{token}.json"));
                 let lock = rly_core::DaemonLockInfo {
                     pid: 1,
                     host: "127.0.0.1".to_string(),
@@ -621,8 +625,15 @@ mod tests {
                     repo_root: root,
                     started_at_ms: 0,
                     version: "0".to_string(),
+                    operator_lock: None,
                 };
-                std::fs::write(&lock_path, serde_json::to_string(&lock).unwrap()).unwrap();
+                std::fs::write(&operator_path, serde_json::to_string(&lock).unwrap()).unwrap();
+                let agent_lock = rly_core::DaemonLockInfo {
+                    token: "agent".to_string(),
+                    operator_lock: Some(operator_path),
+                    ..lock.clone()
+                };
+                std::fs::write(&lock_path, serde_json::to_string(&agent_lock).unwrap()).unwrap();
                 (listener, lock)
             }
         };

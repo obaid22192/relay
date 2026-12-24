@@ -3,6 +3,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use common::start_daemon;
 use common::{
     fast_rust_verify_cmd, resolve_workspace_path, run_git_ok, run_rly, run_rly_json, run_rly_ok,
     write_file_utf8, CmdOutput, TestRepo,
@@ -11,7 +12,7 @@ use rly_core::{
     daemon_lock_path, GateAutomationConfig, GateRunOutcome, GateStatus, PromoteResult, RelayConfig,
     SemanticConfig, VerificationConfig, ROUTE_GATE_STATUS, SHADOW_MAIN_REF,
 };
-use rly_daemon::{start_daemon, DaemonConfig};
+use rly_daemon::DaemonConfig;
 
 fn rev(root: &Path, spec: &str) -> String {
     run_git_ok(root, &["rev-parse", spec]).trim().to_string()

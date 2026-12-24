@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     create_mock_cli_with_turn_control, create_stdin_recording_mock_cli, decode_mock_stdin_prompts,
-    fast_rust_verify_cmd, resolve_workspace_path, rly_bin, run_rly_json, run_rly_ok,
+    fast_rust_verify_cmd, operator_lock, resolve_workspace_path, rly_bin, run_rly_json, run_rly_ok,
     write_file_utf8, MockTurnMode, TestRepo,
 };
 use reqwest::StatusCode;
@@ -20,9 +20,9 @@ use rly_core::{
     RelayConfig, RuntimeAgentInfo, SelfHealPhase, SelfHealResponse, SelfHealStatus, SemanticConfig,
     SpawnAgentRequest, SqliteStateStore, StateStore, TeamAgentSpec, TeamBlueprint, TeamMeta,
     TeamUpRequest, TeamUpResponse, VerificationConfig, DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_SELF_HEAL,
-    ROUTE_BUS_MESSAGES, ROUTE_CHECKPOINTS, ROUTE_GATE_HEAL, ROUTE_GATE_STATUS, ROUTE_HEALTH,
-    ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_STATUS, ROUTE_TEAMS_UP,
-    SELF_HEAL_PROMPT_PREFIX,
+    ENV_OPERATOR_DIR, ROUTE_BUS_MESSAGES, ROUTE_CHECKPOINTS, ROUTE_GATE_HEAL, ROUTE_GATE_STATUS,
+    ROUTE_HEALTH, ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_STATUS,
+    ROUTE_TEAMS_UP, SELF_HEAL_PROMPT_PREFIX,
 };
 use rly_runtime::is_pid_alive;
 use tempfile::TempDir;
@@ -32,16 +32,20 @@ use tempfile::TempDir;
 struct RealDaemonProcess {
     repo_root: PathBuf,
     child: Option<Child>,
+    _operator_dir: TempDir,
+    /// The operator's credential.
     pub lock: DaemonLockInfo,
 }
 
 impl RealDaemonProcess {
     async fn start(repo_root: &Path) -> Self {
+        let operator_dir = tempfile::tempdir().expect("operator dir");
         let mut child = Command::new(rly_bin())
             .arg("--repo")
             .arg(repo_root)
             .args(["daemon", "serve", "--port", "0"])
             .current_dir(repo_root)
+            .env(ENV_OPERATOR_DIR, operator_dir.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -84,7 +88,8 @@ impl RealDaemonProcess {
         Self {
             repo_root: repo_root.to_path_buf(),
             child: Some(child),
-            lock,
+            _operator_dir: operator_dir,
+            lock: operator_lock(&lock),
         }
     }
 

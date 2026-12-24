@@ -10,13 +10,15 @@
 # and checks: watcher soft leases, pre-edit hook warnings (coupled editor, lease holder, unrelated
 # file, no permission granted), the automatic Shadow Gate failure, self-heal state surviving a
 # daemon restart, healing, and promote through the daemon to a branch that is not checked out.
+# Also checks that the agent token (.relay/daemon.json) is refused on promote and the operator
+# token is accepted. Needs curl.
 # Prints one CHECK line per assertion and a summary. Exits 1 if any check is False or did not run,
 # 2 if the test could not be set up. Stops every daemon it starts, also when interrupted. The temp
 # folder path is printed and left in place.
 
 set -u
 
-EXPECTED_CHECKS=14
+EXPECTED_CHECKS=16
 RUN_CHECKS=0
 PASSED_CHECKS=0
 BAD_CHECKS=""
@@ -123,8 +125,23 @@ warned() { # TEXT
     printf '%s\n' "$1" | grep -q 'SEMANTIC ALERT'
 }
 
+lock_string() { # FIELD FILE
+    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$2"
+}
+
+# Prints the HTTP status; the body goes to $S/promote.json.
+api_promote() { # TOKEN JSON
+    port=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+        "$REPO/.relay/daemon.json")
+    rm -f "$S/promote.json"
+    curl -sS --max-time 60 -o "$S/promote.json" -w '%{http_code}' -X POST \
+        -H "Authorization: Bearer $1" -H 'Content-Type: application/json' \
+        --data "$2" "http://127.0.0.1:$port/api/v1/promote"
+}
+
 # ---------------------------------------------------------------------------------------------
 
+command -v curl >/dev/null || die "curl is needed"
 root=$(cd "$(dirname "$0")/.." && pwd -P) || die "cannot find the repository root"
 
 if [ $# -ge 1 ]; then
@@ -143,6 +160,8 @@ cp "$bin_dir/rly" "$bin_dir/rlyd" "$S/bin/" || die "cannot copy the binaries"
 echo "Smoke folder: $S"
 RLY="$S/bin/rly"
 REPO="$S/repo"
+# The daemon's operator token file goes here, not into the user's own folder.
+export RLY_OPERATOR_DIR="$S/operator"
 cd "$REPO" || die "cannot enter $REPO"
 
 cat >src/auth/session.ts <<'EOF'
@@ -260,6 +279,14 @@ wait_heal healed
 check 'healed after restart' $?
 "$RLY" gate status
 
+step 'promote with the agent token'
+agent_token=$(lock_string token "$REPO/.relay/daemon.json")
+status=$(api_promote "$agent_token" '{"target_branch":"release","commit_message":"by an agent"}')
+printf '%s %s\n' "$status" "$(cat "$S/promote.json" 2>/dev/null)"
+[ "$status" = 403 ] && grep -q operator_token_required "$S/promote.json" &&
+    ! git rev-parse -q --verify refs/heads/release >/dev/null
+check 'agent token refused on promote' $?
+
 step 'promote through the daemon to branch release (default branch checked out)'
 "$RLY" promote --branch release -m 'release: checkout fix'
 echo "promote exit: $?"
@@ -291,6 +318,15 @@ while [ "$i" -lt 40 ]; do
 done
 printf '%s\n' "$g"
 check 'follow-up integrated without conflict' "$integrated"
+
+step 'promote with the operator token'
+operator_file=$(lock_string operator_lock "$REPO/.relay/daemon.json")
+operator_token=$(lock_string token "$operator_file")
+status=$(api_promote "$operator_token" \
+    '{"target_branch":"release","commit_message":"release: checkout again"}')
+printf '%s %s\n' "$status" "$(cat "$S/promote.json" 2>/dev/null)"
+[ "$status" = 200 ] && git show release:src/checkout.ts 2>/dev/null | grep -qF '? 3 : 0'
+check 'operator token accepted on promote' $?
 
 step 'canonical repo purity'
 git status --short

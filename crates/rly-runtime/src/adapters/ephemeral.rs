@@ -40,6 +40,13 @@
 //! empty, `.mcp.json` as a folder too: Git does not see empty folders, and `claude` reads no
 //! servers from one. Not guarded: a `.claude/skills` folder further down the workspace, which
 //! `claude` loads once it works with files beside it.
+//!
+//! No agent may reach `rly_core::operator_dir`, where the daemon keeps the operator token. For
+//! `agy`, `read_file` and `write_file` `deny` rules on it hold for the file tools and, in a
+//! confined session, for the terminal sandbox too. Its default (checked against `agy` 1.6.4 on
+//! Windows 11) already hides user files outside the workspace, but not the temporary folder, and
+//! the user's `read_file` allow rules, which Relay repeats, would open both; `deny` beats them.
+//! `claude` has no such sandbox here: its rules are best effort, see `claude_deny_rules`.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -110,6 +117,16 @@ pub fn materialize_ephemeral_configs(
     repo_root: &Path,
     config: &SpawnConfig,
 ) -> Result<EphemeralConfigFiles> {
+    materialize(repo_root, config, rly_core::operator_dir())
+}
+
+/// [`materialize_ephemeral_configs`], with the folder the operator token is kept in given.
+fn materialize(
+    repo_root: &Path,
+    config: &SpawnConfig,
+    operator_dir: Result<PathBuf>,
+) -> Result<EphemeralConfigFiles> {
+    let operator_dirs = guarded_operator_dirs(operator_dir);
     let safe_agent = sanitize_agent_segment(&config.agent_id);
     let dir = runtime_dir(repo_root).join(safe_agent);
     create_empty_dir(&dir)?;
@@ -174,9 +191,13 @@ pub fn materialize_ephemeral_configs(
         } else {
             None
         };
-        agy_settings_json(read_agy_user_settings().as_deref(), confinement.as_ref())
+        agy_settings_json(
+            read_agy_user_settings().as_deref(),
+            confinement.as_ref(),
+            &operator_dirs,
+        )
     } else {
-        claude_settings_json(&rly, repo_root, config)
+        claude_settings_json(&rly, repo_root, config, &operator_dirs)
     };
 
     fs::write(&mcp_config_path, serde_json::to_string_pretty(&mcp_json)?)?;
@@ -233,6 +254,36 @@ fn protect_config_paths(runtime: &Path, workspace: &Path) -> Result<Vec<PathBuf>
     Ok(paths)
 }
 
+/// The names an agent could reach the operator folder by, which its rules have to cover. Empty
+/// when there is no such folder to name; the agent starts anyway.
+fn guarded_operator_dirs(resolved: Result<PathBuf>) -> Vec<PathBuf> {
+    let dir = match resolved.and_then(|dir| Ok(std::path::absolute(dir)?)) {
+        Ok(dir) => dir,
+        Err(err) => {
+            warn!(%err, "the operator token folder is unknown; the agent starts without a rule for it");
+            return Vec::new();
+        }
+    };
+    // `agy`'s sandbox enforces a rule only on what exists, and a daemon may write here later.
+    if let Err(err) = create_private_dir(&dir) {
+        warn!(%err, dir = %dir.display(), "cannot create the operator token folder");
+    }
+    let real = fs::canonicalize(&dir)
+        .ok()
+        .map(|real| PathBuf::from(plain_path(&real)))
+        .filter(|real| *real != dir);
+    std::iter::once(dir).chain(real).collect()
+}
+
+/// Create `dir` when it is missing, for the user only, as the daemon does.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
 fn is_antigravity(cli: &str) -> bool {
     matches!(
         cli.trim().to_ascii_lowercase().as_str(),
@@ -255,9 +306,13 @@ struct AgyConfinement {
     read_only: Vec<PathBuf>,
 }
 
-/// Session settings allowing Relay's MCP tools on top of the user's `allow` rules, and confining
-/// the agent when `confinement` is given.
-fn agy_settings_json(user_settings: Option<&str>, confinement: Option<&AgyConfinement>) -> Value {
+/// Session settings allowing Relay's MCP tools on top of the user's `allow` rules, keeping the
+/// agent out of `operator_dirs`, and confining it when `confinement` is given.
+fn agy_settings_json(
+    user_settings: Option<&str>,
+    confinement: Option<&AgyConfinement>,
+    operator_dirs: &[PathBuf],
+) -> Value {
     let user = user_settings.and_then(|text| {
         serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
             .map_err(|err| {
@@ -290,15 +345,21 @@ fn agy_settings_json(user_settings: Option<&str>, confinement: Option<&AgyConfin
     allow.extend(users_rules("allow").into_iter().filter(|rule| kept(rule)));
 
     let mut settings = json!({ "permissions": { "allow": allow } });
-    if let Some(confinement) = confinement {
+    let rule = |action: &str, path: &Path| json!(format!("{action}({})", rule_path(path)));
+    let mut deny: Vec<Value> = confinement
+        .iter()
+        .flat_map(|confinement| &confinement.read_only)
+        .map(|path| rule("write_file", path))
+        .collect();
+    for dir in operator_dirs {
+        deny.extend([rule("read_file", dir), rule("write_file", dir)]);
+    }
+    if !deny.is_empty() {
         // The user's `deny` rules are repeated in case the session's list replaces theirs.
-        let mut deny: Vec<Value> = confinement
-            .read_only
-            .iter()
-            .map(|path| json!(format!("write_file({})", rule_path(path))))
-            .collect();
         deny.extend(users_rules("deny"));
         settings["permissions"]["deny"] = json!(deny);
+    }
+    if confinement.is_some() {
         settings["agentMode"] = json!("accept-edits");
         settings["allowNonWorkspaceAccess"] = json!(false);
         settings["enableTerminalSandbox"] = json!(true);
@@ -317,14 +378,66 @@ fn rule_path(path: &Path) -> String {
     }
 }
 
-fn claude_settings_json(rly: &Path, repo_root: &Path, config: &SpawnConfig) -> Value {
+/// Claude Code `deny` rules for the operator folder. Best effort, as `claude` is not sandboxed:
+///
+/// * `Read` and `Edit` rules cover its file tools and the file commands it recognizes in Bash
+///   (`cat`, `head`, redirects and the like).
+/// * The `Bash` and `PowerShell` rules refuse a command line that names the folder's last two
+///   parts (`relay/operator` by default), however it spells what is in front of them.
+///
+/// A program that opens the file itself (`python`, a build script), or a command line that puts
+/// the path together at run time, gets past both.
+fn claude_deny_rules(operator_dirs: &[PathBuf]) -> Vec<String> {
+    let mut rules = Vec::new();
+    for dir in operator_dirs {
+        // `//` starts an absolute path; a Windows drive is written `//c/...`.
+        let path = rule_path(dir);
+        let absolute = match path.split_once(':') {
+            Some((drive, rest)) if cfg!(windows) && drive.len() == 1 => {
+                format!("{}{rest}", drive.to_ascii_lowercase())
+            }
+            _ => path.trim_start_matches('/').to_string(),
+        };
+        let absolute = absolute.trim_end_matches('/');
+        rules.extend(["Read", "Edit"].map(|tool| format!("{tool}(//{absolute}/**)")));
+
+        let names: Vec<_> = dir
+            .components()
+            .filter_map(|part| match part {
+                std::path::Component::Normal(name) => Some(name.to_string_lossy()),
+                _ => None,
+            })
+            .collect();
+        // A single name, like `tmp`, would refuse far too much.
+        let [.., parent, name] = names.as_slice() else {
+            continue;
+        };
+        let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+        for tool in ["Bash", "PowerShell"] {
+            for separator in separators {
+                rules.push(format!("{tool}(*{parent}{separator}{name}*)"));
+            }
+        }
+    }
+    // The two names of one folder share their last parts.
+    let mut seen = std::collections::HashSet::new();
+    rules.retain(|rule| seen.insert(rule.clone()));
+    rules
+}
+
+fn claude_settings_json(
+    rly: &Path,
+    repo_root: &Path,
+    config: &SpawnConfig,
+    operator_dirs: &[PathBuf],
+) -> Value {
     let hook = |event: &str| {
         json!([{
             "matcher": CLAUDE_EDIT_MATCHER,
             "hooks": [claude_hook(rly, event, config)]
         }])
     };
-    json!({
+    let mut settings = json!({
         "env": {
             "RLY_REPO_ROOT": plain_path(repo_root),
             "RLY_AGENT_ID": config.agent_id,
@@ -359,7 +472,12 @@ fn claude_settings_json(rly: &Path, repo_root: &Path, config: &SpawnConfig) -> V
             "model": config.compute.model,
             "effort": config.compute.effort.to_string(),
         }
-    })
+    });
+    let deny = claude_deny_rules(operator_dirs);
+    if !deny.is_empty() {
+        settings["permissions"]["deny"] = json!(deny);
+    }
+    settings
 }
 
 /// One Claude Code hook. Unquoted words mean the same to `sh`, Git Bash and PowerShell; no quoting
@@ -599,9 +717,12 @@ mod tests {
     #[test]
     fn claude_settings_wire_pre_and_post_edit_hooks() {
         let repo = tempdir().unwrap();
-        let files =
-            materialize_ephemeral_configs(repo.path(), &spawn_config("claude", "worker-auth"))
-                .unwrap();
+        let files = materialize(
+            repo.path(),
+            &spawn_config("claude", "worker-auth"),
+            Err(rly_core::RlyError::Auth("no operator folder".to_string())),
+        )
+        .unwrap();
         let settings = read_json(&files.settings_path);
         for (event, hook) in [("PreToolUse", "pre-edit"), ("PostToolUse", "post-edit")] {
             let group = &settings["hooks"][event][0];
@@ -678,7 +799,7 @@ mod tests {
     #[test]
     fn agy_session_rules_keep_the_users_allow_rules() {
         let allow =
-            |user: Option<&str>| agy_settings_json(user, None)["permissions"]["allow"].clone();
+            |user: Option<&str>| agy_settings_json(user, None, &[])["permissions"]["allow"].clone();
         assert_eq!(allow(None), json!([AGY_RELAY_TOOLS]));
         // With a BOM, as Windows editors write it. `deny` survives in agy itself.
         let user = "\u{feff}{\"model\":\"x\",\"permissions\":{\"allow\":[\"command(ls)\"],\"deny\":[\"command(rm)\"]}}";
@@ -696,7 +817,7 @@ mod tests {
             read_only: vec![PathBuf::from("/repo/.relay/runtime/w1")],
         };
         assert_eq!(
-            agy_settings_json(Some(user), Some(&confinement)),
+            agy_settings_json(Some(user), Some(&confinement), &[]),
             json!({
                 "agentMode": "accept-edits",
                 "allowNonWorkspaceAccess": false,
@@ -815,7 +936,135 @@ mod tests {
             .env
             .insert("RLY_AGY_CONFINE".to_string(), "off".to_string());
         let files = materialize_ephemeral_configs(repo.path(), &config).unwrap();
-        assert!(read_json(&files.settings_path)["permissions"]["deny"].is_null());
+        let settings = read_json(&files.settings_path);
+        let unconfined = settings["permissions"]["deny"].to_string();
+        assert!(!unconfined.contains("/w1/"), "{unconfined}");
+    }
+
+    #[test]
+    fn agy_sessions_are_denied_the_operator_folder() {
+        let repo = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        // Not there yet: the sandbox enforces a rule only on what exists.
+        let operator = home.path().join("relay").join("operator");
+        for confine in ["on", "off"] {
+            let mut config = spawn_config("agy", "w1");
+            config
+                .env
+                .insert("RLY_AGY_CONFINE".to_string(), confine.to_string());
+            let files = materialize(repo.path(), &config, Ok(operator.clone())).unwrap();
+            assert!(operator.is_dir());
+            let deny = read_json(&files.settings_path)["permissions"]["deny"].clone();
+            for action in ["read_file", "write_file"] {
+                let rule = json!(format!("{action}({})", rule_path(&operator)));
+                assert!(
+                    deny.as_array().unwrap().contains(&rule),
+                    "{confine} {rule}: {deny}"
+                );
+            }
+            // The agent token next to the repository stays readable for hooks and MCP.
+            let daemon = rule_path(&rly_core::daemon_lock_path(repo.path()));
+            assert!(!deny.to_string().contains(&daemon), "{deny}");
+        }
+    }
+
+    #[test]
+    fn the_users_allow_rules_cannot_open_the_operator_folder() {
+        let user = r#"{"permissions":{"allow":["read_file(*)"],"deny":["command(rm)"]}}"#;
+        let dir = PathBuf::from("/state/relay/operator");
+        let settings = agy_settings_json(Some(user), None, &[dir]);
+        assert_eq!(
+            settings,
+            json!({ "permissions": {
+                "allow": [AGY_RELAY_TOOLS, "read_file(*)"],
+                "deny": [
+                    "read_file(/state/relay/operator)",
+                    "write_file(/state/relay/operator)",
+                    "command(rm)",
+                ],
+            } })
+        );
+    }
+
+    #[test]
+    fn claude_sessions_are_denied_the_operator_folder() {
+        let (dir, path, commands): (_, _, &[&str]) = if cfg!(windows) {
+            (
+                r"C:\Users\op\AppData\Local\relay\operator",
+                "//c/Users/op/AppData/Local/relay/operator/**",
+                &["*relay/operator*", r"*relay\operator*"],
+            )
+        } else {
+            (
+                "/home/op/.local/state/relay/operator",
+                "//home/op/.local/state/relay/operator/**",
+                &["*relay/operator*"],
+            )
+        };
+        let mut expected = vec![format!("Read({path})"), format!("Edit({path})")];
+        for tool in ["Bash", "PowerShell"] {
+            expected.extend(commands.iter().map(|command| format!("{tool}({command})")));
+        }
+        // The same folder under a second name adds no second copy of the command rules.
+        let dirs = [PathBuf::from(dir), PathBuf::from(dir)];
+        assert_eq!(claude_deny_rules(&dirs), expected);
+
+        // One name alone would refuse every command that mentions it.
+        let shallow = if cfg!(windows) { r"C:\op" } else { "/op" };
+        assert_eq!(claude_deny_rules(&[PathBuf::from(shallow)]).len(), 2);
+
+        let repo = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let operator = home.path().join("relay").join("operator");
+        let config = spawn_config("claude", "worker-auth");
+        let files = materialize(repo.path(), &config, Ok(operator.clone())).unwrap();
+        assert_eq!(
+            read_json(&files.settings_path)["permissions"],
+            json!({
+                "allow": [CLAUDE_RELAY_TOOLS],
+                "deny": claude_deny_rules(&guarded_operator_dirs(Ok(operator))),
+            })
+        );
+    }
+
+    #[test]
+    fn nothing_from_the_operator_folder_reaches_an_agent() {
+        let repo = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let operator = home.path().join("relay").join("operator");
+        fs::create_dir_all(&operator).unwrap();
+        let secret = "operator-token-7f3a9c";
+        fs::write(
+            operator.join("rlyd-1-1.json"),
+            format!(r#"{{"token":"{secret}"}}"#),
+        )
+        .unwrap();
+        for cli in ["claude", "agy"] {
+            let mut config = spawn_config(cli, cli);
+            let files = materialize(repo.path(), &config, Ok(operator.clone())).unwrap();
+            config.settings_path = Some(files.settings_path.clone());
+            config.mcp_config_path = Some(files.mcp_config_path.clone());
+            let command = crate::adapter_for_cli(cli).build_command(&config).unwrap();
+            assert!(!format!("{command:?}").contains(secret), "{command:?}");
+            for path in files_under(&files.dir) {
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(!text.contains(secret), "{}: {text}", path.display());
+            }
+        }
+    }
+
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .flat_map(|path| {
+                if path.is_dir() {
+                    files_under(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .collect()
     }
 
     #[test]

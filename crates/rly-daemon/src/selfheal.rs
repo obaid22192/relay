@@ -403,7 +403,7 @@ async fn escalate(state: &Arc<DaemonState>, diagnostic: &GateDiagnostic, max_att
 }
 
 /// Lead of the active team, else any live Lead agent spawned ad hoc.
-async fn lead_agent(state: &DaemonState) -> Option<String> {
+pub(crate) async fn lead_agent(state: &DaemonState) -> Option<String> {
     let team = state.active_team.read().await.clone();
     if let Some(name) = team {
         match load_team_blueprint(&state.repo_root, &name) {
@@ -801,7 +801,7 @@ fn diagnostic_of(node: &StateNode) -> Option<GateDiagnostic> {
     ))
 }
 
-fn direct_channel(agent_id: &str) -> String {
+pub(crate) fn direct_channel(agent_id: &str) -> String {
     format!("dm:{agent_id}")
 }
 

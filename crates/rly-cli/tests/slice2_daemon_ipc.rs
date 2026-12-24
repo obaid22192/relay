@@ -3,6 +3,7 @@ mod common;
 use std::fs;
 use std::time::Duration;
 
+use common::start_daemon;
 use common::{run_rly_ok, FixtureOptions, TestRepo};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
@@ -11,7 +12,7 @@ use rly_core::{
     HealthResponse, JsonRpcRequest, JsonRpcResponse, CHANNEL_TEAM_DECISIONS, DEFAULT_DAEMON_HOST,
     ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_HEALTH, ROUTE_RPC, ROUTE_STATUS,
 };
-use rly_daemon::{read_live_daemon_lock, reap_stale_lock, start_daemon, DaemonConfig};
+use rly_daemon::{read_live_daemon_lock, reap_stale_lock, DaemonConfig};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue};
@@ -51,6 +52,7 @@ async fn daemon_ipc_auth_rpc_ws_and_clean_shutdown() {
 
     let handle = start_daemon(cfg).await.expect("start_daemon on port 0");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
 
     assert_eq!(lock.host, "127.0.0.1");
     assert!(lock.port > 0, "ephemeral port must be non-zero");
@@ -137,7 +139,7 @@ async fn daemon_ipc_auth_rpc_ws_and_clean_shutdown() {
     // 3. JSON-RPC 2.0 POST /rpc
     let rpc_resp = client
         .post(format!("{base}{ROUTE_RPC}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: json!(42),
@@ -165,7 +167,7 @@ async fn daemon_ipc_auth_rpc_ws_and_clean_shutdown() {
         .expect("build ws request");
     ws_req.headers_mut().insert(
         AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {}", lock.token)).expect("auth header"),
+        HeaderValue::from_str(&format!("Bearer {}", operator.token)).expect("auth header"),
     );
     let (mut ws_stream, ws_http_resp) = tokio_tungstenite::connect_async(ws_req)
         .await
@@ -252,6 +254,7 @@ async fn stale_daemon_lock_is_detected_and_reaped() {
         repo_root: repo.root.clone(),
         started_at_ms: now_ms().saturating_sub(60_000),
         version: "0.1.0".to_string(),
+        operator_lock: None,
     };
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent).expect("create .relay dir");

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use common::start_daemon;
 use common::{
     create_mock_cli_with_turn_control, create_stdin_recording_mock_cli, decode_mock_stdin_prompts,
     fast_rust_verify_cmd, resolve_workspace_path, run_rly_json, run_rly_ok, write_file_utf8,
@@ -20,7 +21,7 @@ use rly_core::{
     ROUTE_GATE_HEAL, ROUTE_GATE_STATUS, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_TEAMS_UP,
     SELF_HEAL_PROMPT_PREFIX,
 };
-use rly_daemon::{start_daemon, DaemonConfig};
+use rly_daemon::DaemonConfig;
 use rly_runtime::is_pid_alive;
 use tempfile::TempDir;
 
@@ -179,6 +180,7 @@ async fn slice3_exit_criteria_soft_lease_warnings_and_closed_loop_self_heal() {
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -188,7 +190,7 @@ async fn slice3_exit_criteria_soft_lease_warnings_and_closed_loop_self_heal() {
 
     let up_resp = client
         .post(format!("{base}{ROUTE_TEAMS_UP}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TeamUpRequest {
             team_name: "slice3-self-heal".to_string(),
             initial_objective: Some("Modify auth and checkout safely".to_string()),
@@ -677,6 +679,7 @@ async fn slice3_self_heal_exhaustion_escalates_to_lead_and_stops_prompting() {
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -686,7 +689,7 @@ async fn slice3_self_heal_exhaustion_escalates_to_lead_and_stops_prompting() {
 
     let up_resp = client
         .post(format!("{base}{ROUTE_TEAMS_UP}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TeamUpRequest {
             team_name: "slice3-exhaust".to_string(),
             initial_objective: Some("Test self-heal exhaustion".to_string()),
@@ -1065,6 +1068,7 @@ async fn slice3_auto_checkpoint_heals_when_worker_finishes_turn_without_checkpoi
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -1073,7 +1077,7 @@ async fn slice3_auto_checkpoint_heals_when_worker_finishes_turn_without_checkpoi
 
     let up_resp = client
         .post(format!("{base}{ROUTE_TEAMS_UP}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TeamUpRequest {
             team_name: "slice3-auto-ckpt".to_string(),
             initial_objective: None,

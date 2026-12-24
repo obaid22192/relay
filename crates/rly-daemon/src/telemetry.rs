@@ -4,6 +4,11 @@
 //! billing counters only add up to session totals. Usage reported while a turn is running updates
 //! the numbers, but handoffs are decided when the turn ends.
 //!
+//! A context handoff only helps an agent whose fresh session is well below its threshold. Of any
+//! other, each new process would be handed off as soon as it has read its brief, and so on without
+//! end. The daemon finds that out from the first such process, says so once, and leaves the agent
+//! alone (see [`context_handoff_helps`]).
+//!
 //! An agent's telemetry is saved to the store, so that its bill, handoff count and gate-failure
 //! count go on after a restart of `rlyd`. Its context gauge does not: the process it measured is
 //! gone, so the gauge reads zero until the agent's next process reports one.
@@ -14,10 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rly_core::{
-    now_ms, AgentStatus, AgentTelemetry, ApprovalKind, ComputeProfile, ContextPolicy, DaemonEvent,
-    GovernanceMode, HandoffOutcome, HandoffRequest, HandoffTrigger, PendingApproval, Result,
-    RlyError, StreamEvent, TelemetryConfig, TelemetryIngestRequest, TelemetryIngestResponse,
-    TokenUsage, DAEMON_NS_TELEMETRY,
+    now_ms, AgentStatus, AgentTelemetry, ApprovalKind, BusSendRequest, ComputeProfile,
+    ContextPolicy, DaemonEvent, GovernanceMode, HandoffOutcome, HandoffRequest, HandoffTrigger,
+    PendingApproval, Result, RlyError, StreamEvent, TelemetryIngestRequest,
+    TelemetryIngestResponse, TokenUsage, CHANNEL_HANDOFFS, DAEMON_NS_TELEMETRY,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
@@ -25,14 +30,23 @@ use tokio::sync::{Mutex, Notify, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::bus;
 use crate::leases::lock;
 use crate::selfheal;
 use crate::state::{AgentPolicyRecord, DaemonState, DeferredApprovalAction};
+use crate::text::one_line;
 
 const DEFAULT_WARN_AT: f32 = 0.75;
 const DEFAULT_COMPACT_AT: f32 = 0.85;
 const DEFAULT_STRATEGY: &str = "auto_handoff_respawn";
 const CONSECUTIVE_GATE_FAILURE_THRESHOLD: u32 = 2;
+
+/// Sender of what the daemon has to say about an agent's context handoffs.
+pub const CONTEXT_POLICY_AGENT: &str = "context-policy";
+
+/// A session that starts with more than this share of its `compact_at` threshold has no room to
+/// work in: its first turn, which nobody asked for, can already take it over the threshold.
+const FRESH_SESSION_SHARE: f64 = 0.8;
 
 /// Changes are saved right away, but not more often than this. A killed daemon loses at most the
 /// changes of one interval.
@@ -151,7 +165,7 @@ pub async fn restore(state: &Arc<DaemonState>) -> Result<()> {
         tel.status = AgentStatus::Stopped;
         tel.pid = None;
         tel.session_id = None;
-        let window = new_session(&mut tel, None);
+        let window = new_session(&mut tel, None, false);
         lock(&state.session_windows).insert(agent_id.clone(), window);
         refresh_utilization(state, &mut tel);
         agents.insert(agent_id, tel);
@@ -175,19 +189,42 @@ pub struct SessionWindow {
     pub reported: u64,
     /// Tokens billed to the agent's earlier processes, which its totals include.
     pub billed_before: u64,
+    /// Tokens in the context at the first usage report, `0` until there is one.
+    pub first_context: u64,
+    /// Whether the process was started by a context handoff.
+    pub after_context_handoff: bool,
+    /// The agent is not handed off for its context any more. Outlives the process.
+    pub context_handoffs_off: bool,
 }
 
 impl SessionWindow {
-    fn resolve(&self, config: &TelemetryConfig, compute: &ComputeProfile) -> u64 {
+    /// What the CLI reported in this session, else the window that the config gives for the model,
+    /// else what the same CLI reported for the same model before, else the default.
+    fn resolve(&self, state: &DaemonState, compute: &ComputeProfile) -> u64 {
+        let config = &state.config.telemetry;
         let reported = Some(self.reported);
-        let window = config.resolve_context_window(&compute.model, reported);
-        match &self.model {
-            Some(model) if window == config.default_context_window => {
-                config.resolve_context_window(model, reported)
+        let mut window = config.resolve_context_window(&compute.model, reported);
+        if let Some(model) = &self.model {
+            if window == config.default_context_window {
+                window = config.resolve_context_window(model, reported);
             }
-            _ => window,
         }
+        if self.reported > 0 || window != config.default_context_window {
+            return window;
+        }
+        let key = model_key(compute, self.model.as_ref());
+        let earlier = lock(&state.reported_windows).get(&key).copied();
+        earlier.unwrap_or(window)
     }
+}
+
+/// Key of [`DaemonState::reported_windows`]. `model` is the exact id, if the session disclosed it.
+fn model_key(compute: &ComputeProfile, model: Option<&String>) -> (String, String) {
+    let model = model.unwrap_or(&compute.model);
+    (
+        compute.cli.to_ascii_lowercase(),
+        model.trim().to_ascii_lowercase(),
+    )
 }
 
 /// Record what the process `pid` disclosed about its session.
@@ -200,32 +237,50 @@ fn note_session(
     let mut windows = lock(&state.session_windows);
     let window = windows.entry(tel.agent_id.clone()).or_default();
     if pid.is_some() && window.pid != pid {
-        *window = new_session(tel, pid);
+        *window = new_session(tel, pid, window.context_handoffs_off);
     }
     update(window);
 }
 
-/// Book the start of `pid`, which replaces the agent's previous process.
-pub(crate) fn begin_session(state: &DaemonState, tel: &mut AgentTelemetry, pid: Option<u32>) {
+/// Book the start of `pid`, which replaces the agent's previous process: by a handoff, or because
+/// the agent was started (`None`).
+pub(crate) fn begin_session(
+    state: &DaemonState,
+    tel: &mut AgentTelemetry,
+    pid: Option<u32>,
+    handoff: Option<HandoffTrigger>,
+) {
+    use HandoffTrigger::{AgentRequested, ConsecutiveGateFailures, ContextThreshold};
     {
         let mut windows = lock(&state.session_windows);
         let window = windows.entry(tel.agent_id.clone()).or_default();
         if window.registered || pid.is_none() || window.pid != pid {
-            *window = new_session(tel, pid);
+            *window = new_session(tel, pid, window.context_handoffs_off);
         }
         window.registered = true;
+        window.after_context_handoff = handoff == Some(ContextThreshold);
+        // Started or handed off by a person, or on another compute, the agent gets a new chance.
+        window.context_handoffs_off &= matches!(
+            handoff,
+            Some(ContextThreshold | ConsecutiveGateFailures | AgentRequested)
+        );
     }
     refresh_utilization(state, tel);
 }
 
 /// Nothing is in the context of a new process, but the agent's bill goes on.
-fn new_session(tel: &mut AgentTelemetry, pid: Option<u32>) -> SessionWindow {
+fn new_session(
+    tel: &mut AgentTelemetry,
+    pid: Option<u32>,
+    context_handoffs_off: bool,
+) -> SessionWindow {
     tel.usage.context_used = 0;
     tel.warn_triggered = false;
     tel.compact_triggered = false;
     SessionWindow {
         pid,
         billed_before: tel.usage.billed_tokens(),
+        context_handoffs_off,
         ..SessionWindow::default()
     }
 }
@@ -237,7 +292,7 @@ pub(crate) fn fresh_usage(
     compute: &ComputeProfile,
 ) -> TokenUsage {
     TokenUsage {
-        context_window: session_window(state, agent_id).resolve(&state.config.telemetry, compute),
+        context_window: session_window(state, agent_id).resolve(state, compute),
         ..TokenUsage::default()
     }
 }
@@ -254,18 +309,33 @@ fn apply_usage(
     pid: Option<u32>,
     delta: &TokenUsage,
 ) {
+    let mut model = None;
     note_session(state, tel, pid, |window| {
         if delta.context_window > 0 {
             window.reported = delta.context_window;
         }
+        model.clone_from(&window.model);
     });
+    if delta.context_window > 0 {
+        let mut windows = lock(&state.reported_windows);
+        // Also under the name that the next session has until it discloses its model.
+        for model in [model.as_ref(), None] {
+            windows.insert(model_key(&tel.compute, model), delta.context_window);
+        }
+    }
     tel.usage.accumulate(delta);
-    refresh_utilization(state, tel);
+    let context_used = refresh_utilization(state, tel);
+    if let Some(window) = lock(&state.session_windows).get_mut(&tel.agent_id) {
+        if window.first_context == 0 {
+            window.first_context = context_used;
+        }
+    }
 }
 
-fn refresh_utilization(state: &DaemonState, tel: &mut AgentTelemetry) {
+/// Returns the tokens in the context.
+fn refresh_utilization(state: &DaemonState, tel: &mut AgentTelemetry) -> u64 {
     let session = session_window(state, &tel.agent_id);
-    tel.usage.context_window = session.resolve(&state.config.telemetry, &tel.compute);
+    tel.usage.context_window = session.resolve(state, &tel.compute);
     // Without a gauge, what was billed stands in for it: to this process, not to earlier ones.
     let context_used = match tel.usage.context_used {
         0 => tel
@@ -280,6 +350,7 @@ fn refresh_utilization(state: &DaemonState, tel: &mut AgentTelemetry) {
         ..TokenUsage::default()
     }
     .utilization();
+    context_used
 }
 
 /// Add the last usage of a replaced process to the agent's bill. Its context is gone.
@@ -624,6 +695,65 @@ async fn check_thresholds(
     Some(tel.clone())
 }
 
+/// Whether to hand an agent off that has reached `compact_at`. Not if a context handoff started its
+/// session and that began with (almost) as many tokens: the next one would begin with them too.
+/// Then says so, once, and answers no until [`begin_session`] gives the agent a new chance.
+async fn context_handoff_helps(
+    state: &DaemonState,
+    tel: &AgentTelemetry,
+    policy: &ContextPolicy,
+) -> bool {
+    let agent_id = tel.agent_id.as_str();
+    let window = tel.usage.context_window;
+    let threshold = f64::from(policy.compact_at) * window as f64;
+    let fresh = {
+        let mut sessions = lock(&state.session_windows);
+        let Some(session) = sessions.get_mut(agent_id) else {
+            return true;
+        };
+        if session.context_handoffs_off {
+            return false;
+        }
+        let has_room = (session.first_context as f64) < threshold * FRESH_SESSION_SHARE;
+        if !session.after_context_handoff || has_room {
+            return true;
+        }
+        session.context_handoffs_off = true;
+        session.first_context
+    };
+
+    let (name, compact_at) = (one_line(agent_id), policy.compact_at * 100.0);
+    warn!(
+        agent_id,
+        fresh, threshold, "context handoffs do not help this agent: off"
+    );
+    let notice = format!(
+        "Automatic context handoffs of `{name}` are off. They do not help: its threshold is \
+         {threshold:.0} tokens (compact_at {compact_at:.1}% of {window}), and the session that the \
+         last one started already began with {fresh}. Raise `compact_at`, or start the agent with \
+         less in its context. They are on again when the agent is started again, or handed off by \
+         a person (`rly handoff {name}`)."
+    );
+    post(state, CHANNEL_HANDOFFS, notice.clone());
+    if let Some(lead) = selfheal::lead_agent(state).await {
+        post(state, &selfheal::direct_channel(&lead), notice);
+    }
+    false
+}
+
+fn post(state: &DaemonState, channel: &str, body: String) {
+    let message = BusSendRequest {
+        channel: channel.to_string(),
+        body,
+        from_agent: Some(CONTEXT_POLICY_AGENT.to_string()),
+        state_node_id: None,
+        pinned: false,
+    };
+    if let Err(err) = bus::post_message(state, message) {
+        warn!(channel, error = %err, "failed to post about context handoffs");
+    }
+}
+
 async fn evaluate_policy_and_act(
     state: &Arc<DaemonState>,
     agent_id: &str,
@@ -639,7 +769,14 @@ async fn evaluate_policy_and_act(
         return Ok((None, None));
     };
 
-    let (trigger_kind, trigger_reason) = if tel.compact_triggered {
+    let strategy = policy.strategy.trim().to_ascii_lowercase();
+    if strategy == "manual" {
+        return Ok((None, None));
+    }
+
+    let context_handoff =
+        tel.compact_triggered && context_handoff_helps(state, &tel, &policy).await;
+    let (trigger_kind, trigger_reason) = if context_handoff {
         (
             HandoffTrigger::ContextThreshold,
             format!(
@@ -659,11 +796,6 @@ async fn evaluate_policy_and_act(
     } else {
         return Ok((None, None));
     };
-
-    let strategy = policy.strategy.trim().to_ascii_lowercase();
-    if strategy == "manual" {
-        return Ok((None, None));
-    }
 
     let handoff_req = HandoffRequest {
         agent_id: agent_id.to_string(),

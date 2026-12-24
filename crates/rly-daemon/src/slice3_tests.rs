@@ -26,13 +26,12 @@ use rly_core::{
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
-use tempfile::TempDir;
 use tokio::sync::broadcast;
 
 use crate::selfheal::{SELF_HEAL_AGENT, SELF_HEAL_TAG};
 use crate::state::{DaemonState, RuntimeBackend};
-use crate::tests::{init_test_git_repo, run_git, MockRuntime};
-use crate::{bus, leases, start_daemon_inner, DaemonConfig, DaemonHandle};
+use crate::tests::{init_test_git_repo, run_git, test_config, MockRuntime, TestRepo};
+use crate::{bus, leases, start_daemon_inner, DaemonHandle};
 
 const SESSION_TS: &str = "export interface UserSession {\n  userId: string;\n}\n\nexport function createSession(userId: string): UserSession {\n  return { userId };\n}\n";
 pub(crate) const SESSION_TS_EDITED: &str = "export interface UserSession {\n  userId: string;\n  scope: string;\n}\n\nexport function createSession(userId: string): UserSession {\n  return { userId };\n}\n";
@@ -85,7 +84,7 @@ pub(crate) fn gate_config(auto_run: bool, max_self_heal_attempts: u32) -> RelayC
 }
 
 pub(crate) struct Fixture {
-    pub(crate) repo: TempDir,
+    pub(crate) repo: TestRepo,
     pub(crate) mock: Arc<MockRuntime>,
     pub(crate) handle: DaemonHandle,
     pub(crate) state: Arc<DaemonState>,
@@ -111,10 +110,9 @@ impl Fixture {
         Self::start_in(repo).await
     }
 
-    pub(crate) async fn start_in(repo: TempDir) -> Self {
+    pub(crate) async fn start_in(repo: TestRepo) -> Self {
         let mock = Arc::new(MockRuntime::new());
-        let mut cfg = DaemonConfig::new(repo.path());
-        cfg.port = 0;
+        let cfg = test_config(repo.path());
         let handle = start_daemon_inner(cfg, Some(RuntimeBackend::Mock(Arc::clone(&mock))))
             .await
             .expect("start daemon");
@@ -184,7 +182,7 @@ impl Fixture {
     }
 
     pub(crate) async fn get<T: DeserializeOwned>(&self, route: &str, query: &[(&str, &str)]) -> T {
-        let lock = self.handle.lock_info();
+        let lock = self.handle.operator_lock_info();
         let res = self
             .client
             .get(format!("{}{route}", lock.base_url()))
@@ -198,7 +196,7 @@ impl Fixture {
     }
 
     pub(crate) async fn post_raw<B: Serialize>(&self, route: &str, body: &B) -> reqwest::Response {
-        let lock = self.handle.lock_info();
+        let lock = self.handle.operator_lock_info();
         self.client
             .post(format!("{}{route}", lock.base_url()))
             .bearer_auth(&lock.token)
@@ -357,7 +355,7 @@ impl Fixture {
         .await
     }
 
-    pub(crate) async fn stop(self) -> TempDir {
+    pub(crate) async fn stop(self) -> TestRepo {
         self.handle.shutdown().await.expect("shutdown");
         self.repo
     }

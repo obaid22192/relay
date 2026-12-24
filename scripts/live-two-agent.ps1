@@ -308,6 +308,8 @@ function Start-CopiedDaemon {
                     $healthUrl = "http://$($parsed.host):$($parsed.port)/health"
                     $h = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2
                     if ([int]$h.pid -eq $proc.Id) {
+                        # daemon.json holds the agent token and names the operator's file.
+                        $operator = Get-Content -LiteralPath $parsed.operator_lock -Raw -ErrorAction Stop | ConvertFrom-Json
                         $lock = $parsed
                         break
                     }
@@ -329,6 +331,7 @@ function Start-CopiedDaemon {
         Pid       = $proc.Id
         BaseUrl   = "http://$($lock.host):$($lock.port)"
         Token     = $lock.token
+        OperatorToken = $operator.token
         RlyExe    = $RlyExe
         Stopped   = $false
         Started   = $proc.StartTime
@@ -393,9 +396,12 @@ function Invoke-DaemonApi {
         [Parameter(Mandatory = $true)]$Daemon,
         [Parameter(Mandatory = $true)][string]$Method,
         [Parameter(Mandatory = $true)][string]$Path,
-        $Body = $null
+        $Body = $null,
+        # Routes the agent token does not open (spawn, teams/up, prompt).
+        [switch]$Operator
     )
-    $headers = @{ Authorization = "Bearer $($Daemon.Token)" }
+    $token = if ($Operator) { $Daemon.OperatorToken } else { $Daemon.Token }
+    $headers = @{ Authorization = "Bearer $token" }
     $uri = "$($Daemon.BaseUrl)$Path"
     if ($null -ne $Body) {
         $json = $Body | ConvertTo-Json -Depth 12 -Compress
@@ -441,7 +447,7 @@ function Start-Worker {
     } elseif ($AllowEdits) {
         $extra += @("--mode", "accept-edits")
     }
-    return Invoke-DaemonApi -Daemon $Daemon -Method Post -Path "/api/v1/agents/spawn" -Body @{
+    return Invoke-DaemonApi -Operator -Daemon $Daemon -Method Post -Path "/api/v1/agents/spawn" -Body @{
         name           = $Name
         role           = "worker"
         cli            = $Cli
@@ -552,7 +558,7 @@ try {
 
     # Register team & workspaces with dry_run=true so lead-architect is on the active team
     # without spawning a 3rd idle LLM, then spawn our two real workers.
-    $teamUp = Invoke-DaemonApi -Daemon $d1 -Method Post -Path "/api/v1/teams/up" -Body @{
+    $teamUp = Invoke-DaemonApi -Operator -Daemon $d1 -Method Post -Path "/api/v1/teams/up" -Body @{
         team_name = "live-s1"
         initial_objective = "Coordinate auth session and checkout edits"
         dry_run = $true
@@ -640,7 +646,7 @@ Do NOT run git commands. After editing src/checkout.rs, reply briefly with DONE_
         Write-Host "  [skip] S1.5b: no transcript check for $CheckoutCli"
     }
     $before = Get-BilledTokens -Daemon $d1 -AgentId "worker-auth"
-    $null = Invoke-DaemonApi -Daemon $d1 -Method Post -Path "/api/v1/agents/worker-auth/prompt" -Body @{
+    $null = Invoke-DaemonApi -Operator -Daemon $d1 -Method Post -Path "/api/v1/agents/worker-auth/prompt" -Body @{
         prompt = "Use the Edit tool to add the comment line '// reviewed' directly above verify_session in src/auth/session.rs. Then reply DONE_AUTH_2 and quote any warning from Relay that you were shown."
     }
     $authSecondTurn = Wait-TurnEnd -Daemon $d1 -AgentId "worker-auth" -BilledBefore $before
@@ -730,7 +736,7 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
     $d2 = Start-CopiedDaemon -RlydExe $rlydExe -RlyExe $rlyExe -RepoPath $repo2 -LogPrefix "rlyd-s2"
     Assert-Check -Name "S2.0 Real rlyd #2 started" -Condition ($d2.Pid -gt 0) -Detail "pid=$($d2.Pid)"
 
-    $teamUp2 = Invoke-DaemonApi -Daemon $d2 -Method Post -Path "/api/v1/teams/up" -Body @{
+    $teamUp2 = Invoke-DaemonApi -Operator -Daemon $d2 -Method Post -Path "/api/v1/teams/up" -Body @{
         team_name = "live-s2"
         initial_objective = "Test unchanged self-heal turn and exhaustion escalation"
         dry_run = $true

@@ -7,7 +7,8 @@
     creates a temporary Git repo, starts a real rlyd and checks: watcher soft leases, pre-edit
     hook warnings (coupled editor, lease holder, unrelated file, no permission granted), the
     automatic Shadow Gate failure, self-heal state surviving a daemon restart, healing, and
-    promote through the daemon to a branch that is not checked out.
+    promote through the daemon to a branch that is not checked out. Also checks that the agent
+    token (.relay\daemon.json) is refused on promote and the operator token is accepted.
     Prints one CHECK line per assertion and a summary; exit code 1 if any check is False.
     Stops every daemon it starts. The temp folder path is printed and left in place.
 
@@ -48,6 +49,20 @@ Step 'workspaces'
 & $rly ws create ws-checkout --agent worker-checkout --role worker
 
 
+# The daemon's operator token file goes here, not into the user's own folder.
+$oldOperatorDir = $env:RLY_OPERATOR_DIR
+$env:RLY_OPERATOR_DIR = Join-Path $S 'operator'
+
+function Read-AgentLock { Get-Content "$repo\.relay\daemon.json" -Raw | ConvertFrom-Json }
+function Invoke-Promote($token, $body) {
+    $lock = Read-AgentLock
+    try {
+        $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "http://$($lock.host):$($lock.port)/api/v1/promote" -Headers @{ Authorization = "Bearer $token" } -ContentType 'application/json' -Body $body -TimeoutSec 60
+        return @{ Status = [int]$r.StatusCode; Body = "$($r.Content)" }
+    } catch {
+        return @{ Status = [int]$_.Exception.Response.StatusCode; Body = "$($_.ErrorDetails.Message)" }
+    }
+}
 function Start-Daemon { Start-Process -FilePath $rly -ArgumentList 'daemon', 'serve', '--port', '0', '--repo', $repo -PassThru -WindowStyle Hidden -RedirectStandardOutput "$S\rlyd.out" -RedirectStandardError "$S\rlyd.err" }
 function Wait-Daemon { for ($i = 0; $i -lt 75 -and -not (Test-Path "$repo\.relay\daemon.json"); $i++) { Start-Sleep -Milliseconds 200 } }
 function Wait-Heal($phase) { for ($i = 0; $i -lt 80; $i++) { $h = & $rly gate heal --json | Out-String; if ($h -match ('"phase":\s*"' + $phase + '"')) { return $true }; Start-Sleep -Milliseconds 250 }; return $false }
@@ -94,6 +109,11 @@ try {
     "CHECK healed after restart: $(Wait-Heal 'healed')"
     & $rly gate status
 
+    Step 'promote with the agent token'
+    $r = Invoke-Promote (Read-AgentLock).token '{"target_branch":"release","commit_message":"by an agent"}'
+    "$($r.Status) $($r.Body)"
+    "CHECK agent token refused on promote: $(($r.Status -eq 403) -and ($r.Body -match 'operator_token_required') -and -not (git branch --list release))"
+
     Step 'promote through the daemon to branch release (default branch checked out)'
     & $rly promote --branch release -m 'release: checkout fix'
     "promote exit: $LASTEXITCODE"
@@ -106,6 +126,11 @@ try {
     Start-Sleep -Seconds 4
     $g = & $rly gate status | Out-String; $g
     "CHECK follow-up integrated without conflict: $(($g -match 'Conflict \(0\)') -and ($g -match 'checkout again') -and ($g -match 'Queued \(0\)'))"
+    Step 'promote with the operator token'
+    $operator = Get-Content (Read-AgentLock).operator_lock -Raw | ConvertFrom-Json
+    $r = Invoke-Promote $operator.token '{"target_branch":"release","commit_message":"release: checkout again"}'
+    "$($r.Status) $($r.Body)"
+    "CHECK operator token accepted on promote: $(($r.Status -eq 200) -and ((git show release:src/checkout.ts | Out-String) -match '\? 3 : 0'))"
     Step 'canonical repo purity'
     git status --short
     git branch --list
@@ -120,6 +145,7 @@ finally {
     '--- rlyd stderr tail'; Get-Content "$S\rlyd.err" -Tail 6 -ErrorAction SilentlyContinue
 }
 } 2>&1 | ForEach-Object { [void]$log.Add("$_"); $_ }
+$env:RLY_OPERATOR_DIR = $oldOperatorDir
 $checks = @($log | Where-Object { $_ -match '^CHECK ' })
 $bad = @($checks | Where-Object { $_ -match ': False' })
 "`nSummary: $($checks.Count - $bad.Count) of $($checks.Count) checks passed"

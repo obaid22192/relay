@@ -11,7 +11,7 @@ use rly_core::{
     ApiHandoffRequest, DaemonEvent, DaemonStatusResponse, DashboardSnapshot, EffortLevel,
     ForkApiRequest, GateActivity, GateCandidateResult, GateRunOutcome, GitCliPlumbing, GitPlumbing,
     GovernanceMode, LeasesResponse, PromoteResult, RewindApiRequest, SelfHealPhase, StateNode,
-    StatesResponse, StreamEvent, TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest,
+    StatesResponse, StreamEvent, TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest, TokenScope,
     VerificationReport, VerificationState, WorkspaceRecord, CHANNEL_GATE_EVENTS,
     DAEMON_NS_GATE_RUN, DAEMON_NS_SELF_HEAL, DAEMON_NS_TELEMETRY, DEFAULT_STATES_LIMIT,
     LIST_REPORT_TAIL_BYTES, ROUTE_DASHBOARD, ROUTE_HEALTH, ROUTE_LEASES, ROUTE_PROMOTE, ROUTE_RPC,
@@ -21,15 +21,14 @@ use rly_core::{
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
-use tokio_tungstenite::connect_async;
 
 use crate::selfheal::{self, SELF_HEAL_AGENT};
 use crate::slice3_tests::{
     drain, eventually, gate_config, no_watcher, Fixture, SESSION, SESSION_TS_EDITED,
 };
-use crate::tests::{init_test_git_repo, run_git};
+use crate::tests::{init_test_git_repo, run_git, test_config};
 use crate::wave4_tests::{call, close, promote_onto, slow_check};
-use crate::{server, start_daemon_with_git, DaemonConfig};
+use crate::{server, start_daemon_with_git};
 
 fn report(stdout: String) -> VerificationReport {
     VerificationReport {
@@ -67,7 +66,7 @@ impl Fixture {
     }
 
     async fn get_error(&self, route: &str) -> (StatusCode, String) {
-        let lock = self.handle.lock_info();
+        let lock = self.handle.operator_lock_info();
         let url = format!("{}{route}", lock.base_url());
         let request = self.client.get(url).bearer_auth(&lock.token);
         let response = request.send().await.expect("GET");
@@ -285,7 +284,10 @@ async fn changes_are_announced_as_events() {
     assert_eq!(rewound, [fx.workspace("worker-1")]);
     assert_eq!(rewound[0].head_state_id.as_ref(), Some(&red.id));
 
-    let outcome = fx.state.handoff_agent("worker-1", forced_handoff()).await;
+    let outcome = fx
+        .state
+        .handoff_agent(TokenScope::Operator, "worker-1", forced_handoff())
+        .await;
     let anchor = outcome.expect("handoff").anchored_state_node;
     let seen = drain(&mut events);
     assert_eq!(created(&seen), [&anchor]);
@@ -404,10 +406,6 @@ async fn only_the_page_and_health_answer_without_a_token() {
             );
         }
     }
-    let ws = fx.handle.lock_info().ws_url();
-    assert!(connect_async(ws.clone()).await.is_err());
-    assert!(connect_async(format!("{ws}?token=wrong")).await.is_err());
-
     for route in [ROUTE_UI, "/ui/"] {
         let url = format!("{}{route}", fx.handle.lock_info().base_url());
         let page = fx.client.get(url).send().await.expect("GET page");
@@ -430,6 +428,7 @@ async fn only_the_page_and_health_answer_without_a_token() {
         let body = page.text().await.expect("body");
         assert!(body.contains("<title>"), "{body}");
         assert!(!body.contains(&fx.handle.lock_info().token));
+        assert!(!body.contains(&fx.handle.operator_lock_info().token));
     }
     fx.stop().await;
 }
@@ -437,8 +436,7 @@ async fn only_the_page_and_health_answer_without_a_token() {
 #[tokio::test]
 async fn an_old_git_stops_the_daemon_before_it_leaves_anything() {
     let repo = init_test_git_repo();
-    let mut config = DaemonConfig::new(repo.path());
-    config.port = 0;
+    let config = test_config(repo.path());
     let started = start_daemon_with_git(config, None, || check_git_version((2, 25, 1))).await;
     let error = started.err().expect("refused").to_string();
     assert!(
@@ -525,7 +523,10 @@ async fn blueprint_permission_modes_become_cli_arguments() {
 async fn telemetry_goes_on_after_a_restart_except_for_the_gauge() {
     let fx = Fixture::start(gate_config(false, 3)).await;
     fx.spawn("worker-1").await;
-    let handed_off = fx.state.handoff_agent("worker-1", forced_handoff()).await;
+    let handed_off = fx
+        .state
+        .handoff_agent(TokenScope::Operator, "worker-1", forced_handoff())
+        .await;
     handed_off.expect("handoff");
     let usage = call(50_000, 1_000);
     fx.stream("worker-1", [StreamEvent::Usage { usage }]).await;
@@ -838,8 +839,7 @@ mod killed {
         let Some(repo) = std::env::var_os(CHILD_REPO_ENV) else {
             return;
         };
-        let mut config = DaemonConfig::new(PathBuf::from(repo));
-        config.port = 0;
+        let config = test_config(&PathBuf::from(repo));
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(run_daemon_forever(config)).expect("rlyd");
     }

@@ -1,26 +1,32 @@
+use std::fmt;
 use std::sync::Arc;
 
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use futures_util::{SinkExt, StreamExt};
 use rly_core::{
-    AlertsQuery, ApiComputeRequest, ApiErrorBody, ApiHandoffRequest, BusMessagesQuery,
-    BusSendRequest, CheckpointApiRequest, CheckpointApiResponse, ForkApiRequest, HealthResponse,
-    HookPreEditRequest, JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseTouchRequest,
-    LeasesQuery, PromoteApiRequest, PromptAgentRequest, ResolveApprovalRequest, RewindApiRequest,
-    RlyError, SpawnAgentRequest, StatesQuery, TeamControlRequest, TeamUpRequest,
-    TelemetryIngestRequest, RPC_ALERTS_LIST, RPC_DASHBOARD, RPC_GATE_HEAL, RPC_LEASES_LIST,
-    RPC_LEASES_RELEASE, RPC_LEASES_TOUCH, RPC_PROMOTE, RPC_STATES_LIST,
+    required_scope, rpc_required_scope, AlertsQuery, ApiComputeRequest, ApiErrorBody,
+    ApiHandoffRequest, BusMessagesQuery, BusSendRequest, CheckpointApiRequest,
+    CheckpointApiResponse, DaemonEvent, ForkApiRequest, HealthResponse, HookPreEditRequest,
+    JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseTouchRequest, LeasesQuery,
+    PromoteApiRequest, PromptAgentRequest, ResolveApprovalRequest, RewindApiRequest, RlyError,
+    SpawnAgentRequest, StatesQuery, TeamControlRequest, TeamUpRequest, TelemetryIngestRequest,
+    TokenScope, API_CODE_OPERATOR_REQUIRED, ROUTE_WS, RPC_AGENTS_HANDOFF, RPC_AGENTS_LIST,
+    RPC_ALERTS_LIST, RPC_BUS_MESSAGES, RPC_BUS_SEND, RPC_DASHBOARD, RPC_ERROR_OPERATOR_REQUIRED,
+    RPC_GATE_HEAL, RPC_GATE_STATUS, RPC_HOOK_PRE_EDIT, RPC_LEASES_LIST, RPC_LEASES_RELEASE,
+    RPC_LEASES_TOUCH, RPC_PROMOTE, RPC_STATES_LIST, WS_PROTOCOL,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch};
 
-use crate::auth::{extract_bearer_header, is_valid_token, unauthorized_response};
+use crate::auth::{self, extract_bearer_header, extract_ws_protocol_token, unauthorized_response};
 use crate::bus;
 use crate::dashboard;
 use crate::leases;
@@ -28,42 +34,67 @@ use crate::selfheal;
 use crate::state::DaemonState;
 use crate::telemetry;
 
-pub struct ApiError(pub RlyError);
+/// Why a request was refused.
+#[derive(Debug)]
+pub enum ApiError {
+    Core(RlyError),
+    /// The agent token was used for something only the operator may do. Names that thing.
+    OperatorRequired(String),
+}
 
 impl From<RlyError> for ApiError {
     fn from(err: RlyError) -> Self {
-        Self(err)
+        Self::Core(err)
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Core(err) => err.fmt(f),
+            Self::OperatorRequired(what) => write!(
+                f,
+                "{what} needs the operator token; agents have to ask the operator for it"
+            ),
+        }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code) = match &self.0 {
-            RlyError::Auth(_) => (StatusCode::FORBIDDEN, "forbidden"),
-            RlyError::AgentNotFound(_) => (StatusCode::NOT_FOUND, "agent_not_found"),
-            RlyError::WorkspaceNotFound(_) => (StatusCode::NOT_FOUND, "workspace_not_found"),
-            RlyError::StateNodeNotFound(_) => (StatusCode::NOT_FOUND, "state_node_not_found"),
-            RlyError::AmbiguousStateNode(_) => (StatusCode::BAD_REQUEST, "ambiguous_state_node"),
-            RlyError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "invalid_argument"),
-            RlyError::Config(_) => (StatusCode::BAD_REQUEST, "config_error"),
-            RlyError::WorkspaceAlreadyExists(_) => (StatusCode::CONFLICT, "workspace_exists"),
-            RlyError::ApprovalRequired { .. } => (StatusCode::CONFLICT, "approval_required"),
-            RlyError::NothingToPromote(_) => (StatusCode::CONFLICT, "nothing_to_promote"),
-            RlyError::DirtyWorkingTree(_) => (StatusCode::CONFLICT, "dirty_working_tree"),
-            RlyError::PromoteConflict(_) => (StatusCode::CONFLICT, "promote_conflict"),
-            RlyError::CheckoutNotSynced(_) => (StatusCode::CONFLICT, "checkout_not_synced"),
-            RlyError::NotInitialized(_) => (StatusCode::PRECONDITION_FAILED, "not_initialized"),
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        let (status, code) = match &self {
+            Self::Core(err) => core_error_status(err),
+            Self::OperatorRequired(_) => (StatusCode::FORBIDDEN, API_CODE_OPERATOR_REQUIRED),
         };
-
         (
             status,
             Json(ApiErrorBody {
-                error: self.0.to_string(),
+                error: self.to_string(),
                 code: Some(code.to_string()),
             }),
         )
             .into_response()
+    }
+}
+
+fn core_error_status(err: &RlyError) -> (StatusCode, &'static str) {
+    match err {
+        RlyError::Auth(_) => (StatusCode::FORBIDDEN, "forbidden"),
+        RlyError::AgentNotFound(_) => (StatusCode::NOT_FOUND, "agent_not_found"),
+        RlyError::WorkspaceNotFound(_) => (StatusCode::NOT_FOUND, "workspace_not_found"),
+        RlyError::StateNodeNotFound(_) => (StatusCode::NOT_FOUND, "state_node_not_found"),
+        RlyError::AmbiguousStateNode(_) => (StatusCode::BAD_REQUEST, "ambiguous_state_node"),
+        RlyError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "invalid_argument"),
+        RlyError::Config(_) => (StatusCode::BAD_REQUEST, "config_error"),
+        RlyError::WorkspaceAlreadyExists(_) => (StatusCode::CONFLICT, "workspace_exists"),
+        RlyError::ApprovalRequired { .. } => (StatusCode::CONFLICT, "approval_required"),
+        RlyError::NothingToPromote(_) => (StatusCode::CONFLICT, "nothing_to_promote"),
+        RlyError::DirtyWorkingTree(_) => (StatusCode::CONFLICT, "dirty_working_tree"),
+        RlyError::PromoteConflict(_) => (StatusCode::CONFLICT, "promote_conflict"),
+        RlyError::CheckoutNotSynced(_) => (StatusCode::CONFLICT, "checkout_not_synced"),
+        RlyError::PromoteConfigChange(_) => (StatusCode::CONFLICT, "promote_config_change"),
+        RlyError::NotInitialized(_) => (StatusCode::PRECONDITION_FAILED, "not_initialized"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
 }
 
@@ -229,10 +260,12 @@ pub async fn prompt_agent(
 /// `POST /api/v1/agents/:id/handoff`
 pub async fn handoff_agent(
     State(state): State<Arc<DaemonState>>,
+    Extension(scope): Extension<TokenScope>,
     Path(id): Path<String>,
     Json(req): Json<ApiHandoffRequest>,
 ) -> ApiResult<rly_core::HandoffOutcome> {
-    let outcome = state.handoff_agent(&id, req).await?;
+    auth::check_handoff(&state, scope, &id, req.force).await?;
+    let outcome = state.handoff_agent(scope, &id, req).await?;
     Ok(Json(outcome))
 }
 
@@ -276,8 +309,10 @@ pub async fn resolve_approval(
 /// `POST /api/v1/bus/send`
 pub async fn bus_send(
     State(state): State<Arc<DaemonState>>,
+    Extension(scope): Extension<TokenScope>,
     Json(req): Json<BusSendRequest>,
 ) -> ApiResult<rly_core::AgentMessage> {
+    auth::check_bus_sender(scope, &req)?;
     let msg = bus::post_message(&state, req)?;
     Ok(Json(msg))
 }
@@ -294,9 +329,10 @@ pub async fn bus_messages(
 /// `POST /api/v1/checkpoints`
 pub async fn checkpoint(
     State(state): State<Arc<DaemonState>>,
+    Extension(scope): Extension<TokenScope>,
     Json(req): Json<CheckpointApiRequest>,
 ) -> ApiResult<CheckpointApiResponse> {
-    let node = state.checkpoint(req)?;
+    let node = state.checkpoint(auth::own_checkpoint(&state, scope, req).await)?;
     Ok(Json(CheckpointApiResponse { node }))
 }
 
@@ -312,8 +348,10 @@ pub async fn rewind(
 /// `POST /api/v1/fork`
 pub async fn fork(
     State(state): State<Arc<DaemonState>>,
+    Extension(scope): Extension<TokenScope>,
     Json(req): Json<ForkApiRequest>,
 ) -> ApiResult<rly_core::WorkspaceRecord> {
+    auth::check_fork(&state, scope, &req).await?;
     let ws = state.fork(req)?;
     Ok(Json(ws))
 }
@@ -402,9 +440,11 @@ pub async fn gate_heal(State(state): State<Arc<DaemonState>>) -> Json<rly_core::
 /// `POST /api/v1/team/control`
 pub async fn team_control(
     State(state): State<Arc<DaemonState>>,
+    Extension(scope): Extension<TokenScope>,
     Json(req): Json<TeamControlRequest>,
 ) -> ApiResult<rly_core::TeamControlResponse> {
-    let resp = state.team_control(req).await?;
+    auth::check_team_control(&state, scope, &req).await?;
+    let resp = state.team_control(scope, req).await?;
     Ok(Json(resp))
 }
 
@@ -423,6 +463,40 @@ struct RpcComputeParams {
 }
 
 type RpcResult = std::result::Result<Value, (i32, String)>;
+
+/// Every method `rpc_dispatch` knows. A method that is not listed is not dispatched, so that none
+/// can be added without a test asking which token it needs.
+pub(crate) const RPC_METHODS: [&str; 21] = [
+    "status",
+    "checkpoint",
+    "rewind",
+    "fork",
+    "gate.run",
+    "agents.compute",
+    "team.up",
+    RPC_BUS_SEND,
+    RPC_BUS_MESSAGES,
+    RPC_GATE_STATUS,
+    RPC_GATE_HEAL,
+    RPC_AGENTS_LIST,
+    RPC_AGENTS_HANDOFF,
+    RPC_HOOK_PRE_EDIT,
+    RPC_LEASES_LIST,
+    RPC_LEASES_TOUCH,
+    RPC_LEASES_RELEASE,
+    RPC_ALERTS_LIST,
+    RPC_DASHBOARD,
+    RPC_STATES_LIST,
+    RPC_PROMOTE,
+];
+
+fn rpc_error(err: ApiError) -> (i32, String) {
+    let code = match &err {
+        ApiError::Core(_) => -32000,
+        ApiError::OperatorRequired(_) => RPC_ERROR_OPERATOR_REQUIRED,
+    };
+    (code, err.to_string())
+}
 
 /// Parse `params` (omitted/null params mean `{}`) and run a synchronous service call.
 async fn rpc_blocking<P, T>(
@@ -444,9 +518,20 @@ where
         .map_err(|e| (-32000, e.to_string()))
 }
 
-/// `POST /rpc` — JSON-RPC 2.0 dispatcher.
+fn rpc_failure(id: Value, (code, message): (i32, String)) -> Json<JsonRpcResponse> {
+    let mut response = JsonRpcResponse::err(id, code, message);
+    if let Some(error) = response.error.as_mut() {
+        if code == RPC_ERROR_OPERATOR_REQUIRED {
+            error.data = Some(json!({ "code": API_CODE_OPERATOR_REQUIRED }));
+        }
+    }
+    Json(response)
+}
+
+/// `POST /rpc` — JSON-RPC 2.0 dispatcher. Each method is checked against the caller's token.
 pub async fn rpc_dispatch(
     State(state): State<Arc<DaemonState>>,
+    Extension(scope): Extension<TokenScope>,
     Json(req): Json<JsonRpcRequest>,
 ) -> Json<JsonRpcResponse> {
     if req.jsonrpc != "2.0" {
@@ -458,21 +543,45 @@ pub async fn rpc_dispatch(
     }
 
     let id = req.id.clone();
-    let result: RpcResult = match req.method.as_str() {
+    let required = rpc_required_scope(&req.method);
+    if let Err(refused) = auth::check_scope(scope, required, format!("`{}`", req.method)) {
+        return rpc_failure(id, rpc_error(refused));
+    }
+    match call_method(state, scope, req).await {
+        Ok(val) => Json(JsonRpcResponse::ok(id, val)),
+        Err(error) => rpc_failure(id, error),
+    }
+}
+
+/// Does what `req` asks for. `scope` opens the method; what is checked here is what the caller may
+/// not ask of it, also for the methods that are the operator's today.
+pub(crate) async fn call_method(
+    state: Arc<DaemonState>,
+    scope: TokenScope,
+    req: JsonRpcRequest,
+) -> RpcResult {
+    let method = req.method.as_str();
+    let known = RPC_METHODS.contains(&method);
+    match method {
+        other if !known => Err((-32601, format!("method not found: `{other}`"))),
+
         "status" => state
             .status()
             .await
             .and_then(|v| Ok(serde_json::to_value(v)?))
             .map_err(|e| (-32000, e.to_string())),
 
-        "bus.send" => match serde_json::from_value::<BusSendRequest>(req.params) {
-            Ok(params) => bus::post_message(&state, params)
-                .and_then(|v| Ok(serde_json::to_value(v)?))
-                .map_err(|e| (-32000, e.to_string())),
+        RPC_BUS_SEND => match serde_json::from_value::<BusSendRequest>(req.params) {
+            Ok(params) => match auth::check_bus_sender(scope, &params) {
+                Ok(()) => bus::post_message(&state, params)
+                    .and_then(|v| Ok(serde_json::to_value(v)?))
+                    .map_err(|e| (-32000, e.to_string())),
+                Err(refused) => Err(rpc_error(refused)),
+            },
             Err(e) => Err((-32602, format!("invalid params for bus.send: {e}"))),
         },
 
-        "bus.messages" => {
+        RPC_BUS_MESSAGES => {
             let query = if req.params.is_null() {
                 Ok(BusMessagesQuery::default())
             } else {
@@ -488,7 +597,7 @@ pub async fn rpc_dispatch(
 
         "checkpoint" => match serde_json::from_value::<CheckpointApiRequest>(req.params) {
             Ok(params) => state
-                .checkpoint(params)
+                .checkpoint(auth::own_checkpoint(&state, scope, params).await)
                 .and_then(|node| Ok(serde_json::to_value(CheckpointApiResponse { node })?))
                 .map_err(|e| (-32000, e.to_string())),
             Err(e) => Err((-32602, format!("invalid params for checkpoint: {e}"))),
@@ -503,10 +612,13 @@ pub async fn rpc_dispatch(
         },
 
         "fork" => match serde_json::from_value::<ForkApiRequest>(req.params) {
-            Ok(params) => state
-                .fork(params)
-                .and_then(|v| Ok(serde_json::to_value(v)?))
-                .map_err(|e| (-32000, e.to_string())),
+            Ok(params) => match auth::check_fork(&state, scope, &params).await {
+                Ok(()) => state
+                    .fork(params)
+                    .and_then(|v| Ok(serde_json::to_value(v)?))
+                    .map_err(|e| (-32000, e.to_string())),
+                Err(refused) => Err(rpc_error(refused)),
+            },
             Err(e) => Err((-32602, format!("invalid params for fork: {e}"))),
         },
 
@@ -516,22 +628,27 @@ pub async fn rpc_dispatch(
             .and_then(|v| Ok(serde_json::to_value(v)?))
             .map_err(|e| (-32000, e.to_string())),
 
-        "gate.status" => state
+        RPC_GATE_STATUS => state
             .gate_status()
             .await
             .and_then(|v| Ok(serde_json::to_value(v)?))
             .map_err(|e| (-32000, e.to_string())),
 
-        "agents.list" => {
+        RPC_AGENTS_LIST => {
             serde_json::to_value(state.list_agents().await).map_err(|e| (-32000, e.to_string()))
         }
 
-        "agents.handoff" => match serde_json::from_value::<RpcHandoffParams>(req.params) {
-            Ok(params) => state
-                .handoff_agent(&params.agent_id, params.request)
-                .await
-                .and_then(|v| Ok(serde_json::to_value(v)?))
-                .map_err(|e| (-32000, e.to_string())),
+        RPC_AGENTS_HANDOFF => match serde_json::from_value::<RpcHandoffParams>(req.params) {
+            Ok(RpcHandoffParams { agent_id, request }) => {
+                match auth::check_handoff(&state, scope, &agent_id, request.force).await {
+                    Ok(()) => state
+                        .handoff_agent(scope, &agent_id, request)
+                        .await
+                        .and_then(|v| Ok(serde_json::to_value(v)?))
+                        .map_err(|e| (-32000, e.to_string())),
+                    Err(refused) => Err(rpc_error(refused)),
+                }
+            }
             Err(e) => Err((-32602, format!("invalid params for agents.handoff: {e}"))),
         },
 
@@ -553,7 +670,7 @@ pub async fn rpc_dispatch(
             Err(e) => Err((-32602, format!("invalid params for team.up: {e}"))),
         },
 
-        "hook.pre_edit" => match serde_json::from_value::<HookPreEditRequest>(req.params) {
+        RPC_HOOK_PRE_EDIT => match serde_json::from_value::<HookPreEditRequest>(req.params) {
             Ok(params) => bus::pre_edit_hook(&state, params)
                 .await
                 .and_then(|v| Ok(serde_json::to_value(v)?))
@@ -600,39 +717,44 @@ pub async fn rpc_dispatch(
         }
 
         other => Err((-32601, format!("method not found: `{other}`"))),
-    };
-
-    match result {
-        Ok(val) => Json(JsonRpcResponse::ok(id, val)),
-        Err((code, msg)) => Json(JsonRpcResponse::err(id, code, msg)),
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct WsAuthQuery {
-    #[serde(default)]
-    pub token: Option<String>,
-}
-
-/// `GET /ws` — authenticated WebSocket event stream broadcasting `DaemonEvent` JSON frames.
+/// `GET /ws` — WebSocket event stream broadcasting `DaemonEvent` JSON frames, for the operator.
+///
+/// The token comes in the `Authorization` header or, from a browser, as a subprotocol. It is
+/// checked before the upgrade, so that a refusal does not depend on the rest of the request.
 pub async fn ws_handler(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
-    Query(query): Query<WsAuthQuery>,
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    let candidate = extract_bearer_header(&headers).or(query.token.as_deref());
-    if !is_valid_token(&state.lock_info.token, candidate) {
+    let token = extract_bearer_header(&headers).or_else(|| extract_ws_protocol_token(&headers));
+    let Some(scope) = auth::token_scope(&state, token) else {
         return unauthorized_response();
+    };
+    let required = required_scope("GET", ROUTE_WS);
+    if let Err(refused) = auth::check_scope(scope, required, format!("GET {ROUTE_WS}")) {
+        return refused.into_response();
     }
-
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
+    // From here on, not from when the socket is ready: a client that sees the answer must not miss
+    // an event, or a shutdown, that comes right after it.
+    let events_rx = state.events_tx.subscribe();
+    let shutdown_rx = state.shutdown_tx.subscribe();
+    match ws {
+        Ok(ws) => ws
+            .protocols([WS_PROTOCOL])
+            .on_upgrade(move |socket| handle_ws_connection(socket, events_rx, shutdown_rx)),
+        Err(rejection) => rejection.into_response(),
+    }
 }
 
-async fn handle_ws_connection(socket: WebSocket, state: Arc<DaemonState>) {
+async fn handle_ws_connection(
+    socket: WebSocket,
+    mut events_rx: broadcast::Receiver<DaemonEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let (mut sender, mut receiver) = socket.split();
-    let mut events_rx = state.events_tx.subscribe();
-    let mut shutdown_rx = state.shutdown_tx.subscribe();
 
     loop {
         tokio::select! {

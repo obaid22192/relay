@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use rly_core::{
-    ConflictDetail, GitPlumbing, MergeTreeOutcome, PromoteRequest, PromoteResult, RelayConfig,
-    Result, RlyError, StateNode, StateStore, SHADOW_MAIN_REF,
+    is_relay_config_path, ConflictDetail, GitPlumbing, MergeTreeOutcome, PromoteRequest,
+    PromoteResult, RelayConfig, Result, RlyError, StateNode, StateStore, RELAY_DIR,
+    SHADOW_MAIN_REF,
 };
 
 use crate::{ancestry, reverify};
@@ -144,6 +145,9 @@ fn shadow_base_tree(store: &dyn StateStore, candidates: &[StateNode]) -> Result<
 /// Only a tree the Shadow Gate verified as a whole is ever committed. Otherwise nothing is
 /// changed, the next gate run is asked to verify that tree, and [`RlyError::PromoteConflict`]
 /// says what to do.
+///
+/// A tree that changes Relay's own configuration on the target branch is refused with
+/// [`RlyError::PromoteConfigChange`], nothing changed, unless the request allows it.
 pub fn execute_promote(
     store: &dyn StateStore,
     git: &dyn GitPlumbing,
@@ -215,6 +219,19 @@ pub fn execute_promote(
         }
     };
 
+    if !req.allow_config_change {
+        let paths = config_changes(git, &plan.target_tree, &tree_sha)?;
+        if !paths.is_empty() {
+            return Err(RlyError::PromoteConfigChange(config_change_message(
+                &paths,
+                &plan.target_tree,
+                &tree_sha,
+                &target_branch,
+                workspace_id.as_deref(),
+            )));
+        }
+    }
+
     let trailers = build_provenance_trailers(&plan.candidates, req, config);
     let commit_message = format_commit_message(&plan.candidates, req, &trailers);
     let commit_sha = git.commit_tree(
@@ -279,6 +296,94 @@ pub fn execute_promote(
         promoted_state_ids: newly_promoted_ids,
         trailers,
     })
+}
+
+/// The paths of Relay's configuration that are not the same in `old_tree` and `new_tree`
+/// (added, changed or deleted; a rename is one of each), sorted.
+fn config_changes(git: &dyn GitPlumbing, old_tree: &str, new_tree: &str) -> Result<Vec<String>> {
+    if old_tree == new_tree {
+        return Ok(Vec::new());
+    }
+    let listed = |tree: &str| -> Result<BTreeSet<String>> {
+        let mut files = git.list_tracked_files(tree)?;
+        files.retain(|path| is_relay_config_path(path));
+        Ok(files.into_iter().collect())
+    };
+    let old = listed(old_tree)?;
+    let new = listed(new_tree)?;
+    let mut changed = Vec::new();
+    for path in old.union(&new) {
+        let mut same = false;
+        if old.contains(path) && new.contains(path) {
+            // A listed file that cannot be read counts as changed.
+            let before = git.read_tree_file(old_tree, path)?;
+            same = before.is_some() && before == git.read_tree_file(new_tree, path)?;
+        }
+        if !same {
+            changed.push(path.clone());
+        }
+    }
+    Ok(changed)
+}
+
+/// How many paths a refusal names before it only counts them.
+const CONFIG_PATHS_SHOWN: usize = 10;
+
+/// `text` with every line break and other control character made a space. For what an agent
+/// chose and Relay prints or commits, where such a character could start a line of its own or
+/// write over one.
+fn one_line(text: &str) -> String {
+    let breaks = |c: char| c.is_control() || c == '\u{2028}' || c == '\u{2029}';
+    text.replace(breaks, " ")
+}
+
+/// The `git diff` that shows what was refused. It is pasted into a shell, and the file names are
+/// the agent's: they are named only when no shell (`cmd` included, hence double quotes) would
+/// read anything into them. Otherwise pathspecs cover whatever [`is_relay_config_path`] accepts,
+/// in any case of letters.
+fn review_command(paths: &[String], target_tree: &str, tree_sha: &str) -> String {
+    let plain = |path: &String| {
+        path.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/~".contains(c))
+    };
+    let specs: Vec<String> = if paths.len() <= CONFIG_PATHS_SHOWN && paths.iter().all(plain) {
+        paths.iter().map(|path| format!("\"{path}\"")).collect()
+    } else {
+        // The last two: Windows short names.
+        ["relay.toml", RELAY_DIR, "relay~*", ".relay~*"]
+            .map(|spec| format!("\":(icase){spec}\""))
+            .to_vec()
+    };
+    format!("git diff {target_tree} {tree_sha} -- {}", specs.join(" "))
+}
+
+fn config_change_message(
+    paths: &[String],
+    target_tree: &str,
+    tree_sha: &str,
+    target: &str,
+    workspace_id: Option<&str>,
+) -> String {
+    // `relay.toml` first, then its other spellings and short names: the cut must not hide them
+    // behind blueprints.
+    let mut ordered = paths.to_vec();
+    ordered.sort_by_key(|path| {
+        (
+            path != "relay.toml",
+            !path.eq_ignore_ascii_case("relay.toml"),
+            path.contains('/'),
+        )
+    });
+    let mut listed = one_line(&ordered[..ordered.len().min(CONFIG_PATHS_SHOWN)].join(", "));
+    if paths.len() > CONFIG_PATHS_SHOWN {
+        listed.push_str(&format!(" and {} more", paths.len() - CONFIG_PATHS_SHOWN));
+    }
+    let only = workspace_id.map_or(String::new(), |ws| format!(" --ws {ws}"));
+    let review = review_command(paths, target_tree, tree_sha);
+    format!(
+        "{listed}. Nothing was changed. Next: review the change (`{review}`), then, if you want \
+         it, run `rly promote --branch {target}{only} --allow-config-change`"
+    )
 }
 
 /// Bring the checkout up to the commit just promoted onto `target_branch`, when that branch is
@@ -817,13 +922,16 @@ fn build_provenance_trailers(
         .collect::<Vec<_>>()
         .join(", ");
 
-    vec![
-        ("Agent-Id".to_string(), agent_ids),
-        ("Agent-Cli".to_string(), agent_clis),
-        ("Team-Blueprint".to_string(), team_blueprint),
-        ("Verified-By".to_string(), verified_by),
-        ("Relay-State".to_string(), relay_states),
+    // Agents have a say in these values, and none may start a line, or a trailer, of its own.
+    [
+        ("Agent-Id", agent_ids),
+        ("Agent-Cli", agent_clis),
+        ("Team-Blueprint", team_blueprint),
+        ("Verified-By", verified_by),
+        ("Relay-State", relay_states),
     ]
+    .map(|(key, value)| (key.to_string(), one_line(&value)))
+    .to_vec()
 }
 
 fn format_commit_message(
@@ -882,4 +990,45 @@ fn join_unique<'a>(items: impl Iterator<Item = &'a str>) -> String {
         }
     }
     ordered.join(", ")
+}
+
+#[cfg(test)]
+mod config_change_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_name_a_shell_would_read_is_not_put_in_the_command() {
+        let paths = |name: &str| vec![name.to_string()];
+        assert_eq!(
+            review_command(&paths(".relay/teams/a-1_b.toml"), "old", "new"),
+            "git diff old new -- \".relay/teams/a-1_b.toml\""
+        );
+        for name in ["$(x)", "a b", "a\"b", "a'b", "%X%", "a;b", "a`b", "a\nb"] {
+            let path = format!(".relay/teams/{name}.toml");
+            let command = review_command(&paths(&path), "old", "new");
+            assert!(!command.contains(name), "{command}");
+            assert!(command.contains("\":(icase).relay\""), "{command}");
+        }
+        let message = config_change_message(&paths("relay.toml\r.relay/x"), "o", "n", "main", None);
+        assert!(!message.contains(char::is_control), "{message:?}");
+    }
+
+    #[test]
+    fn a_refusal_names_ten_paths_and_counts_the_rest() {
+        let paths: Vec<String> = (10..22).map(|n| format!(".relay/teams/{n}.toml")).collect();
+        let message = config_change_message(&paths, "old", "new", "main", Some("ws-1"));
+        assert!(
+            message.starts_with(".relay/teams/10.toml, .relay/teams/11.toml, "),
+            "{message}"
+        );
+        assert!(
+            message.contains(".relay/teams/19.toml and 2 more. Nothing was changed."),
+            "{message}"
+        );
+        assert!(!message.contains("20.toml"), "{message}");
+        assert!(
+            message.contains("`rly promote --branch main --ws ws-1 --allow-config-change`"),
+            "{message}"
+        );
+    }
 }

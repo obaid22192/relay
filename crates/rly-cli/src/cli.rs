@@ -265,6 +265,11 @@ pub struct PromoteArgs {
     /// Promote verified states belonging only to the specified workspace name or ID.
     #[arg(long = "ws", value_name = "NAME")]
     pub ws: Option<String>,
+
+    /// Accept changes to Relay's own configuration (`relay.toml`, `.relay/teams/`). They decide
+    /// what the next `rlyd` runs, so promote refuses them without this flag.
+    #[arg(long)]
+    pub allow_config_change: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -463,7 +468,7 @@ pub struct TuiArgs {
 
 #[derive(Debug, Args)]
 pub struct UiArgs {
-    /// Print the address without the session token; the page then asks for it.
+    /// Print the address without the operator token; the page then asks for it.
     #[arg(long)]
     pub no_token: bool,
 

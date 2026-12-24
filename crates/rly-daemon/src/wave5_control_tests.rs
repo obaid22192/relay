@@ -14,8 +14,8 @@ use rly_core::{
     AgentRole, AgentStatus, ApiComputeRequest, ApiErrorBody, ApprovalKind, DaemonEvent,
     EffortLevel, GovernanceMode, HandoffOutcome, HandoffTrigger, PendingApproval,
     ResolveApprovalRequest, ResolveApprovalResponse, RuntimeAgentInfo, SpawnAgentRequest,
-    TeamControlRequest, TeamControlResponse, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_APPROVALS,
-    ROUTE_TEAM_CONTROL,
+    TeamControlRequest, TeamControlResponse, TokenScope, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN,
+    ROUTE_APPROVALS, ROUTE_TEAM_CONTROL,
 };
 use rly_runtime::is_pid_alive;
 use serde::Serialize;
@@ -23,10 +23,10 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use crate::slice3_tests::{drain, eventually, gate_config, no_watcher, Fixture};
+use crate::start_daemon;
 use crate::state::DeferredApprovalAction;
-use crate::tests::init_test_git_repo;
+use crate::tests::{init_test_git_repo, test_config};
 use crate::wave5_tests::forced_handoff;
-use crate::{start_daemon, DaemonConfig};
 
 fn worker(name: &str, cli: &str) -> SpawnAgentRequest {
     SpawnAgentRequest {
@@ -116,7 +116,7 @@ impl Fixture {
     /// Post `body`, and close the connection once the handoff it asks for has begun.
     async fn post_and_leave<B: Serialize>(&self, route: &str, body: &B) {
         let begun = self.mock.handoff_calls.read().await.len() + 1;
-        let lock = self.handle.lock_info();
+        let lock = self.handle.operator_lock_info();
         let request = self
             .client
             .post(format!("{}{route}", lock.base_url()))
@@ -317,7 +317,8 @@ async fn approvals_are_listed_oldest_first() {
     // Many within one millisecond.
     for number in 0..200 {
         let request = worker(&format!("worker-{number}"), "claude");
-        let action = DeferredApprovalAction::Spawn { request };
+        let scope = TokenScope::Agent;
+        let action = DeferredApprovalAction::Spawn { request, scope };
         let kind = ApprovalKind::WorkerSpawn;
         let approval = fx
             .state
@@ -405,7 +406,9 @@ async fn an_agent_is_not_handed_off_twice_at_a_time_nor_behind_a_shutdown() {
     assert_eq!(agents[0].handoff_count, 1);
     assert_eq!(agents[0].pid, None, "still running: {agents:?}");
 
-    let late = state.handoff_agent("worker-1", forced_handoff()).await;
+    let late = state
+        .handoff_agent(TokenScope::Operator, "worker-1", forced_handoff())
+        .await;
     assert!(late.is_err());
     assert_eq!(mock.handoff_calls.read().await.len(), 1);
 }
@@ -618,10 +621,11 @@ async fn an_agent_can_hand_itself_off() {
     let read = |name: &str| fs::read_to_string(scratch.path().join(name)).ok();
     let program = build_cli(scratch.path());
     let repo = init_test_git_repo();
-    let mut config = DaemonConfig::new(repo.path());
-    config.port = 0;
-    let handle = start_daemon(config).await.expect("start daemon");
+    let handle = start_daemon(test_config(repo.path()))
+        .await
+        .expect("start daemon");
     let state = handle.state();
+    // The agent token, as its MCP bridge has it.
     let lock = handle.lock_info().clone();
 
     let mut handoff = forced_handoff();

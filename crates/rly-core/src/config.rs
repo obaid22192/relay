@@ -30,6 +30,29 @@ pub fn daemon_lock_path(repo_root: &Path) -> PathBuf {
     relay_dir(repo_root).join(DAEMON_LOCK_FILE)
 }
 
+/// Whether a repository-relative path (forward or back slashes) is configuration that Relay
+/// itself reads: `relay.toml`, or a file in `.relay/teams/`. `.relay` and `.relay/teams`
+/// themselves count too: as a single tree entry they are a symlink or a submodule, which would
+/// move the blueprints somewhere else. So does a first segment that looks like a Windows short
+/// name of either (`RELAY~1.TOM`). An agent that changes one changes
+/// what the next `rlyd` runs, so promote treats them specially (`PromoteRequest`).
+pub fn is_relay_config_path(rel_path: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let normalized = normalized.trim_start_matches("./");
+    let teams_prefix = format!("{RELAY_DIR}/{TEAMS_SUBDIR}/");
+    let lower = normalized.to_ascii_lowercase();
+    let lower = lower.trim_end_matches('/');
+    // Windows short names: `RELAY~1.TOM` is `relay.toml`, `RELAY~1` can be `.relay`.
+    let first_segment = lower.split('/').next().unwrap_or_default();
+    if first_segment.trim_start_matches('.').starts_with("relay~") {
+        return true;
+    }
+    lower == RELAY_CONFIG_FILE
+        || lower == RELAY_DIR
+        || lower == teams_prefix.trim_end_matches('/')
+        || lower.starts_with(&teams_prefix)
+}
+
 pub fn runtime_dir(repo_root: &Path) -> PathBuf {
     relay_dir(repo_root).join(RUNTIME_SUBDIR)
 }
@@ -320,6 +343,43 @@ fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
         return Some(repo_root.join(target));
     }
     None
+}
+
+#[cfg(test)]
+mod config_path_tests {
+    use super::is_relay_config_path;
+
+    #[test]
+    fn relay_config_paths_are_recognised() {
+        for path in [
+            "relay.toml",
+            "./relay.toml",
+            "Relay.TOML",
+            ".relay/teams/squad.toml",
+            ".relay\\teams\\squad.toml",
+            ".relay/teams/nested/x",
+            ".relay",
+            ".relay/teams",
+            ".relay/teams/",
+            "RELAY~1.TOM",
+            "relay~2/teams/x.toml",
+            ".RELAY~1/teams/x.toml",
+        ] {
+            assert!(is_relay_config_path(path), "{path}");
+        }
+        for path in [
+            "src/relay.toml",
+            "relay.toml.bak",
+            ".relay/relay.db",
+            ".relay/teamsx/a.toml",
+            "crates/relay.toml/x",
+            "src/RELAY~1.TOM",
+            "relay-notes.md",
+            "",
+        ] {
+            assert!(!is_relay_config_path(path), "{path}");
+        }
+    }
 }
 
 #[cfg(test)]

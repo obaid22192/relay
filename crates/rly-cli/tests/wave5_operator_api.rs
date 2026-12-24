@@ -261,7 +261,7 @@ async fn dashboard_agrees_with_the_detail_routes_and_truncates_reports() {
         .await;
     assert!(!touched.leases.is_empty(), "the fixture must hold a lease");
 
-    let before_ms = daemon.lock.started_at_ms;
+    let before_ms = daemon.operator.started_at_ms;
     let raw: Value = daemon.get_json(ROUTE_DASHBOARD).await;
     assert_eq!(
         keys(&raw),
@@ -579,7 +579,7 @@ async fn ws_delivers_checkpoint_gate_fork_rewind_and_promote_events() {
     let (state_ids, started_at_ms) =
         started.unwrap_or_else(|| panic!("GateRunStarted must precede GateUpdate: {seen:#?}"));
     assert_eq!(state_ids, std::slice::from_ref(&ready.id));
-    assert!(started_at_ms >= daemon.lock.started_at_ms);
+    assert!(started_at_ms >= daemon.operator.started_at_ms);
 
     let resp = daemon
         .post(
@@ -750,7 +750,7 @@ async fn operator_routes_need_the_token_and_the_ui_page_does_not() {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "rpc {method}");
     }
     assert!(
-        tokio_tungstenite::connect_async(daemon.lock.ws_url())
+        tokio_tungstenite::connect_async(daemon.operator.ws_url())
             .await
             .is_err(),
         "/ws must refuse a subscriber without a token"
@@ -796,8 +796,8 @@ async fn operator_routes_need_the_token_and_the_ui_page_does_not() {
             "{path}: {body}"
         );
         assert!(
-            !body.contains(&daemon.lock.token),
-            "{path}: the page holds the daemon token"
+            !body.contains(&daemon.operator.token) && !body.contains(&daemon.agent.token),
+            "{path}: the page holds a daemon token"
         );
     }
 

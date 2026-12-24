@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use common::start_daemon;
 use common::{
     create_mock_cli_with_turn_control, create_stdin_recording_mock_cli, decode_mock_stdin_prompts,
     read_file_utf8, resolve_workspace_path, run_rly_ok, write_file_utf8, FixtureOptions,
@@ -18,7 +19,7 @@ use rly_core::{
     TelemetryIngestResponse, TokenUsage, CHANNEL_HANDOFFS, CHANNEL_TEAM_DECISIONS,
     MAX_HANDOFF_BRIEF_TOKENS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_STATUS, ROUTE_TEAMS_UP,
 };
-use rly_daemon::{start_daemon, DaemonConfig};
+use rly_daemon::DaemonConfig;
 use rly_runtime::is_pid_alive;
 use tempfile::TempDir;
 
@@ -152,6 +153,7 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
     // The team is booted below through `teams/up` with the mock binaries.
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -162,7 +164,7 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
 
     let up_resp = client
         .post(format!("{base}{ROUTE_TEAMS_UP}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TeamUpRequest {
             team_name: "slice2-e2e".to_string(),
             initial_objective: Some("Implement OAuth2 PKCE and pass Shadow Gate".to_string()),
@@ -219,7 +221,7 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
     wait_until_worker_is_silent(&client, &base, &lock.token).await;
     let telemetry_resp = client
         .post(format!("{base}/api/v1/agents/worker-backend/telemetry"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TelemetryIngestRequest {
             usage: Some(TokenUsage {
                 input_tokens: 170_000,
@@ -285,7 +287,7 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
     // 5. Trigger cross-vendor escalation (claude -> agy, higher model/effort)
     let escalate_resp = client
         .post(format!("{base}/api/v1/agents/worker-backend/compute"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&ApiComputeRequest {
             cli: "agy".to_string(),
             model: "gemini-4-neon-high".to_string(),
@@ -437,6 +439,7 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
     // The team is booted below through `teams/up` with the mock binaries.
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -446,7 +449,7 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
 
     let up_resp = client
         .post(format!("{base}{ROUTE_TEAMS_UP}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TeamUpRequest {
             team_name: "slice2-supervised".to_string(),
             initial_objective: Some("Supervised handoff test".to_string()),
@@ -462,7 +465,7 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
     wait_until_worker_is_silent(&client, &base, &lock.token).await;
     let telemetry_resp = client
         .post(format!("{base}/api/v1/agents/worker-backend/telemetry"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&TelemetryIngestRequest {
             usage: Some(TokenUsage {
                 input_tokens: 180_000,
@@ -496,7 +499,7 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
     // Approve via POST /api/v1/approvals/{id}/resolve
     let resolve_resp = client
         .post(format!("{base}/api/v1/approvals/{}/resolve", approval.id))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&ResolveApprovalRequest { approve: true })
         .send()
         .await

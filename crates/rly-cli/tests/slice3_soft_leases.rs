@@ -2,6 +2,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use common::start_daemon;
 use common::{
     resolve_workspace_path, run_rly_json, run_rly_ok, run_rly_with_stdin_and_env, write_file_utf8,
     TestRepo,
@@ -16,7 +17,7 @@ use rly_core::{
     ROUTE_BUS_MESSAGES, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_LEASES_RELEASE,
     ROUTE_LEASES_TOUCH, ROUTE_RPC, RPC_ALERTS_LIST, RPC_LEASES_LIST,
 };
-use rly_daemon::{start_daemon, DaemonConfig};
+use rly_daemon::DaemonConfig;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue};
@@ -100,6 +101,7 @@ async fn soft_leases_ts_touch_watcher_pre_edit_alerts_ws_and_cli() {
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -107,7 +109,7 @@ async fn soft_leases_ts_touch_watcher_pre_edit_alerts_ws_and_cli() {
     let mut ws_req = lock.ws_url().into_client_request().expect("ws request");
     ws_req.headers_mut().insert(
         AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {}", lock.token)).expect("auth header"),
+        HeaderValue::from_str(&format!("Bearer {}", operator.token)).expect("auth header"),
     );
     let (mut ws_stream, ws_resp) = tokio_tungstenite::connect_async(ws_req)
         .await

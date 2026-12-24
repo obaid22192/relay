@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 use axum::response::IntoResponse;
 use reqwest::StatusCode;
 use rly_core::{
-    new_ulid, write_default_config, ApiErrorBody, GitCliPlumbing, GitPlumbing, HandoffTrigger,
-    HookPreEditResponse, LeaseReleaseRequest, LeaseReleaseResponse, PromoteApiRequest,
-    PromoteResult, RelayConfig, RlyError, SelfHealPhase, StreamEvent, TelemetryConfig,
-    TelemetryIngestRequest, TelemetryIngestResponse, TokenUsage, VerificationState,
-    WorkspaceStatus, CHANNEL_GATE_EVENTS, DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_RELEASED_FILES,
+    new_ulid, write_default_config, AgentRole, ApiErrorBody, ApiHandoffRequest, ContextPolicy,
+    GitCliPlumbing, GitPlumbing, GovernanceMode, HandoffTrigger, HookPreEditResponse,
+    LeaseReleaseRequest, LeaseReleaseResponse, PromoteApiRequest, PromoteResult, RelayConfig,
+    RlyError, SelfHealPhase, StreamEvent, TelemetryConfig, TelemetryIngestRequest,
+    TelemetryIngestResponse, TokenScope, TokenUsage, VerificationState, WorkspaceStatus,
+    CHANNEL_GATE_EVENTS, CHANNEL_HANDOFFS, DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_RELEASED_FILES,
     DAEMON_NS_SELF_HEAL, RELAY_CONFIG_FILE, ROUTE_GATE_RUN, ROUTE_LEASES_RELEASE, ROUTE_PROMOTE,
     RPC_PROMOTE, SEMANTIC_ALERT_PREFIX,
 };
@@ -27,6 +28,7 @@ use crate::slice3_tests::{
     eventually, gate_config, lease_config, no_watcher, small_usage, Fixture, CHECKOUT,
     CHECKOUT_TS_EDITED, SESSION, SESSION_TS_EDITED,
 };
+use crate::telemetry::CONTEXT_POLICY_AGENT;
 use crate::tests::run_git;
 
 /// One model call: `context` tokens in the window, of which `cached` were resent from the cache.
@@ -108,6 +110,19 @@ impl Fixture {
             },
         )
         .await
+    }
+
+    async fn ingest_gate_failure(&self, agent: &str) {
+        let _: TelemetryIngestResponse = self
+            .post(
+                &format!("/api/v1/agents/{agent}/telemetry"),
+                &TelemetryIngestRequest {
+                    usage: None,
+                    gate_failed: Some(true),
+                    summary: None,
+                },
+            )
+            .await;
     }
 
     async fn handoffs(&self) -> usize {
@@ -256,8 +271,7 @@ async fn billing_goes_on_across_handoffs_and_respawns() {
     };
 
     // The turn that fills the context, and one more call that is billed during the handoff.
-    let mut full = call(180_000, 0);
-    full.context_window = 200_000;
+    let full = call(180_000, 0);
     *fx.mock.last_words.write().await = vec![usage(call(190_000, 180_000))];
     fx.stream("worker-1", [usage(call(20_000, 0))]).await;
     fx.finish_turn("worker-1", false, Some(full)).await;
@@ -356,13 +370,13 @@ async fn context_window_comes_from_the_cli_then_the_config() {
         0.5
     ));
 
-    // A new process starts over with an unknown session.
+    // A new process has not disclosed its model yet, but it runs on the same compute.
     let mut full = call(150_000, 0);
     full.context_window = 160_000;
     assert!(fx.ingest("worker-1", full).await.handoff.is_some());
     assert!(close(
         utilization(fx.ingest("worker-1", call(40_000, 0)).await),
-        0.4
+        0.25
     ));
     fx.stop().await;
 }
@@ -380,6 +394,220 @@ async fn usage_without_a_gauge_falls_back_to_billed_tokens() {
         .is_some());
     let fresh = fx.ingest("worker-1", billing(10_000)).await;
     assert!(fresh.handoff.is_none() && close(fresh.telemetry.utilization, 0.1));
+    fx.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Context handoffs that cannot help
+// ---------------------------------------------------------------------------------------------
+
+/// Window that the `claude` of these tests reports, at the end of a turn as the real one does.
+const REPORTED_WINDOW: u64 = 1_000_000;
+
+impl Fixture {
+    async fn compact_at(&self, agent: &str, compact_at: f32) {
+        let mut policies = self.state.agent_policies.write().await;
+        let policy = policies.get_mut(agent).expect("policy of a spawned agent");
+        policy.context_policy = Some(ContextPolicy {
+            warn_at: compact_at / 2.0,
+            compact_at,
+            strategy: "auto_handoff_respawn".to_string(),
+        });
+    }
+
+    /// One turn whose model calls leave `contexts` in the window.
+    async fn turn(&self, agent: &str, contexts: &[u64]) {
+        let init = StreamEvent::SessionInit {
+            session_id: "s".to_string(),
+            model: Some("claude-haiku-5-5".to_string()),
+            cli: "claude".to_string(),
+        };
+        let calls = contexts.iter().map(|context| usage(call(*context, 0)));
+        self.stream(agent, std::iter::once(init).chain(calls)).await;
+        let closing = TokenUsage {
+            context_window: REPORTED_WINDOW,
+            context_used: *contexts.last().expect("a model call"),
+            ..billing(0)
+        };
+        self.finish_turn(agent, false, Some(closing)).await;
+    }
+
+    async fn triggers(&self) -> Vec<HandoffTrigger> {
+        let calls = self.mock.handoff_calls.read().await;
+        calls.iter().map(|call| call.trigger).collect()
+    }
+
+    /// What the daemon said in `channel` about context handoffs.
+    fn notices(&self, channel: &str) -> Vec<String> {
+        self.messages(channel)
+            .into_iter()
+            .filter(|message| message.from_agent == CONTEXT_POLICY_AGENT)
+            .map(|message| message.body)
+            .collect()
+    }
+
+    async fn handoff_by(&self, trigger: HandoffTrigger) {
+        let request = ApiHandoffRequest {
+            pinned_objective: None,
+            summary: None,
+            ruled_out_paths: vec![],
+            next_actions: vec![],
+            trigger: Some(trigger),
+            force: false,
+        };
+        self.state
+            .handoff_agent(TokenScope::Operator, "worker-1", request)
+            .await
+            .expect("handoff");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_context_handoff_that_does_not_help_is_not_repeated() {
+    use HandoffTrigger::{
+        AgentRequested, ConsecutiveGateFailures, ContextThreshold, UserRequested,
+    };
+
+    let fx = Fixture::start(no_watcher(lease_config())).await;
+    fx.spawn("lead-1").await;
+    let mut agents = fx.mock.agents.write().await;
+    agents.get_mut("lead-1").expect("lead").role = AgentRole::Lead;
+    drop(agents);
+    fx.spawn("worker-1").await;
+    fx.compact_at("worker-1", 0.01).await;
+
+    // As seen live: every new process runs its "Resume work" turn, which alone is over 1%.
+    for _ in 0..5 {
+        fx.turn("worker-1", &[44_000, 46_000]).await;
+    }
+    assert_eq!(fx.triggers().await, [ContextThreshold]);
+    let notices = fx.notices(CHANNEL_HANDOFFS);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    for part in ["`worker-1`", "44000", "10000", "1.0%", "rly handoff"] {
+        assert!(notices[0].contains(part), "no {part}: {}", notices[0]);
+    }
+    assert_eq!(fx.notices("dm:lead-1"), notices);
+    assert!(fx.telemetry("worker-1").await.compact_triggered);
+
+    // Gate failures still hand it off. That, or the agent's own wish, changes nothing about it.
+    for _ in 0..2 {
+        fx.ingest_gate_failure("worker-1").await;
+    }
+    fx.turn("worker-1", &[44_000]).await;
+    fx.handoff_by(AgentRequested).await;
+    fx.turn("worker-1", &[44_000]).await;
+    let mut expected = vec![ContextThreshold, ConsecutiveGateFailures, AgentRequested];
+    assert_eq!(fx.triggers().await, expected);
+    assert_eq!(fx.notices(CHANNEL_HANDOFFS).len(), 1);
+
+    // A person's handoff turns it on again, to be found useless once more.
+    fx.handoff_by(UserRequested).await;
+    for _ in 0..3 {
+        fx.turn("worker-1", &[44_000]).await;
+    }
+    expected.extend([UserRequested, ContextThreshold]);
+    assert_eq!(fx.triggers().await, expected);
+    assert_eq!(fx.notices(CHANNEL_HANDOFFS).len(), 2);
+
+    // So does a new start, here with a policy that leaves room.
+    fx.spawn("worker-1").await;
+    fx.compact_at("worker-1", 0.1).await;
+    fx.turn("worker-1", &[44_000, 90_000]).await;
+    assert_eq!(fx.triggers().await, expected);
+    fx.turn("worker-1", &[101_000]).await;
+    expected.push(ContextThreshold);
+    assert_eq!(fx.triggers().await, expected);
+    assert_eq!(fx.notices(CHANNEL_HANDOFFS).len(), 2);
+    fx.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_that_fills_its_context_is_handed_off_every_time() {
+    let fx = Fixture::start(no_watcher(lease_config())).await;
+    fx.spawn("worker-1").await;
+    for handoffs in 1..=3 {
+        fx.turn("worker-1", &[45_000, 300_000]).await;
+        assert_eq!(fx.handoffs().await, handoffs - 1);
+        fx.turn("worker-1", &[600_000, 860_000]).await;
+        assert_eq!(fx.handoffs().await, handoffs);
+    }
+    // Also in the very turn that resumes the work.
+    fx.turn("worker-1", &[45_000, 860_000]).await;
+    assert_eq!(fx.handoffs().await, 4);
+    assert!(fx.notices(CHANNEL_HANDOFFS).is_empty());
+    fx.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_threshold_just_above_a_fresh_session_leaves_no_room_either() {
+    let fx = Fixture::start(no_watcher(lease_config())).await;
+    fx.spawn("worker-1").await;
+    // 50k: a fresh session is below it, but not after its first turn.
+    fx.compact_at("worker-1", 0.05).await;
+    for _ in 0..4 {
+        fx.turn("worker-1", &[44_000, 58_000]).await;
+    }
+    assert_eq!(fx.handoffs().await, 1);
+    assert_eq!(fx.notices(CHANNEL_HANDOFFS).len(), 1);
+    fx.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_supervisor_is_not_asked_again_for_a_handoff_that_does_not_help() {
+    let fx = Fixture::start(no_watcher(lease_config())).await;
+    fx.spawn("worker-1").await;
+    fx.compact_at("worker-1", 0.01).await;
+    *fx.state.governance_mode.write().await = GovernanceMode::Supervised;
+
+    fx.turn("worker-1", &[44_000]).await;
+    let asked = fx.state.list_approvals().await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let approved = fx.state.resolve_approval(&asked[0].id, true).await;
+    assert!(approved.expect("approve").handoff.is_some());
+
+    for _ in 0..3 {
+        fx.turn("worker-1", &[44_000]).await;
+    }
+    assert_eq!(fx.state.list_approvals().await.len(), 1);
+    assert_eq!(fx.handoffs().await, 1);
+    assert_eq!(fx.notices(CHANNEL_HANDOFFS).len(), 1);
+    fx.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_the_cli_reported_holds_for_later_sessions_of_the_model() {
+    let fx = Fixture::start(windows(200_000, &[("configured", 400_000)])).await;
+    fx.spawn("worker-1").await;
+    let seen = |tel: rly_core::AgentTelemetry| (tel.usage.context_used, tel.usage.context_window);
+
+    // Nothing is known about the model until the first turn ends.
+    let first_call = [usage(call(44_000, 0))];
+    fx.stream("worker-1", first_call.clone()).await;
+    assert_eq!(seen(fx.telemetry("worker-1").await), (44_000, 200_000));
+    fx.turn("worker-1", &[46_000]).await;
+    assert_eq!(seen(fx.telemetry("worker-1").await), (46_000, 1_000_000));
+
+    // The next process reports its window as late. It is the same model.
+    fx.handoff_by(HandoffTrigger::UserRequested).await;
+    assert_eq!(seen(fx.telemetry("worker-1").await), (0, 1_000_000));
+    fx.stream("worker-1", first_call.clone()).await;
+    let tel = fx.telemetry("worker-1").await;
+    assert!(close(tel.utilization, 0.044), "{}", tel.utilization);
+    fx.spawn("worker-2").await;
+    fx.stream("worker-2", first_call).await;
+    assert_eq!(seen(fx.telemetry("worker-2").await), (44_000, 1_000_000));
+
+    // Another model may have another window, and what the config says of one still counts.
+    for (model, window) in [("other", 200_000), ("configured", 400_000)] {
+        let init = StreamEvent::SessionInit {
+            session_id: "s".to_string(),
+            model: Some(model.to_string()),
+            cli: "claude".to_string(),
+        };
+        fx.stream("worker-2", [init]).await;
+        let tel = fx.telemetry("worker-2").await;
+        assert_eq!(tel.usage.context_window, window, "{model}");
+    }
     fx.stop().await;
 }
 
@@ -731,7 +959,7 @@ async fn shutdown_cancels_a_running_verification() {
     let node = fx.checkpoint("worker-1", true);
 
     // Requested by a client that is still waiting for the outcome.
-    let lock = fx.handle.lock_info().clone();
+    let lock = fx.handle.operator_lock_info().clone();
     let request = fx
         .client
         .post(format!("{}{ROUTE_GATE_RUN}", lock.base_url()))
@@ -833,6 +1061,7 @@ pub(crate) fn promote_onto(branch: &str, workspace: Option<&str>) -> PromoteApiR
         target_branch: Some(branch.to_string()),
         team_blueprint: Some("squad".to_string()),
         commit_message: Some("land it".to_string()),
+        allow_config_change: false,
     }
 }
 
@@ -903,7 +1132,7 @@ async fn promote_over_rest_and_rpc() {
 
 #[test]
 fn only_promote_conflicts_are_reported_as_such() {
-    let status = |err: RlyError| ApiError(err).into_response().status();
+    let status = |err: RlyError| ApiError::from(err).into_response().status();
     let detail = || "detail".to_string();
     assert_eq!(
         status(RlyError::PromoteConflict(detail())),
@@ -953,7 +1182,7 @@ async fn promote_waits_for_the_gate_and_outlives_its_client() {
     fx.state.gate_run().await.expect("gate run");
 
     let gate_run = fx.state.gate_run_lock.lock().await;
-    let lock = fx.handle.lock_info();
+    let lock = fx.handle.operator_lock_info();
     let gave_up = fx
         .client
         .post(format!("{}{ROUTE_PROMOTE}", lock.base_url()))

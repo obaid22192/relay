@@ -712,6 +712,12 @@ pub struct PromoteRequest {
     pub team_blueprint: Option<String>,
     pub commit_message: Option<String>,
     pub workspace_id: Option<String>,
+    /// Promote refuses a tree that changes Relay's own configuration
+    /// ([`is_relay_config_path`](crate::config::is_relay_config_path)) compared with the target
+    /// branch, with [`RlyError::PromoteConfigChange`](crate::RlyError), unless this is set
+    /// (`KNOWN-LIMITS.md` 2.17). `rly promote --allow-config-change` sets it.
+    #[serde(default)]
+    pub allow_config_change: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

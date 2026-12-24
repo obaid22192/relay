@@ -150,16 +150,18 @@ pre {
   <section id="login" class="panel" aria-labelledby="login-title" hidden>
     <h2 id="login-title">Connect to rlyd</h2>
     <p id="login-message" class="bad label" style="white-space: normal" hidden></p>
-    <p id="login-help">This page needs the session token of the running daemon. Run <code>rly ui</code> in the
-      repository and open the link it prints, or copy <code>token</code> from the file
-      <code>.relay/daemon.json</code>. rlyd makes a new token each time it starts.</p>
+    <p id="login-help">This page needs the operator token of the running daemon. Run <code>rly ui</code> in the
+      repository and open the link it prints, or copy <code>token</code> from the file that
+      <code>operator_lock</code> in <code>.relay/daemon.json</code> names. The token in
+      <code>.relay/daemon.json</code> itself is the one for agents and does not open this page. rlyd makes new
+      tokens each time it starts.</p>
     <form id="login-form">
-      <label for="token">Session token</label>
+      <label for="token">Operator token</label>
       <input id="token" type="password" autocomplete="off" spellcheck="false" required
         aria-describedby="login-message login-help">
       <button class="plain">Connect</button>
     </form>
-    <p class="muted">The token stays in this tab and is forgotten when the tab is closed.</p>
+    <p class="muted">The token is not stored: after a reload, this page asks for it again.</p>
   </section>
 
   <section id="agents" class="panel board" aria-labelledby="agents-title" hidden>
@@ -233,7 +235,8 @@ const FETCH_TIMEOUT_MS = 15000;
 const REJECTED_SHOWN = 10;
 const ALERTS_KEPT = 20;
 const ACTIVITY_CHARS = 300;
-const TOKEN_KEY = "relay-token";
+const WS_PROTOCOL = "rly.v1";    // The one rlyd selects.
+const WS_BEARER_PREFIX = "rly.bearer.";
 const RESTART_HELP = "Start it with `rly daemon serve` in the repository, then open the link that "
   + "`rly ui` prints: a restarted rlyd has a new token.";
 
@@ -241,7 +244,7 @@ const $ = (id) => document.getElementById(id);
 
 // --- State ---------------------------------------------------------------------------------
 
-let token = null;
+let token = null;                // Only here, never in the browser's storage.
 let snapshot = null;
 let clockOffset = 0;             // Daemon clock minus this device's clock.
 let fetchedAt = 0;
@@ -258,16 +261,6 @@ let alerts = [];                 // Newest first.
 
 // --- Token ---------------------------------------------------------------------------------
 
-function storedToken(change) {
-  // Storage can be switched off; the token then lives as long as the page.
-  try {
-    if (change === undefined) return sessionStorage.getItem(TOKEN_KEY);
-    if (change === null) sessionStorage.removeItem(TOKEN_KEY);
-    else sessionStorage.setItem(TOKEN_KEY, change);
-  } catch { /* see above */ }
-  return null;
-}
-
 /** The token from `#token=...`, which is removed from the address at once. */
 function takeTokenFromAddress() {
   if (!location.hash) return null;
@@ -278,13 +271,12 @@ function takeTokenFromAddress() {
 
 function useToken(candidate) {
   const next = candidate.trim();
-  // Anything else cannot be sent in a header.
-  if (!/^[\x21-\x7e]+$/.test(next)) {
-    askForToken("That is not a session token.");
+  // Anything else cannot be sent as a WebSocket subprotocol.
+  if (!/^[\w!#$%&'*+.^`|~-]+$/.test(next)) {
+    askForToken("That is not an operator token.");
     return;
   }
   token = next;
-  storedToken(token);
   problem = null;
   shuttingDown = false;
   snapshot = null;
@@ -295,7 +287,6 @@ function useToken(candidate) {
 
 function askForToken(message) {
   token = null;
-  storedToken(null);
   snapshot = null;
   closeSocket();
   closeDetail();
@@ -369,6 +360,10 @@ async function refresh() {
     } else if (error.status === 401) {
       askForToken("rlyd did not accept the token. It may have been restarted since the token was made.");
       return;
+    } else if (error.status === 403) {
+      askForToken("This page needs the operator token, and that was not it. The token in .relay/daemon.json is "
+        + "the one for agents. Run `rly ui` and open the link it prints.");
+      return;
     } else {
       problem = describeFailure(error);
     }
@@ -400,7 +395,8 @@ function openSocket() {
   if (!token) return;
   connection = failures ? "lost" : "connecting";
   const scheme = location.protocol === "https:" ? "wss://" : "ws://";
-  const mine = new WebSocket(scheme + location.host + "/ws?token=" + encodeURIComponent(token));
+  // The token is offered as a subprotocol: in the address it would end up in the developer console.
+  const mine = new WebSocket(scheme + location.host + "/ws", [WS_PROTOCOL, WS_BEARER_PREFIX + token]);
   socket = mine;
   mine.onopen = () => {
     failures = 0;
@@ -1082,7 +1078,7 @@ async function loadFullReport() {
     failure = error;
   }
   button.disabled = false;
-  if (failure && failure.status === 401) {
+  if (failure && (failure.status === 401 || failure.status === 403)) {
     requestRefresh();            // Leads to the token form.
     return;
   }
@@ -1124,7 +1120,7 @@ setInterval(() => {
   if (!document.hidden) render();   // Ages move on even when rlyd does not answer.
 }, REFRESH_EVERY_MS);
 
-const firstToken = takeTokenFromAddress() || storedToken();
+const firstToken = takeTokenFromAddress();
 if (firstToken) useToken(firstToken);
 else askForToken();
 </script>

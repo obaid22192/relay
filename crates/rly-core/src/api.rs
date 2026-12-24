@@ -87,16 +87,27 @@ pub const RPC_LEASES_RELEASE: &str = "leases.release";
 pub const RPC_ALERTS_LIST: &str = "alerts.list";
 pub const RPC_GATE_HEAL: &str = "gate.heal";
 
-/// Written to `.relay/daemon.json` with user-only permissions while `rlyd` is running.
+/// A running `rlyd` and one credential for it. The daemon writes it twice (see [`crate::auth`]):
+///
+/// - to `.relay/daemon.json`, where `token` is the **agent** token and `operator_lock` names
+///   the second file;
+/// - to that second file, outside the repository, where `token` is the **operator** token and
+///   `operator_lock` is `None`.
+///
+/// Both files are readable only by the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonLockInfo {
     pub pid: u32,
     pub host: String,
     pub port: u16,
+    /// The bearer token of whoever loaded this file: agent or operator.
     pub token: String,
     pub repo_root: PathBuf,
     pub started_at_ms: u64,
     pub version: String,
+    /// In `.relay/daemon.json`: the file that holds the operator's copy of this struct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_lock: Option<PathBuf>,
 }
 
 impl DaemonLockInfo {
@@ -601,6 +612,9 @@ pub struct PromoteApiRequest {
     pub team_blueprint: Option<String>,
     #[serde(default)]
     pub commit_message: Option<String>,
+    /// See [`PromoteRequest::allow_config_change`](crate::types::PromoteRequest).
+    #[serde(default)]
+    pub allow_config_change: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

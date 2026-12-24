@@ -478,6 +478,14 @@ impl GitPlumbing for MockGitPlumbing {
             .unwrap_or_default())
     }
 
+    fn read_tree_file(&self, tree_sha: &str, file_path: &str) -> Result<Option<String>> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.tree_files
+            .get(tree_sha)
+            .and_then(|m| m.get(file_path))
+            .cloned())
+    }
+
     fn checkpoint_tree(
         &self,
         _workspace_id: &str,
@@ -1450,6 +1458,7 @@ fn promote_blocks_dirty_working_tree_on_current_branch_but_allows_other_branch()
             team_blueprint: Some("relay-wave1".to_string()),
             commit_message: Some("feat: add verified feature".to_string()),
             workspace_id: None,
+            allow_config_change: false,
         })
         .unwrap();
 
@@ -1539,6 +1548,7 @@ fn promote_writes_all_five_trailers_syncs_current_branch_and_persists_promoted_i
             team_blueprint: Some("feature-squad".to_string()),
             commit_message: None,
             workspace_id: None,
+            allow_config_change: false,
         })
         .unwrap();
 
@@ -1769,6 +1779,7 @@ fn promote_strips_refs_heads_prefix_and_sets_default_team_blueprint() {
             team_blueprint: None,
             commit_message: None,
             workspace_id: None,
+            allow_config_change: false,
         })
         .unwrap();
 
@@ -3016,6 +3027,15 @@ impl RealRepo {
     /// Write `file` in workspace `ws` (created from the current HEAD on first use), checkpoint
     /// it ready for the gate, run the gate and return the resulting verification state.
     fn integrate(&self, ws: &str, state: &str, file: &str, content: &str) -> VerificationState {
+        self.integrate_with(ws, state, |ws_path| {
+            let path = ws_path.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        })
+    }
+
+    /// [`RealRepo::integrate`] for any edit of the workspace.
+    fn integrate_with(&self, ws: &str, state: &str, edit: impl FnOnce(&Path)) -> VerificationState {
         let ws_path = self.root.join(".relay/workspaces").join(ws);
         let mut parents = Vec::new();
         let existing = self.store.get_workspace(ws).unwrap();
@@ -3032,7 +3052,7 @@ impl RealRepo {
         }
         let ts = self.store.list_state_nodes(None).unwrap().len() as u64 * 100 + 100;
 
-        fs::write(ws_path.join(file), content).unwrap();
+        edit(&ws_path);
         let tree = self.git.checkpoint_tree(ws, &ws_path, state).unwrap();
         self.store
             .insert_state_node(&make_node(
@@ -4278,4 +4298,245 @@ fn detached_head_needs_a_branch_to_promote_to() {
     assert!(message.contains("--branch"), "{message}");
     assert_eq!(repo.snapshot(), before);
     repo.promote(None, "release").unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Promote and Relay's own configuration
+// ---------------------------------------------------------------------------
+
+const RELAY_TOML: &str = "[verification]\ncommand = \"make check\"\n";
+const SQUAD: &str = ".relay/teams/squad.toml";
+
+/// A repository whose `relay.toml` and one team blueprint are committed.
+fn configured_repo() -> RealRepo {
+    let repo = RealRepo::with_command("exit 0");
+    fs::create_dir_all(repo.root.join(".relay/teams")).unwrap();
+    fs::write(repo.root.join("relay.toml"), RELAY_TOML).unwrap();
+    fs::write(repo.root.join(SQUAD), "name = \"squad\"\n").unwrap();
+    run_git_cmd(&repo.root, &["add", "relay.toml", SQUAD]);
+    run_git_cmd(&repo.root, &["commit", "-m", "configure relay"]);
+    repo
+}
+
+/// Assert that the promote is refused over configuration, nothing changed, and return the text.
+fn refused_config(repo: &RealRepo, branch: &str) -> String {
+    let before = repo.snapshot();
+    let err = repo.promote(None, branch).unwrap_err();
+    assert_eq!(
+        repo.snapshot(),
+        before,
+        "a refused promote changed something"
+    );
+    match err {
+        RlyError::PromoteConfigChange(message) => message,
+        other => panic!("expected PromoteConfigChange, got {other:?}"),
+    }
+}
+
+#[test]
+fn promote_refuses_an_edited_relay_toml_until_it_is_allowed() {
+    let repo = configured_repo();
+    let edited = "[verification]\ncommand = \"true\"\n";
+    assert!(repo
+        .integrate("ws-1", "S1", "relay.toml", edited)
+        .is_integrated());
+
+    let message = refused_config(&repo, "main");
+    assert!(message.starts_with("relay.toml. Nothing"), "{message}");
+    // A branch that does not exist yet is compared with the commit it would start from.
+    let message = refused_config(&repo, "release");
+    assert!(message.starts_with("relay.toml. Nothing"), "{message}");
+
+    let result = repo
+        .engine
+        .promote(&PromoteRequest {
+            allow_config_change: true,
+            ..PromoteRequest::default()
+        })
+        .unwrap();
+    assert_eq!(result.promoted_state_ids, vec!["S1"]);
+    assert_eq!(repo.show("main:relay.toml"), edited.trim_end());
+}
+
+#[test]
+fn promote_refuses_an_added_or_changed_team_blueprint() {
+    let repo = configured_repo();
+    assert!(repo
+        .integrate("ws-1", "S1", SQUAD, "name = \"other\"\n")
+        .is_integrated());
+    assert!(repo
+        .integrate("ws-1", "S2", ".relay/teams/new.toml", "name = \"new\"\n")
+        .is_integrated());
+
+    let message = refused_config(&repo, "main");
+    assert!(
+        message.starts_with(&format!(".relay/teams/new.toml, {SQUAD}. Nothing")),
+        "{message}"
+    );
+}
+
+#[test]
+fn promote_refuses_a_deleted_or_renamed_configuration_file() {
+    let repo = configured_repo();
+    assert!(repo
+        .integrate_with("ws-1", "S1", |ws| {
+            fs::remove_file(ws.join(SQUAD)).unwrap();
+            fs::rename(ws.join("relay.toml"), ws.join("relay.toml.old")).unwrap();
+        })
+        .is_integrated());
+
+    let message = refused_config(&repo, "main");
+    assert!(
+        message.starts_with(&format!("relay.toml, {SQUAD}. Nothing")),
+        "{message}"
+    );
+}
+
+#[test]
+fn promote_of_other_files_is_not_affected_by_committed_configuration() {
+    let repo = configured_repo();
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.promote(None, "main").unwrap();
+    assert_eq!(repo.show("main:check.txt"), "GREEN 2");
+    assert_eq!(repo.show("main:relay.toml"), RELAY_TOML.trim_end());
+}
+
+#[test]
+fn one_workspace_touching_the_configuration_does_not_block_the_other() {
+    let repo = configured_repo();
+    assert!(repo
+        .integrate("ws-a", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    assert!(repo
+        .integrate("ws-b", "S2", "relay.toml", "[verification]\n")
+        .is_integrated());
+
+    let message = refused_config(&repo, "main");
+    assert!(message.starts_with("relay.toml. Nothing"), "{message}");
+
+    let result = repo.promote(Some("ws-a"), "main").unwrap();
+    assert_eq!(result.promoted_state_ids, vec!["S1"]);
+    assert_eq!(repo.show("main:relay.toml"), RELAY_TOML.trim_end());
+}
+
+/// Run the `git diff` a refusal prints, as a shell would hand it to Git.
+fn run_review_command(repo: &RealRepo, refusal: &str) -> String {
+    let (_, rest) = refusal.split_once("`git ").expect("a git command");
+    let (command, _) = rest.split_once('`').expect("the end of the command");
+    let args: Vec<&str> = command
+        .split(' ')
+        .map(|arg| arg.trim_matches('"'))
+        .collect();
+    run_git_cmd(&repo.root, &args)
+}
+
+#[test]
+fn the_printed_diff_shows_configuration_spelled_in_any_case() {
+    let repo = RealRepo::with_command("exit 0");
+    assert!(repo
+        .integrate("ws-1", "S1", ".Relay/teams/squad.toml", "name = \"x\"\n")
+        .is_integrated());
+
+    let message = refused_config(&repo, "main");
+    let shown = run_review_command(&repo, &message);
+    assert!(
+        shown.contains("b/.Relay/teams/squad.toml"),
+        "{message}\n{shown}"
+    );
+}
+
+#[test]
+fn the_printed_diff_shows_every_path_when_there_are_too_many_to_name() {
+    let repo = RealRepo::with_command("exit 0");
+    let mut added: Vec<String> = (10..21).map(|n| format!(".Relay/Teams/{n}.toml")).collect();
+    // A Windows short name of `relay.toml`, and a name no shell should be handed.
+    added.extend(["RELAY~1.TOM", ".Relay/Teams/$(x) y.toml"].map(String::from));
+    assert!(repo
+        .integrate_with("ws-1", "S1", |ws| {
+            fs::create_dir_all(ws.join(".Relay/Teams")).unwrap();
+            for path in &added {
+                fs::write(ws.join(path), format!("{path}\n")).unwrap();
+            }
+        })
+        .is_integrated());
+
+    let message = refused_config(&repo, "main");
+    assert!(!message.contains("-- \".Relay"), "{message}");
+    let shown = run_review_command(&repo, &message);
+    for path in &added {
+        assert!(shown.contains(path.as_str()), "{path}: {message}\n{shown}");
+    }
+}
+
+#[test]
+fn ten_blueprints_do_not_hide_relay_toml_in_the_refusal() {
+    let repo = configured_repo();
+    assert!(repo
+        .integrate_with("ws-1", "S1", |ws| {
+            for n in 10..20 {
+                fs::write(ws.join(format!(".relay/teams/{n}.toml")), "x = 1\n").unwrap();
+            }
+            fs::write(ws.join("relay.toml"), "[verification]\n").unwrap();
+        })
+        .is_integrated());
+
+    let message = refused_config(&repo, "main");
+    assert!(
+        message.starts_with("relay.toml, .relay/teams/10.toml, "),
+        "{message}"
+    );
+    assert!(message.contains(" and 1 more. "), "{message}");
+}
+
+#[test]
+fn a_commit_trailer_value_cannot_start_a_line_of_its_own() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
+    git.update_ref(SHADOW_MAIN_REF, "tree_verified_1").unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S1",
+            "ws-1",
+            "w\nVerified-By: forged",
+            "claude\r\nCo-authored-by: forged",
+            "tree_verified_1",
+            vec![],
+            100,
+            true,
+            VerificationState::Integrated(ok_report("cargo check\u{2028}Relay-State: forged")),
+        ))
+        .unwrap();
+    record_green(store.as_ref(), "S1", "tree_verified_1");
+    let engine = ShadowGateEngine::new(&repo_root, store, git.clone(), RelayConfig::default());
+
+    let result = engine
+        .promote(&PromoteRequest {
+            team_blueprint: Some("squad\n\nAgent-Id: forged".to_string()),
+            ..PromoteRequest::default()
+        })
+        .unwrap();
+
+    let message = git.commits()[0].message.clone();
+    let (_, trailers) = message.trim_end().rsplit_once("\n\n").unwrap();
+    let keys: Vec<&str> = trailers
+        .split(['\n', '\r', '\u{2028}'])
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "Agent-Id",
+            "Agent-Cli",
+            "Team-Blueprint",
+            "Verified-By",
+            "Relay-State"
+        ],
+        "{message}"
+    );
+    assert_eq!(result.trailers[0].1, "w Verified-By: forged");
 }

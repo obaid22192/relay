@@ -49,14 +49,14 @@ async fn agent(daemon: &Daemon) -> RuntimeAgentInfo {
 /// Send a handoff request, wait until the daemon is working on it, then drop the connection
 /// without reading a response.
 async fn post_and_hang_up(daemon: &Daemon, path: &str, body: &str) {
-    let address = (daemon.lock.host.as_str(), daemon.lock.port);
+    let address = (daemon.agent.host.as_str(), daemon.agent.port);
     let mut stream = TcpStream::connect(address).await.expect("connect");
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        daemon.lock.host,
-        daemon.lock.port,
-        daemon.lock.token,
+        daemon.agent.host,
+        daemon.agent.port,
+        daemon.agent.token,
         body.len()
     );
     stream

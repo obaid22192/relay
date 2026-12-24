@@ -7,7 +7,12 @@
 
 use std::fmt::Write;
 
-use rly_core::{AdapterMode, ComputeProfile, EffortLevel, Result, RlyError, SpawnAgentRequest};
+use rly_core::{
+    AdapterMode, ApiHandoffRequest, ComputeProfile, EffortLevel, HandoffRequest, HandoffTrigger,
+    Result, RlyError, SpawnAgentRequest, TokenScope,
+};
+
+use crate::text;
 
 /// The CLIs an agent may start or switch another agent to. The runtime runs any other name as a
 /// program, with nothing that confines it: only the operator may do that (`rly run --cli <other>`).
@@ -80,41 +85,79 @@ pub fn spawn_reason(caller: &str, said: Option<&str>, req: &SpawnAgentRequest) -
     text
 }
 
-/// A compute switch that waits for an approval.
-pub struct ComputeSwitch<'a> {
-    pub agent_id: &'a str,
-    pub compute: &'a ComputeProfile,
-    /// Of the running agent. They carry its permission mode over to the new process.
-    pub extra_args: &'a [String],
-    pub summary: Option<&'a str>,
+/// Reason of the approval for a handoff that a caller with the token of `scope` wants, with what
+/// `req` tells the new process.
+pub fn handoff_reason(
+    scope: TokenScope,
+    trigger: HandoffTrigger,
+    req: &ApiHandoffRequest,
+) -> String {
+    let mut text = format!(
+        "Supervised approval required for handoff ({trigger}){}",
+        asked_with(scope)
+    );
+    push_brief(&mut text, "Objective", req.pinned_objective.as_deref());
+    push_brief(&mut text, "Summary", req.summary.as_deref());
+    push_lists(&mut text, &req.next_actions, &req.ruled_out_paths);
+    text
 }
 
-/// Reason of the approval for `switch`, requested by the Lead `caller` with the words `said`, or by
-/// an operator (`None`).
-pub fn compute_reason(lead: Option<(&str, Option<&str>)>, switch: &ComputeSwitch) -> String {
-    let (caller, said) = lead.unwrap_or_default();
-    let mut text = agent_line(caller, said);
+/// The agent that asks for something through team control, as it says itself.
+#[derive(Clone, Copy)]
+pub struct Lead<'a> {
+    pub agent_id: &'a str,
+    pub said: Option<&'a str>,
+    /// Of the token it asks with.
+    pub scope: TokenScope,
+}
+
+/// Reason of the approval for the compute switch `req` to `compute`, requested by `lead` or by an
+/// operator (`None`). The new process gets the `extra_args` of the running agent, and with them its
+/// permission mode.
+pub fn compute_reason(
+    lead: Option<Lead>,
+    req: &HandoffRequest,
+    compute: &ComputeProfile,
+    extra_args: &[String],
+) -> String {
+    let said = lead.and_then(|lead| lead.said);
+    let mut text = lead.map_or_else(String::new, |lead| agent_line(lead.agent_id, said));
     let _ = write!(text, "{RELAY_LINE} ");
-    if lead.is_some() {
-        let _ = write!(text, "Agent `{}` asks to restart", one_line(caller));
+    if let Some(lead) = lead {
+        let _ = write!(text, "Agent `{}` asks to restart", one_line(lead.agent_id));
     } else {
         text.push_str("Restart");
     }
     let _ = write!(
         text,
-        " agent `{}` on {}",
-        one_line(switch.agent_id),
-        compute_text(switch.compute, switch.extra_args)
+        " agent `{}` on {}{}",
+        one_line(&req.agent_id),
+        compute_text(compute, extra_args),
+        lead.map_or("", |lead| asked_with(lead.scope))
     );
-    let summary = switch.summary.filter(|s| !s.trim().is_empty());
-    if let Some(summary) = summary.filter(|s| said != Some(s)) {
+    let summary = req.summary.as_deref().filter(|s| said != Some(s));
+    push_brief(&mut text, "Summary", summary);
+    push_lists(&mut text, &req.next_actions, &req.ruled_out_paths);
+    text
+}
+
+/// Whoever holds the agent token can say to be any agent, or none, so this comes from the token.
+fn asked_with(scope: TokenScope) -> &'static str {
+    match scope {
+        TokenScope::Agent => ", asked with the agent token",
+        TokenScope::Operator => "",
+    }
+}
+
+/// Adds the part `what` of the brief for a new process, unless it is empty.
+fn push_brief(text: &mut String, what: &str, said: Option<&str>) {
+    if let Some(said) = said.filter(|s| !s.trim().is_empty()) {
         let _ = write!(
             text,
-            "\n{RELAY_LINE} Summary for its new process: {}",
-            quote(summary)
+            "\n{RELAY_LINE} {what} for its new process: {}",
+            quote(said)
         );
     }
-    text
 }
 
 /// Added to the reason of an approval whose action failed. The error can repeat what the agent
@@ -124,6 +167,11 @@ pub fn failure_note(err: &RlyError) -> String {
         "\n{RELAY_LINE} Approved, but it failed: {}",
         quote(&err.to_string())
     )
+}
+
+fn push_lists(text: &mut String, next_actions: &[String], ruled_out_paths: &[String]) {
+    push_brief(text, "Next actions", Some(&next_actions.join("; ")));
+    push_brief(text, "Ruled out", Some(&ruled_out_paths.join("; ")));
 }
 
 fn compute_text(compute: &ComputeProfile, extra_args: &[String]) -> String {
@@ -163,16 +211,7 @@ fn quote(text: &str) -> String {
     format!("\"{start}...\" (cut, {length} characters in all)")
 }
 
-/// `text` without line breaks, terminal escapes, characters that reorder what is shown, and
-/// Relay's own mark.
+/// [`text::one_line`], without Relay's own mark.
 fn one_line(text: &str) -> String {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let shown: String = words
-        .join(" ")
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .collect();
-    shown.replace(RELAY_LINE, "(Relay)")
+    text::one_line(text).replace(RELAY_LINE, "(Relay)")
 }

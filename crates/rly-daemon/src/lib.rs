@@ -9,6 +9,7 @@ pub mod selfheal;
 pub mod server;
 pub mod state;
 pub mod telemetry;
+mod text;
 pub mod watcher;
 
 #[cfg(test)]
@@ -21,6 +22,8 @@ mod wave4_tests;
 mod wave5_control_tests;
 #[cfg(test)]
 mod wave5_tests;
+#[cfg(test)]
+mod wave6_tests;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -48,6 +51,9 @@ pub struct DaemonConfig {
     pub host: String,
     pub port: u16,
     pub team: Option<String>,
+    /// Folder for the file with the operator token. `None`: [`rly_core::operator_dir`], in the
+    /// user's own folder. Tests set a temporary one, since the environment is shared by a process.
+    pub operator_dir: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -57,6 +63,7 @@ impl DaemonConfig {
             host: DEFAULT_DAEMON_HOST.to_string(),
             port: DEFAULT_DAEMON_PORT,
             team: None,
+            operator_dir: None,
         }
     }
 }
@@ -72,8 +79,14 @@ pub struct DaemonHandle {
 }
 
 impl DaemonHandle {
+    /// What `.relay/daemon.json` says: the agent token, and where the operator file is.
     pub fn lock_info(&self) -> &DaemonLockInfo {
         &self.lock_info
+    }
+
+    /// What the operator file says: the operator token.
+    pub fn operator_lock_info(&self) -> &DaemonLockInfo {
+        &self.state.operator_lock
     }
 
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
@@ -85,7 +98,8 @@ impl DaemonHandle {
         Arc::clone(&self.state)
     }
 
-    /// Gracefully stop all managed agents, shut down the HTTP/WS server, and remove `.relay/daemon.json`.
+    /// Gracefully stop all managed agents, shut down the HTTP/WS server, and remove
+    /// `.relay/daemon.json` and the operator file.
     pub async fn shutdown(mut self) -> Result<()> {
         self.state.request_shutdown();
 
@@ -119,16 +133,20 @@ impl DaemonHandle {
         telemetry::save(&self.state).await;
 
         let lock_res = lock::remove_lock_file(&self.state.repo_root, Some(self.lock_info.pid));
+        let operator_res = match &self.lock_info.operator_lock {
+            Some(path) => lock::remove_operator_lock(path),
+            None => Ok(()),
+        };
 
         stop_res?;
         let _ = lock_res?;
-        Ok(())
+        operator_res
     }
 }
 
 /// Start `rlyd` in the background, bind strictly to `127.0.0.1:<port>` (recording the actual
-/// bound port when `port == 0`), write `.relay/daemon.json`, and spawn the telemetry listener,
-/// workspace watcher, and automatic gate worker.
+/// bound port when `port == 0`), write the operator file and `.relay/daemon.json`, and spawn the
+/// telemetry listener, workspace watcher, and automatic gate worker.
 pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle> {
     start_daemon_inner(config, None).await
 }
@@ -148,7 +166,14 @@ pub(crate) async fn start_daemon_with_git(
     // First of all: a daemon that cannot work must not leave anything behind.
     check_git()?;
 
-    // Reap any crashed daemon's stale lockfile before starting.
+    let operator_dir = match &config.operator_dir {
+        Some(dir) => dir.clone(),
+        None => rly_core::operator_dir()?,
+    };
+    let operator_dir = lock::prepare_operator_dir(&operator_dir, &config.repo_root)?;
+
+    // Reap what crashed daemons left before starting.
+    lock::reap_operator_locks(&operator_dir);
     let _ = lock::reap_stale_lock(&config.repo_root)?;
 
     ensure_relay_dirs(&config.repo_root)?;
@@ -173,7 +198,7 @@ pub(crate) async fn start_daemon_with_git(
 
     let (listener, local_addr) = server::bind_loopback_listener(&config.host, config.port).await?;
 
-    let lock_info = DaemonLockInfo {
+    let mut operator_lock = DaemonLockInfo {
         pid: std::process::id(),
         host: DEFAULT_DAEMON_HOST.to_string(),
         port: local_addr.port(),
@@ -181,14 +206,25 @@ pub(crate) async fn start_daemon_with_git(
         repo_root: config.repo_root.clone(),
         started_at_ms: now_ms(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        operator_lock: None,
     };
-
-    lock::write_lock_file(&config.repo_root, &lock_info)?;
+    // Before `.relay/daemon.json`, which points to it.
+    let operator_file = lock::create_operator_lock(&operator_dir, &mut operator_lock)?;
+    let lock_info = DaemonLockInfo {
+        token: lock::generate_bearer_token(),
+        operator_lock: Some(operator_file.clone()),
+        ..operator_lock.clone()
+    };
+    if let Err(err) = lock::write_lock_file(&config.repo_root, &lock_info) {
+        let _ = lock::remove_operator_lock(&operator_file);
+        return Err(err);
+    }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = Arc::new(DaemonState::new(
         config.repo_root.clone(),
         lock_info.clone(),
+        operator_lock,
         store,
         git,
         relay_cfg,

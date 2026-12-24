@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use reqwest::StatusCode;
 use rly_core::{
     daemon_lock_path, BusSendRequest, DaemonEvent, DaemonLockInfo, HealthResponse, JsonRpcRequest,
-    JsonRpcResponse, ROUTE_BUS_SEND, ROUTE_HEALTH, ROUTE_RPC,
+    JsonRpcResponse, ENV_OPERATOR_DIR, ROUTE_BUS_SEND, ROUTE_HEALTH, ROUTE_RPC,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -19,6 +19,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue};
 use tokio_tungstenite::tungstenite::Message;
 
+use super::operator::try_operator_lock;
 use super::{rly_bin, run_rly_ok};
 
 /// Killed on drop, so a failing test never leaves a daemon behind.
@@ -26,7 +27,12 @@ pub struct Daemon {
     root: PathBuf,
     child: Option<Child>,
     log_dir: TempDir,
-    pub lock: DaemonLockInfo,
+    /// `RLY_OPERATOR_DIR` of this daemon, unless the test gave it another.
+    _operator_dir: TempDir,
+    /// `.relay/daemon.json`: the agent token, which `rly mcp` and `rly hook` use.
+    pub agent: DaemonLockInfo,
+    /// The file it names: the operator token, which `rly` commands, the TUI and the page use.
+    pub operator: DaemonLockInfo,
     pub http: reqwest::Client,
 }
 
@@ -39,12 +45,14 @@ impl Daemon {
         // Outside the repository, so the log never dirties the tree under test.
         let log_dir = tempfile::tempdir().expect("daemon log dir");
         let log = File::create(log_dir.path().join("rlyd.log")).expect("daemon log file");
+        let operator_dir = tempfile::tempdir().expect("operator dir");
 
         let mut cmd = Command::new(rly_bin());
         cmd.arg("--repo")
             .arg(root)
             .args(["daemon", "serve", "--port", "0"])
             .current_dir(root)
+            .env(ENV_OPERATOR_DIR, operator_dir.path())
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone().expect("clone log handle")))
             .stderr(Stdio::from(log));
@@ -54,19 +62,23 @@ impl Daemon {
         let child = cmd.spawn().expect("spawn `rly daemon serve`");
         let pid = child.id();
 
+        let unknown = DaemonLockInfo {
+            pid,
+            host: String::new(),
+            port: 0,
+            token: String::new(),
+            repo_root: root.to_path_buf(),
+            started_at_ms: 0,
+            version: String::new(),
+            operator_lock: None,
+        };
         let mut daemon = Self {
             root: root.to_path_buf(),
             child: Some(child),
             log_dir,
-            lock: DaemonLockInfo {
-                pid,
-                host: String::new(),
-                port: 0,
-                token: String::new(),
-                repo_root: root.to_path_buf(),
-                started_at_ms: 0,
-                version: String::new(),
-            },
+            _operator_dir: operator_dir,
+            agent: unknown.clone(),
+            operator: unknown,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
@@ -92,14 +104,17 @@ impl Daemon {
                 let url = format!("{}{ROUTE_HEALTH}", info.base_url());
                 if let Ok(resp) = daemon.http.get(&url).send().await {
                     if resp.json::<HealthResponse>().await.is_ok() {
-                        daemon.lock = info;
-                        return daemon;
+                        if let Some(operator) = try_operator_lock(&info) {
+                            daemon.agent = info;
+                            daemon.operator = operator;
+                            return daemon;
+                        }
                     }
                 }
             }
             assert!(
                 Instant::now() < deadline,
-                "daemon did not come up\n{}",
+                "daemon did not come up with both credentials\n{}",
                 daemon.log()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -107,18 +122,18 @@ impl Daemon {
     }
 
     pub fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.lock.base_url())
+        format!("{}{path}", self.operator.base_url())
     }
 
     pub fn log(&self) -> String {
         fs::read_to_string(self.log_dir.path().join("rlyd.log")).unwrap_or_default()
     }
 
-    /// Authenticated GET.
+    /// GET with the operator token.
     pub async fn get(&self, path: &str) -> reqwest::Response {
         self.http
             .get(self.url(path))
-            .bearer_auth(&self.lock.token)
+            .bearer_auth(&self.operator.token)
             .send()
             .await
             .unwrap_or_else(|e| panic!("GET {path}: {e}\n{}", self.log()))
@@ -128,11 +143,11 @@ impl Daemon {
         decode("GET", path, self.get(path).await).await
     }
 
-    /// Authenticated POST.
+    /// POST with the operator token.
     pub async fn post<B: Serialize>(&self, path: &str, body: &B) -> reqwest::Response {
         self.http
             .post(self.url(path))
-            .bearer_auth(&self.lock.token)
+            .bearer_auth(&self.operator.token)
             .json(body)
             .send()
             .await
@@ -214,41 +229,42 @@ pub struct Events {
 }
 
 impl Events {
-    /// Connect and return only once the daemon is delivering events to this socket: the server
-    /// subscribes after the upgrade response, so an event sent right after connecting could be lost.
+    /// Connect. The daemon subscribes before it answers, so the first event sent afterwards
+    /// arrives: it is sent here once and waited for, which fails if that stops being so.
     pub async fn connect(daemon: &Daemon) -> Self {
-        let mut request = daemon.lock.ws_url().into_client_request().expect("ws url");
+        let mut request = daemon
+            .operator
+            .ws_url()
+            .into_client_request()
+            .expect("ws url");
         request.headers_mut().insert(
             AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", daemon.lock.token)).expect("header"),
+            HeaderValue::from_str(&format!("Bearer {}", daemon.operator.token)).expect("header"),
         );
         let (socket, _) = tokio_tungstenite::connect_async(request)
             .await
             .expect("connect /ws");
         let mut events = Self { socket };
 
-        for attempt in 0..50 {
-            let body = format!("sync-{attempt}");
-            let resp = daemon
-                .post(
-                    ROUTE_BUS_SEND,
-                    &BusSendRequest {
-                        channel: SYNC_CHANNEL.to_string(),
-                        body,
-                        from_agent: Some("qa".to_string()),
-                        state_node_id: None,
-                        pinned: false,
-                    },
-                )
-                .await;
-            assert_eq!(resp.status(), StatusCode::OK, "bus send");
-            if let Ok(Some(DaemonEvent::BusMessage { .. })) =
-                tokio::time::timeout(Duration::from_millis(200), events.next()).await
-            {
-                return events;
-            }
-        }
-        panic!("`/ws` never delivered a bus message\n{}", daemon.log());
+        let resp = daemon
+            .post(
+                ROUTE_BUS_SEND,
+                &BusSendRequest {
+                    channel: SYNC_CHANNEL.to_string(),
+                    body: "sync".to_string(),
+                    from_agent: Some("qa".to_string()),
+                    state_node_id: None,
+                    pinned: false,
+                },
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK, "bus send");
+        events
+            .until("the first event after connecting", |event| {
+                matches!(event, DaemonEvent::BusMessage { message } if message.channel == SYNC_CHANNEL)
+            })
+            .await;
+        events
     }
 
     async fn next(&mut self) -> Option<DaemonEvent> {

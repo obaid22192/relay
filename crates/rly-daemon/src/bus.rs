@@ -4,18 +4,49 @@ use std::sync::Arc;
 use rly_core::{
     new_ulid, now_ms, AgentMessage, BusMessagesQuery, BusSendRequest, DaemonEvent,
     HookPreEditRequest, HookPreEditResponse, LeaseCollision, Result, RlyError, CHANNEL_AST_ALERTS,
-    CHANNEL_TEAM_DECISIONS,
+    CHANNEL_TEAM_DECISIONS, SOFT_LEASE_AGENT,
 };
+use rly_gate::SHADOW_GATE_AGENT;
 use tracing::warn;
 
 use crate::leases;
+use crate::selfheal::SELF_HEAL_AGENT;
 use crate::state::DaemonState;
+use crate::telemetry::CONTEXT_POLICY_AGENT;
+use crate::text::{is_invisible, one_line};
 
 const MAX_RECENT_AST_ALERTS: usize = 20;
 
+/// Sender of a message that names none.
+const OPERATOR: &str = "operator";
+
+/// The senders that are not agents: the operator, and the parts of Relay that post on their own.
+const RESERVED_SENDERS: [&str; 5] = [
+    OPERATOR,
+    CONTEXT_POLICY_AGENT,
+    SELF_HEAL_AGENT,
+    SOFT_LEASE_AGENT,
+    SHADOW_GATE_AGENT,
+];
+
+/// Whether an agent may post as `sender`: not as one of [`RESERVED_SENDERS`], and not under a name
+/// that looks like one where messages are shown, as `[sender] body`.
+pub fn is_agent_sender(sender: &str) -> bool {
+    let name = sender.trim();
+    let unclear =
+        |c: char| matches!(c, '[' | ']') || is_invisible(c) || (c.is_whitespace() && c != ' ');
+    !name.is_empty()
+        && !sender.contains(unclear)
+        && !RESERVED_SENDERS
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
 /// Persist a message to `rly-bus` in `.relay/relay.db` and broadcast it to WebSocket subscribers.
 ///
-/// Messages sent to `#team-decisions` are automatically pinned (`pinned = true`).
+/// Messages sent to `#team-decisions` are automatically pinned (`pinned = true`). A pinned message
+/// is kept on one line: the runtime copies it into the system prompt of a handoff as it is, where a
+/// second line could pass for a decision of its own.
 pub fn post_message(state: &DaemonState, req: BusSendRequest) -> Result<AgentMessage> {
     let channel = req.channel.trim();
     if channel.is_empty() {
@@ -23,24 +54,28 @@ pub fn post_message(state: &DaemonState, req: BusSendRequest) -> Result<AgentMes
             "bus message channel cannot be empty".to_string(),
         ));
     }
-    let body = req.body.trim();
+    let pinned = req.pinned || channel == CHANNEL_TEAM_DECISIONS;
+    let body = if pinned {
+        one_line(&req.body)
+    } else {
+        req.body.trim().to_string()
+    };
     if body.is_empty() {
         return Err(RlyError::InvalidArgument(
             "bus message body cannot be empty".to_string(),
         ));
     }
 
-    let pinned = req.pinned || channel == CHANNEL_TEAM_DECISIONS;
     let msg = AgentMessage {
         id: new_ulid(),
         channel: channel.to_string(),
         from_agent: req
             .from_agent
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "operator".to_string()),
+            .unwrap_or_else(|| OPERATOR.to_string()),
         state_node_id: req.state_node_id.unwrap_or_default(),
         pinned,
-        body: body.to_string(),
+        body,
         timestamp_ms: now_ms(),
     };
 
@@ -144,10 +179,11 @@ fn keep_most_recent(alerts: &mut Vec<AgentMessage>) {
 }
 
 fn prepend_collisions(collisions: &[LeaseCollision], context: String) -> String {
-    let mut lines: Vec<&str> = Vec::with_capacity(collisions.len());
+    let mut lines: Vec<String> = Vec::with_capacity(collisions.len());
     for collision in collisions {
-        if !lines.contains(&collision.message.as_str()) {
-            lines.push(&collision.message);
+        let line = one_line(&collision.message);
+        if !lines.contains(&line) {
+            lines.push(line);
         }
     }
     match (lines.is_empty(), context.is_empty()) {
@@ -155,6 +191,12 @@ fn prepend_collisions(collisions: &[LeaseCollision], context: String) -> String 
         (false, true) => lines.join("\n"),
         (false, false) => format!("{}\n\n{context}", lines.join("\n")),
     }
+}
+
+/// `message` as agents are shown it: one line, so that no part of it looks like another message.
+pub fn message_line(message: &AgentMessage) -> String {
+    let sender = one_line(&message.from_agent).replace(['[', ']'], "");
+    format!("- [{sender}] {}\n", one_line(&message.body))
 }
 
 fn format_pre_edit_context(
@@ -177,14 +219,14 @@ fn format_pre_edit_context(
     if !team_decisions.is_empty() {
         out.push_str("\nPinned #team-decisions (MUST OBEY):\n");
         for dec in team_decisions {
-            out.push_str(&format!("- [{}] {}\n", dec.from_agent, dec.body));
+            out.push_str(&message_line(dec));
         }
     }
 
     if !alerts.is_empty() {
         out.push_str("\nActive #ast-alerts:\n");
         for alert in alerts {
-            out.push_str(&format!("- [{}] {}\n", alert.from_agent, alert.body));
+            out.push_str(&message_line(alert));
         }
     }
 

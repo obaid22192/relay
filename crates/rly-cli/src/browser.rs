@@ -1,7 +1,8 @@
 //! Opening the web page in the default browser.
 //!
-//! Other local users can read the command line of every process, so the session token must not be
+//! Other local users can read the command line of every process, so the operator token must not be
 //! on one. It goes into a file only the user can read, whose page leads the browser to the link.
+//! That file lies beside the operator file, in the one folder that agents are kept out of.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -17,18 +18,15 @@ pub const REDIRECT_LIFETIME: Duration = Duration::from_secs(15);
 const FILE_PREFIX: &str = "rly-ui-";
 const FILE_SUFFIX: &str = ".html";
 
-/// Where a redirect file can be put so that only the user, but also their browser, can read it.
+/// Where a redirect file can be put so that the user's browser can read it, but no other user and
+/// no confined agent: the folder of `operator_file`. Never the temporary folder, which confined
+/// agents can read.
 ///
-/// `None` on Linux: browsers installed as Snap or Flatpak packages see neither `/tmp` nor hidden
-/// folders, so there is no place that is known to work.
-pub fn redirect_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        // Not `%TEMP%`, which may point to a folder shared with other users.
-        std::env::var_os("LOCALAPPDATA")
-            .map(|local| PathBuf::from(local).join("Temp"))
-            .filter(|dir| dir.is_dir())
-    } else if cfg!(target_os = "macos") {
-        Some(std::env::temp_dir())
+/// `None` on Linux: browsers installed as Snap or Flatpak packages see no hidden folders, so there
+/// is no place that is known to work.
+pub fn redirect_dir(operator_file: Option<&Path>) -> Option<PathBuf> {
+    if cfg!(any(windows, target_os = "macos")) {
+        operator_file?.parent().map(Path::to_path_buf)
     } else {
         None
     }
@@ -52,6 +50,9 @@ impl RedirectFile {
         }
         let mut file = options.open(&path)?;
         let redirect = Self { path };
+        // While it is still empty.
+        #[cfg(windows)]
+        restrict_to_user(&redirect.path)?;
         file.write_all(redirect_page(url)?.as_bytes())?;
         Ok(redirect)
     }
@@ -65,6 +66,30 @@ impl Drop for RedirectFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+/// Leave `path` with no rights but the current user's, whatever its folder passes on. The folder is
+/// private if `rlyd` made it, but `RLY_OPERATOR_DIR` can name one that was there before.
+#[cfg(windows)]
+fn restrict_to_user(path: &Path) -> Result<()> {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let done = !user.trim().is_empty()
+        && Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(format!("{user}:(R,W,D)"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success();
+    if done {
+        return Ok(());
+    }
+    Err(RlyError::Runtime(format!(
+        "cannot restrict {} to the current user",
+        path.display()
+    )))
 }
 
 fn redirect_page(url: &str) -> Result<String> {
@@ -144,8 +169,26 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").unwrap().to_lowercase();
+            let listed = Command::new("icacls").arg(&path).output().unwrap().stdout;
+            let listed = String::from_utf8_lossy(&listed).to_lowercase();
+            let entries: Vec<&str> = listed.lines().filter(|l| l.contains(":(")).collect();
+            assert_eq!(entries.len(), 1, "{listed}");
+            assert!(entries[0].contains(&format!("{user}:(")), "{listed}");
+        }
         drop(file);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_redirect_file_goes_beside_the_operator_file_or_nowhere() {
+        let operator_file = Path::new("state").join("operator").join("rlyd-1-2.json");
+        let expected =
+            cfg!(any(windows, target_os = "macos")).then(|| Path::new("state").join("operator"));
+        assert_eq!(redirect_dir(Some(&operator_file)), expected);
+        assert_eq!(redirect_dir(None), None);
     }
 
     #[test]

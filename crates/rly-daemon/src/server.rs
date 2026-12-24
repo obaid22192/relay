@@ -5,12 +5,12 @@ use axum::middleware;
 use axum::routing::{get, post, MethodRouter};
 use axum::Router;
 use rly_core::{
-    Result, RlyError, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS,
-    ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK,
-    ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT,
-    ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC,
-    ROUTE_SHUTDOWN, ROUTE_STATES, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL,
-    ROUTE_UI, ROUTE_WORKSPACES, ROUTE_WS,
+    Result, RlyError, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_AGENT_BY_ID, ROUTE_AGENT_HANDOFF,
+    ROUTE_ALERTS, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS,
+    ROUTE_DASHBOARD, ROUTE_FORK, ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH,
+    ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE,
+    ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN, ROUTE_STATES, ROUTE_STATUS, ROUTE_TEAMS,
+    ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_UI, ROUTE_WORKSPACES, ROUTE_WS,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -42,7 +42,7 @@ pub async fn bind_loopback_listener(host: &str, port: u16) -> Result<(TcpListene
 type Route = (&'static str, MethodRouter<Arc<DaemonState>>);
 
 /// Routes that answer without the `Authorization` header. `/ws` checks its token itself, because
-/// browsers can only send it in the query.
+/// browsers can only send it as a subprotocol.
 pub(crate) fn open_routes() -> Vec<Route> {
     vec![
         (ROUTE_HEALTH, get(routes::health)),
@@ -52,7 +52,8 @@ pub(crate) fn open_routes() -> Vec<Route> {
     ]
 }
 
-/// Routes behind the bearer token: `/api/v1/*` and `POST /rpc`.
+/// Routes behind the bearer token: `/api/v1/*` and `POST /rpc`. Which of the two tokens opens a
+/// route is decided by `rly_core::required_scope`.
 pub(crate) fn protected_routes() -> Vec<Route> {
     vec![
         (ROUTE_STATUS, get(routes::status)),
@@ -65,10 +66,10 @@ pub(crate) fn protected_routes() -> Vec<Route> {
         (ROUTE_TEAMS_UP, post(routes::team_up)),
         (ROUTE_AGENTS, get(routes::list_agents)),
         (ROUTE_AGENTS_SPAWN, post(routes::spawn_agent)),
-        ("/api/v1/agents/:id", get(routes::get_agent)),
+        (ROUTE_AGENT_BY_ID, get(routes::get_agent)),
         ("/api/v1/agents/:id/stop", post(routes::stop_agent)),
         ("/api/v1/agents/:id/prompt", post(routes::prompt_agent)),
-        ("/api/v1/agents/:id/handoff", post(routes::handoff_agent)),
+        (ROUTE_AGENT_HANDOFF, post(routes::handoff_agent)),
         ("/api/v1/agents/:id/compute", post(routes::compute_agent)),
         (
             "/api/v1/agents/:id/telemetry",

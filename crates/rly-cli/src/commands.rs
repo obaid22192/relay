@@ -38,14 +38,15 @@ use crate::cli::{
     TeamExportArgs, TuiArgs, UiArgs, UpArgs, WsCommand, WsCreateArgs, WsEnvArgs,
 };
 use crate::format::{
-    format_agent_spawned, format_alerts, format_bus_message, format_bus_messages,
-    format_checkpoint, format_daemon_status, format_daemon_stop, format_daemon_stopped,
-    format_gate_run, format_gate_status, format_handoff_outcome, format_hook_pre_edit, format_init,
-    format_lease_release, format_lease_touch, format_leases, format_log, format_promote,
-    format_rewind, format_self_heal, format_semantic_summary, format_team_created,
-    format_team_export, format_team_list, format_team_up, format_workspace_created,
-    format_workspace_env, format_workspace_list, to_pretty_json, AttachOutput, DaemonStopOutput,
-    DaemonStoppedOutput, InitOutput, RewindOutput, TeamCreateOutput, TeamExportOutput,
+    explain_promote_refusal, format_agent_spawned, format_alerts, format_bus_message,
+    format_bus_messages, format_checkpoint, format_daemon_status, format_daemon_stop,
+    format_daemon_stopped, format_gate_run, format_gate_status, format_handoff_outcome,
+    format_hook_pre_edit, format_init, format_lease_release, format_lease_touch, format_leases,
+    format_log, format_promote, format_rewind, format_self_heal, format_semantic_summary,
+    format_team_created, format_team_export, format_team_list, format_team_up,
+    format_workspace_created, format_workspace_env, format_workspace_list, to_pretty_json,
+    AttachOutput, DaemonStopOutput, DaemonStoppedOutput, InitOutput, RewindOutput,
+    TeamCreateOutput, TeamExportOutput,
 };
 use crate::tui::{self, Theme};
 
@@ -106,7 +107,7 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
             require_initialized(&repo_root)?;
             let store = SqliteStateStore::open(&relay_db_path(&repo_root))?;
             // A live daemon owns checkpoints: it gates ready ones and self-heals failures.
-            let node = match DaemonHttpClient::connect_if_live(&repo_root).await? {
+            let node = match DaemonHttpClient::operator_connect_if_live(&repo_root).await? {
                 Some(client) => {
                     client
                         .checkpoint(&checkpoint_request(&args, &store)?)
@@ -152,7 +153,7 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
         Commands::Gate(gate_args) => {
             require_initialized(&repo_root)?;
             // A live daemon owns `.relay/shadow`; a second engine would compete for it.
-            if let Some(client) = DaemonHttpClient::connect_if_live(&repo_root).await? {
+            if let Some(client) = DaemonHttpClient::operator_connect_if_live(&repo_root).await? {
                 return if matches!(gate_args.command, GateCommand::Run) {
                     render_gate_run(&client.gate_run().await?, json)
                 } else {
@@ -184,17 +185,18 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
         Commands::Promote(args) => {
             require_initialized(&repo_root)?;
             // A live daemon may be moving shadow-main, so it does the promote between gate runs.
-            let result = match DaemonHttpClient::connect_if_live(&repo_root).await? {
-                Some(client) => client.promote(&promote_request(&args)).await?,
+            let result = match DaemonHttpClient::operator_connect_if_live(&repo_root).await? {
+                Some(client) => client.promote(&promote_request(&args)).await,
                 None => {
                     let store = Arc::new(SqliteStateStore::open(&relay_db_path(&repo_root))?);
                     let git: Arc<dyn GitPlumbing> = Arc::new(GitCliPlumbing::new(&repo_root)?);
                     let config = load_config(&repo_root)?;
                     let store_dyn: Arc<dyn StateStore> = store.clone();
                     let engine = ShadowGateEngine::new(&repo_root, store_dyn, git, config);
-                    promote_with(&args, store.as_ref(), &engine)?
+                    promote_with(&args, store.as_ref(), &engine)
                 }
-            };
+            }
+            .map_err(explain_promote_refusal)?;
             if json {
                 to_pretty_json(&result)
             } else {
@@ -600,6 +602,7 @@ fn promote_request(args: &PromoteArgs) -> PromoteApiRequest {
         target_branch: args.branch.clone(),
         team_blueprint: args.team.clone(),
         commit_message: args.message.clone(),
+        allow_config_change: args.allow_config_change,
     }
 }
 
@@ -623,6 +626,7 @@ pub fn promote_with(
         team_blueprint: args.team.clone(),
         commit_message: args.message.clone(),
         workspace_id,
+        allow_config_change: args.allow_config_change,
     };
     compiler.promote(&req)
 }
@@ -631,26 +635,16 @@ pub fn promote_with(
 // Slice 2 command implementations
 // ---------------------------------------------------------------------------
 
-async fn try_live_client(repo_root: &Path) -> Option<DaemonHttpClient> {
-    let client = DaemonHttpClient::from_repo_root(repo_root).ok()?;
-    if client.health().await.is_ok() {
-        Some(client)
-    } else {
-        None
-    }
-}
-
-/// Client for commands that only make sense against a live daemon.
-async fn require_live_client(repo_root: &Path) -> Result<DaemonHttpClient> {
-    let client = DaemonHttpClient::from_repo_root(repo_root)?;
-    client.health().await.map_err(|err| {
-        RlyError::Daemon(format!(
-            "Relay daemon is not running for {} (stale lock at {}): {err}",
-            repo_root.display(),
-            daemon_lock_path(repo_root).display()
-        ))
-    })?;
-    Ok(client)
+/// Operator client for commands that only make sense against a live daemon.
+async fn operator_client(repo_root: &Path) -> Result<DaemonHttpClient> {
+    DaemonHttpClient::operator_connect_if_live(repo_root)
+        .await?
+        .ok_or_else(|| {
+            RlyError::Daemon(format!(
+                "no rlyd is running for {}; start it with `rly daemon serve` or `rly up`",
+                repo_root.display()
+            ))
+        })
 }
 
 async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<String> {
@@ -664,7 +658,7 @@ async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<St
         }
         Some(LeasesCommand::List(filter)) => filter,
         Some(LeasesCommand::Touch(touch)) => {
-            let client = require_live_client(repo_root).await?;
+            let client = operator_client(repo_root).await?;
             let resp = client
                 .lease_touch(&LeaseTouchRequest {
                     workspace: touch.workspace,
@@ -678,7 +672,7 @@ async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<St
             };
         }
         Some(LeasesCommand::Release(release)) => {
-            let client = require_live_client(repo_root).await?;
+            let client = operator_client(repo_root).await?;
             let resp = client
                 .lease_release(&LeaseReleaseRequest {
                     workspace: release.workspace.clone(),
@@ -693,7 +687,7 @@ async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<St
         }
     };
 
-    let resp = require_live_client(repo_root)
+    let resp = operator_client(repo_root)
         .await?
         .leases(&LeasesQuery {
             workspace: filter.workspace,
@@ -709,7 +703,7 @@ async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<St
 }
 
 async fn cmd_alerts(repo_root: &Path, args: &AlertsArgs, json: bool) -> Result<String> {
-    let alerts = require_live_client(repo_root)
+    let alerts = operator_client(repo_root)
         .await?
         .alerts(&AlertsQuery {
             agent_id: args.agent.clone(),
@@ -724,7 +718,7 @@ async fn cmd_alerts(repo_root: &Path, args: &AlertsArgs, json: bool) -> Result<S
 }
 
 async fn cmd_gate_heal(repo_root: &Path, json: bool) -> Result<String> {
-    let heal = require_live_client(repo_root).await?.gate_heal().await?;
+    let heal = operator_client(repo_root).await?.gate_heal().await?;
     if json {
         to_pretty_json(&heal)
     } else {
@@ -744,12 +738,13 @@ async fn cmd_up(repo_root: &Path, args: &UpArgs, json: bool) -> Result<String> {
             host: DEFAULT_DAEMON_HOST.to_string(),
             port: args.port,
             team: Some(args.team.clone()),
+            operator_dir: None,
         };
         rly_daemon::run_daemon_forever(cfg).await?;
         return Ok(String::new());
     }
 
-    let client = match try_live_client(repo_root).await {
+    let client = match DaemonHttpClient::operator_connect_if_live(repo_root).await? {
         Some(c) => c,
         None => spawn_background_daemon_and_wait(repo_root, args.port).await?,
     };
@@ -801,22 +796,28 @@ async fn spawn_background_daemon_and_wait(repo_root: &Path, port: u16) -> Result
     cmd.spawn()
         .map_err(|e| RlyError::Daemon(format!("failed to launch background `rlyd`: {e}")))?;
 
+    let mut last_error = None;
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Some(client) = try_live_client(repo_root).await {
-            return Ok(client);
+        match DaemonHttpClient::operator_connect_if_live(repo_root).await {
+            Ok(Some(client)) => return Ok(client),
+            Ok(None) => last_error = None,
+            Err(err) => last_error = Some(err),
         }
     }
 
-    Err(RlyError::Daemon(format!(
-        "timed out waiting for `rlyd` to become healthy on port {port}"
-    )))
+    // It runs, but this process cannot use it: that says more than the time that passed.
+    Err(last_error.unwrap_or_else(|| {
+        RlyError::Daemon(format!(
+            "timed out waiting for `rlyd` to become healthy on port {port}"
+        ))
+    }))
 }
 
 async fn cmd_daemon(repo_root: &Path, command: DaemonCommand, json: bool) -> Result<String> {
     match command {
         DaemonCommand::Status => {
-            if let Some(client) = try_live_client(repo_root).await {
+            if let Some(client) = DaemonHttpClient::operator_connect_if_live(repo_root).await? {
                 let status = client.status().await?;
                 if json {
                     to_pretty_json(&status)
@@ -846,7 +847,7 @@ async fn cmd_daemon(repo_root: &Path, command: DaemonCommand, json: bool) -> Res
             }
         }
         DaemonCommand::Stop => {
-            let client = DaemonHttpClient::from_repo_root(repo_root)?;
+            let client = operator_client(repo_root).await?;
             let lock = client.lock_info().clone();
             let _ = client.shutdown().await?;
             let out = DaemonStopOutput {
@@ -869,6 +870,7 @@ async fn cmd_daemon(repo_root: &Path, command: DaemonCommand, json: bool) -> Res
                 host: args.host,
                 port: args.port,
                 team: args.team,
+                operator_dir: None,
             };
             rly_daemon::run_daemon_forever(cfg).await?;
             Ok(String::new())
@@ -877,11 +879,12 @@ async fn cmd_daemon(repo_root: &Path, command: DaemonCommand, json: bool) -> Res
 }
 
 async fn cmd_team_list(repo_root: &Path, json: bool) -> Result<String> {
-    let blueprints = if let Some(client) = try_live_client(repo_root).await {
-        client.teams_list().await?
-    } else {
-        list_team_blueprints(repo_root)?
-    };
+    let blueprints =
+        if let Some(client) = DaemonHttpClient::operator_connect_if_live(repo_root).await? {
+            client.teams_list().await?
+        } else {
+            list_team_blueprints(repo_root)?
+        };
     if json {
         to_pretty_json(&blueprints)
     } else {
@@ -1002,16 +1005,17 @@ fn slugify_team_name(name: &str) -> String {
 }
 
 async fn cmd_team_export(repo_root: &Path, args: &TeamExportArgs, json: bool) -> Result<String> {
-    let blueprint = if let Some(client) = try_live_client(repo_root).await {
-        let teams = client.teams_list().await?;
-        teams
-            .into_iter()
-            .find(|bp| bp.team.name.eq_ignore_ascii_case(&args.name))
-            .map(Ok)
-            .unwrap_or_else(|| load_team_blueprint(repo_root, &args.name))?
-    } else {
-        load_team_blueprint(repo_root, &args.name)?
-    };
+    let blueprint =
+        if let Some(client) = DaemonHttpClient::operator_connect_if_live(repo_root).await? {
+            let teams = client.teams_list().await?;
+            teams
+                .into_iter()
+                .find(|bp| bp.team.name.eq_ignore_ascii_case(&args.name))
+                .map(Ok)
+                .unwrap_or_else(|| load_team_blueprint(repo_root, &args.name))?
+        } else {
+            load_team_blueprint(repo_root, &args.name)?
+        };
 
     let rendered = toml::to_string_pretty(&blueprint)?;
     if let Some(ref output_path) = args.output {
@@ -1042,7 +1046,7 @@ async fn cmd_run(repo_root: &Path, args: &RunArgs, json: bool) -> Result<String>
         Some(mode) => permission_mode_args(&args.cli, mode)?,
         None => Vec::new(),
     };
-    let client = DaemonHttpClient::from_repo_root(repo_root)?;
+    let client = operator_client(repo_root).await?;
 
     let name = args.name.clone().unwrap_or_else(|| {
         let short = &new_ulid()[..8].to_ascii_lowercase();
@@ -1089,7 +1093,7 @@ pub fn build_attach_command(
 }
 
 async fn cmd_attach(repo_root: &Path, args: &AttachArgs, json: bool) -> Result<String> {
-    let client = DaemonHttpClient::from_repo_root(repo_root)?;
+    let client = operator_client(repo_root).await?;
     let agent = client.get_agent(&args.agent_id).await?;
     let (program, cmd_args) = build_attach_command(&agent, args.resume);
 
@@ -1130,18 +1134,6 @@ async fn cmd_attach(repo_root: &Path, args: &AttachArgs, json: bool) -> Result<S
     Ok(String::new())
 }
 
-/// Client for the operator surfaces, `rly tui` and `rly ui`.
-async fn operator_client(repo_root: &Path) -> Result<DaemonHttpClient> {
-    DaemonHttpClient::connect_if_live(repo_root)
-        .await?
-        .ok_or_else(|| {
-            RlyError::Daemon(format!(
-                "no rlyd is running for {}; start it with `rly daemon serve` or `rly up`",
-                repo_root.display()
-            ))
-        })
-}
-
 /// Address of the web page. The token goes into the fragment, which browsers never send.
 fn ui_url(lock: &DaemonLockInfo, with_token: bool) -> String {
     let page = format!("{}{ROUTE_UI}", lock.base_url());
@@ -1162,11 +1154,11 @@ fn ui_url(lock: &DaemonLockInfo, with_token: bool) -> String {
 }
 
 async fn cmd_ui(repo_root: &Path, args: &UiArgs, json: bool) -> Result<String> {
-    let redirect_dir = browser::redirect_dir();
+    let client = operator_client(repo_root).await?;
+    let redirect_dir = browser::redirect_dir(client.operator_file());
     if let Some(dir) = &redirect_dir {
         browser::remove_leftovers(dir, REDIRECT_LIFETIME);
     }
-    let client = operator_client(repo_root).await?;
     let url = ui_url(client.lock_info(), !args.no_token);
     let mut text = if json {
         to_pretty_json(&BTreeMap::from([("url", &url)]))?
@@ -1174,7 +1166,7 @@ async fn cmd_ui(repo_root: &Path, args: &UiArgs, json: bool) -> Result<String> {
         url.clone()
     } else {
         format!(
-            "{url}\nThis link carries the session token, which gives full control of rlyd: do not \
+            "{url}\nThis link carries the operator token, which gives full control of rlyd: do not \
              share it."
         )
     };
@@ -1243,7 +1235,7 @@ async fn cmd_tui(repo_root: &Path, args: &TuiArgs, json: bool) -> Result<String>
 }
 
 async fn cmd_handoff(repo_root: &Path, args: &HandoffArgs, json: bool) -> Result<String> {
-    let client = DaemonHttpClient::from_repo_root(repo_root)?;
+    let client = operator_client(repo_root).await?;
     let outcome = client
         .handoff_agent(
             &args.agent_id,
@@ -1266,7 +1258,7 @@ async fn cmd_handoff(repo_root: &Path, args: &HandoffArgs, json: bool) -> Result
 }
 
 async fn cmd_compute(repo_root: &Path, args: &ComputeArgs, json: bool) -> Result<String> {
-    let client = DaemonHttpClient::from_repo_root(repo_root)?;
+    let client = operator_client(repo_root).await?;
     let outcome = client
         .compute_agent(
             &args.agent_id,
@@ -1292,7 +1284,7 @@ async fn cmd_compute(repo_root: &Path, args: &ComputeArgs, json: bool) -> Result
 
 async fn cmd_bus_send(repo_root: &Path, args: &BusSendArgs, json: bool) -> Result<String> {
     let pinned = args.pin || args.channel == CHANNEL_TEAM_DECISIONS;
-    let msg = if let Some(client) = try_live_client(repo_root).await {
+    let msg = if let Some(client) = DaemonHttpClient::operator_connect_if_live(repo_root).await? {
         client
             .bus_send(&BusSendRequest {
                 channel: args.channel.clone(),
@@ -1331,18 +1323,19 @@ pub fn bus_send_local(args: &BusSendArgs, store: &dyn StateStore) -> Result<Agen
 }
 
 async fn cmd_bus_read(repo_root: &Path, args: &BusReadArgs, json: bool) -> Result<String> {
-    let messages = if let Some(client) = try_live_client(repo_root).await {
-        client
-            .bus_messages(&BusMessagesQuery {
-                channel: args.channel.clone(),
-                since_id: args.since.clone(),
-            })
-            .await?
-    } else {
-        require_initialized(repo_root)?;
-        let store = SqliteStateStore::open(&relay_db_path(repo_root))?;
-        bus_read_local(args, &store)?
-    };
+    let messages =
+        if let Some(client) = DaemonHttpClient::operator_connect_if_live(repo_root).await? {
+            client
+                .bus_messages(&BusMessagesQuery {
+                    channel: args.channel.clone(),
+                    since_id: args.since.clone(),
+                })
+                .await?
+        } else {
+            require_initialized(repo_root)?;
+            let store = SqliteStateStore::open(&relay_db_path(repo_root))?;
+            bus_read_local(args, &store)?
+        };
 
     if json {
         to_pretty_json(&messages)
@@ -2052,6 +2045,8 @@ mod tests {
 
         let mut daemon_cfg = DaemonConfig::new(root);
         daemon_cfg.port = 0;
+        let operator_dir = tempfile::tempdir().unwrap();
+        daemon_cfg.operator_dir = Some(operator_dir.path().to_path_buf());
         let daemon = rly_daemon::start_daemon(daemon_cfg).await.unwrap();
         let node = checkpoint(true).await;
         // Overrides are completed from the workspace record.
@@ -2272,6 +2267,7 @@ mod tests {
                 team: Some("relay-wave1".to_string()),
                 message: Some("feat: verified".to_string()),
                 ws: Some("ws-a".to_string()),
+                allow_config_change: false,
             },
             &store,
             &gate,
@@ -2290,6 +2286,39 @@ mod tests {
             status_out.shadow_main_tree_sha.as_deref(),
             Some("headtree0000")
         );
+    }
+
+    #[test]
+    fn allow_config_change_reaches_the_daemon_and_the_direct_promote() {
+        use clap::Parser;
+        for (line, allowed) in [
+            ("rly promote", false),
+            ("rly promote --allow-config-change", true),
+        ] {
+            let Commands::Promote(args) = Cli::parse_from(line.split(' ')).command else {
+                panic!("not a promote: {line}");
+            };
+            assert_eq!(promote_request(&args).allow_config_change, allowed);
+
+            let gate = MockGate {
+                last_promote_req: Mutex::new(None),
+            };
+            promote_with(&args, &MockStore::default(), &gate).unwrap();
+            let sent = gate.last_promote_req.lock().unwrap().clone().unwrap();
+            assert_eq!(sent.allow_config_change, allowed);
+        }
+    }
+
+    #[test]
+    fn the_page_sends_its_token_only_as_the_agreed_subprotocol() {
+        let page = include_str!("../../rly-daemon/ui/index.html");
+        for (name, value) in [
+            ("WS_PROTOCOL", rly_core::WS_PROTOCOL),
+            ("WS_BEARER_PREFIX", rly_core::WS_BEARER_PROTOCOL_PREFIX),
+        ] {
+            assert!(page.contains(&format!("const {name} = \"{value}\";")));
+        }
+        assert!(!page.contains("?token="));
     }
 
     #[test]
@@ -2432,12 +2461,27 @@ mod tests {
             repo_root: PathBuf::from("/repo"),
             started_at_ms: 0,
             version: "0".to_string(),
+            operator_lock: None,
         };
         assert_eq!(ui_url(&lock, false), "http://127.0.0.1:7501/ui");
         assert_eq!(
             ui_url(&lock, true),
             "http://127.0.0.1:7501/ui#token=ab-1_2.C%26d%23%25"
         );
+    }
+
+    /// The page is served by rlyd; this is the client side of it.
+    #[test]
+    fn the_page_keeps_the_token_in_memory_only() {
+        let page = include_str!("../../rly-daemon/ui/index.html");
+        for storage in [
+            "sessionStorage",
+            "localStorage",
+            "indexedDB",
+            "document.cookie",
+        ] {
+            assert!(!page.contains(storage), "{storage}");
+        }
     }
 
     #[tokio::test]
@@ -2675,7 +2719,7 @@ mod tests {
             cmd_alerts(dir.path(), &alerts, true).await.unwrap_err(),
             cmd_gate_heal(dir.path(), false).await.unwrap_err(),
         ] {
-            assert!(err.to_string().contains("is `rlyd` running?"), "{err}");
+            assert!(err.to_string().contains("no rlyd is running"), "{err}");
         }
 
         let misplaced = LeasesArgs {

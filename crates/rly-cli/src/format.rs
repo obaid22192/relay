@@ -5,7 +5,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rly_core::{
     AgentMessage, AgentStatus, AgentTelemetry, DaemonStatusResponse, GateCandidateResult,
     GateRunOutcome, GateStatus, GovernanceMode, HandoffOutcome, HookPreEditResponse,
-    LeaseReleaseResponse, LeaseTouchResponse, LeasesResponse, PromoteResult, Result,
+    LeaseReleaseResponse, LeaseTouchResponse, LeasesResponse, PromoteResult, Result, RlyError,
     RuntimeAgentInfo, SelfHealPhase, SelfHealResponse, SemanticAlert, SemanticLease, StateNode,
     TeamBlueprint, TeamUpResponse, VerificationReport, VerificationState, WorkspaceEnv,
     WorkspaceRecord,
@@ -599,11 +599,42 @@ pub fn format_daemon_status(status: &DaemonStatusResponse) -> String {
             let _ = writeln!(
                 s,
                 "    - {} agent={} reason={}",
-                approval.id, approval.agent_id, approval.reason
+                approval.id,
+                approval.agent_id,
+                indent_continuation(&approval.reason, "      ")
             );
         }
     }
     s.trim_end().to_string()
+}
+
+/// Text for a list entry: the lines after the first are indented by `indent`, empty ones not.
+fn indent_continuation(text: &str, indent: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in text.trim_end().lines().enumerate() {
+        if index > 0 {
+            out.push('\n');
+            if !line.trim().is_empty() {
+                out.push_str(indent);
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Name the flag that lets a refused configuration change through. Other errors stay as they are.
+pub fn explain_promote_refusal(err: RlyError) -> RlyError {
+    const FLAG: &str = "--allow-config-change";
+    match err {
+        RlyError::PromoteConfigChange(detail) if !detail.contains(FLAG) => {
+            RlyError::PromoteConfigChange(format!(
+                "{detail} (nothing was promoted; review these changes, then accept them with \
+                 `rly promote {FLAG}`)"
+            ))
+        }
+        other => other,
+    }
 }
 
 pub fn format_daemon_stopped(out: &DaemonStoppedOutput) -> String {
@@ -1057,6 +1088,36 @@ mod tests {
             "    - worker-b [claude/haiku low] status=stopped pid=- tokens=1234000 cost=$1.25 \
                    handoffs=1\n";
         assert!(text.contains(row), "{text}");
+    }
+
+    #[test]
+    fn daemon_status_indents_the_lines_of_an_approval_reason() {
+        let mut status = crate::tui::busy_status();
+        status.pending_approvals.truncate(1);
+        status.pending_approvals[0].reason = "first\nsecond\n\nthird\n".to_string();
+        let text = format_daemon_status(&status);
+        assert!(
+            text.ends_with(" reason=first\n      second\n\n      third"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_refused_configuration_change_names_the_paths_and_the_flag_once() {
+        let explain = |detail: &str| {
+            explain_promote_refusal(RlyError::PromoteConfigChange(detail.to_string())).to_string()
+        };
+        let text = explain("relay.toml, .relay/teams/squad.toml");
+        assert!(
+            text.contains("relay.toml, .relay/teams/squad.toml")
+                && text.contains("`rly promote --allow-config-change`"),
+            "{text}"
+        );
+        assert!(explain("relay.toml; use --allow-config-change")
+            .ends_with("relay.toml; use --allow-config-change"));
+
+        let other = explain_promote_refusal(RlyError::PromoteConflict("moved".to_string()));
+        assert!(matches!(other, RlyError::PromoteConflict(text) if text == "moved"));
     }
 
     #[test]

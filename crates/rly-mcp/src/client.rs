@@ -1,6 +1,6 @@
 use std::fs;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use reqwest::{header, Client, Response, StatusCode};
 use rly_core::{
@@ -14,29 +14,42 @@ use rly_core::{
     ResolveApprovalResponse, Result, RewindApiRequest, RewindApiResponse, RlyError,
     RuntimeAgentInfo, SelfHealResponse, SemanticAlert, SpawnAgentRequest, StateNode, StatesQuery,
     StatesResponse, TeamBlueprint, TeamControlRequest, TeamControlResponse, TeamUpRequest,
-    TeamUpResponse, TelemetryIngestRequest, TelemetryIngestResponse, WorkspaceRecord, ROUTE_AGENTS,
-    ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND,
-    ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK, ROUTE_GATE_HEAL, ROUTE_GATE_RUN,
-    ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_LEASES_RELEASE,
-    ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN, ROUTE_STATES,
-    ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WORKSPACES,
+    TeamUpResponse, TelemetryIngestRequest, TelemetryIngestResponse, WorkspaceRecord,
+    API_CODE_OPERATOR_REQUIRED, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS,
+    ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK,
+    ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT,
+    ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC,
+    ROUTE_SHUTDOWN, ROUTE_STATES, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL,
+    ROUTE_WORKSPACES, RPC_ERROR_OPERATOR_REQUIRED,
 };
+use rly_runtime::is_pid_alive;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a daemon that runs may refuse connections: it does while it starts, and from
+/// `rly daemon stop` until its process ends.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+const SETTLE_POLL: Duration = Duration::from_millis(100);
 /// Snapshotting a large workspace can outlast the default; giving up early invites a duplicate.
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A gate run lasts as long as the verification command, which has no time limit by default.
 /// A promote waits for a run in progress.
 const GATE_RUN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// `code` of the `409` that stands for [`RlyError::PromoteConfigChange`].
+const CODE_PROMOTE_CONFIG_CHANGE: &str = "promote_config_change";
 
 /// Thin authenticated HTTP client communicating with `rlyd` over `127.0.0.1:<port>`.
+///
+/// It holds one of the daemon's two credentials ([`rly_core::auth`]), chosen by the constructor:
+/// the agent's (`from_repo_root`) or the operator's (`operator_*`). Neither replaces the other.
 #[derive(Debug, Clone)]
 pub struct DaemonHttpClient {
     lock: DaemonLockInfo,
+    /// Where `lock` comes from, for an operator client that was found through the repository.
+    operator_file: Option<PathBuf>,
     http: Client,
 }
 
@@ -48,49 +61,103 @@ impl DaemonHttpClient {
     /// Like [`Self::from_lock`] with a custom total per-request timeout (CLI hooks use a short
     /// one so a hung daemon never stalls an agent's edit).
     pub fn from_lock_with_timeout(lock: DaemonLockInfo, timeout: Duration) -> Self {
+        // `rlyd` is on this machine: a proxy could not reach it, and would get to see the token.
         let http = Client::builder()
+            .no_proxy()
             .timeout(timeout)
             .build()
-            .unwrap_or_else(|_| Client::new());
-        Self { lock, http }
+            .expect("an HTTP client without TLS or a proxy needs nothing that can be missing");
+        Self {
+            lock,
+            operator_file: None,
+            http,
+        }
     }
 
+    /// Client with the **agent** token, for `rly mcp` and `rly hook`.
     pub fn from_repo_root(repo_root: &Path) -> Result<Self> {
         let lock = read_daemon_lock(repo_root)?;
         Ok(Self::from_lock(lock))
     }
 
-    /// Client for the live daemon, or `None` when it is safe to use the store directly because no
-    /// daemon is running. A daemon that holds the lock but does not answer in time is an error:
-    /// it may still be using `.relay/shadow`.
-    pub async fn connect_if_live(repo_root: &Path) -> Result<Option<Self>> {
-        match read_daemon_lock(repo_root) {
-            Ok(lock) => Self::probe(lock, LIVE_PROBE_TIMEOUT).await,
-            Err(_) => Ok(None),
+    /// Client with the **operator** token, for the commands a person runs.
+    pub fn operator_from_repo_root(repo_root: &Path) -> Result<Self> {
+        Self::operator_from_agent_lock(&read_daemon_lock(repo_root)?, repo_root)
+    }
+
+    fn operator_from_agent_lock(agent_lock: &DaemonLockInfo, repo_root: &Path) -> Result<Self> {
+        let lock = follow_operator_lock(agent_lock, repo_root)?;
+        Ok(Self {
+            operator_file: agent_lock.operator_lock.clone(),
+            ..Self::from_lock(lock)
+        })
+    }
+
+    /// Operator client for the live daemon, or `None` when it is safe to use the store directly
+    /// because no daemon is running: `.relay/daemon.json` does not exist, or nothing of the daemon
+    /// it names is left, neither an answer nor the process.
+    ///
+    /// Everything else is an error, never a reason to use the store: a `daemon.json` that cannot be
+    /// read or is of another repository, a daemon that lives but does not answer (it may still be
+    /// using `.relay/shadow`), and a live daemon whose operator token cannot be read.
+    pub async fn operator_connect_if_live(repo_root: &Path) -> Result<Option<Self>> {
+        Self::operator_connect_within(repo_root, SETTLE_TIMEOUT).await
+    }
+
+    async fn operator_connect_within(repo_root: &Path, settle: Duration) -> Result<Option<Self>> {
+        let deadline = Instant::now() + settle;
+        loop {
+            let Some(agent_lock) = read_daemon_lock_if_present(repo_root)? else {
+                return Ok(None);
+            };
+            // Whether it lives is asked first: a crashed daemon may have left a lock without an
+            // operator file, and that must not block the commands that work without a daemon.
+            if Self::answers(&agent_lock, LIVE_PROBE_TIMEOUT).await? {
+                return Self::operator_from_agent_lock(&agent_lock, repo_root).map(Some);
+            }
+            if !is_pid_alive(agent_lock.pid) {
+                return Ok(None);
+            }
+            check_repo_root(&agent_lock, &daemon_lock_path(repo_root), repo_root)?;
+            if Instant::now() >= deadline {
+                return Err(RlyError::Daemon(format!(
+                    "rlyd (pid {pid}) does not answer at {}, but process {pid} is running, so \
+                     nothing was changed. If rlyd is starting or stopping, try again in a moment. \
+                     If that process is not rlyd, delete {}",
+                    agent_lock.base_url(),
+                    daemon_lock_path(repo_root).display(),
+                    pid = agent_lock.pid,
+                )));
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
         }
     }
 
-    async fn probe(lock: DaemonLockInfo, timeout: Duration) -> Result<Option<Self>> {
-        let client = Self::from_lock(lock);
-        let health = client
-            .http
-            .get(client.url(ROUTE_HEALTH))
-            .header(header::AUTHORIZATION, client.auth_header_value())
-            .timeout(timeout)
-            .send()
-            .await;
-        match health {
-            Ok(resp) if resp.status().is_success() => Ok(Some(client)),
+    /// Whether the daemon that `lock` names answers at its address. Another program there, such as
+    /// the `rlyd` of another repository that has taken over the port, does not count.
+    async fn answers(lock: &DaemonLockInfo, timeout: Duration) -> Result<bool> {
+        let client = Self::from_lock_with_timeout(lock.clone(), timeout);
+        let health = async {
+            // The route is open, so whoever answers does not get the token.
+            let response = client.http.get(client.url(ROUTE_HEALTH)).send().await?;
+            response.error_for_status()?.json::<HealthResponse>().await
+        };
+        match health.await {
+            Ok(health) => Ok(health.pid == lock.pid),
             Err(err) if err.is_timeout() => Err(RlyError::Daemon(format!(
                 "rlyd (pid {}) at {} is not answering, so nothing was changed. If this shell is \
                  sandboxed without network access, run the command outside the sandbox; if rlyd \
                  is hung, stop it first",
-                client.lock.pid,
+                lock.pid,
                 client.base_url()
             ))),
-            // Refused, or answered by something that is not this repository's daemon: stale lock.
-            _ => Ok(None),
+            Err(_) => Ok(false),
         }
+    }
+
+    /// The file with the operator token that this client uses.
+    pub fn operator_file(&self) -> Option<&Path> {
+        self.operator_file.as_deref()
     }
 
     pub fn lock_info(&self) -> &DaemonLockInfo {
@@ -393,32 +460,117 @@ impl DaemonHttpClient {
         self.post_json(ROUTE_TEAM_CONTROL, req).await
     }
 
+    /// A refusal for want of the operator token is an `Err`, like on the REST routes; every other
+    /// JSON-RPC error is left in the response.
     pub async fn json_rpc(&self, req: &JsonRpcRequest) -> Result<JsonRpcResponse> {
-        self.post_json(ROUTE_RPC, req).await
+        let resp: JsonRpcResponse = self.post_json(ROUTE_RPC, req).await?;
+        match &resp.error {
+            Some(err) if err.code == RPC_ERROR_OPERATOR_REQUIRED => {
+                Err(operator_required(&req.method, &err.message))
+            }
+            _ => Ok(resp),
+        }
     }
 }
 
-/// Read and parse `.relay/daemon.json` from `repo_root`.
+/// The **agent** credential: read and parse `.relay/daemon.json` from `repo_root`.
 pub fn read_daemon_lock(repo_root: &Path) -> Result<DaemonLockInfo> {
     let path = daemon_lock_path(repo_root);
-    if !path.is_file() {
-        return Err(RlyError::Daemon(format!(
+    let lock = read_daemon_lock_if_present(repo_root)?.ok_or_else(|| {
+        RlyError::Daemon(format!(
             "daemon lock not found at {} (is `rlyd` running?)",
             path.display()
+        ))
+    })?;
+    check_repo_root(&lock, &path, repo_root)?;
+    Ok(lock)
+}
+
+/// `None` only when there is no such file. The repository it names is not checked.
+fn read_daemon_lock_if_present(repo_root: &Path) -> Result<Option<DaemonLockInfo>> {
+    let path = daemon_lock_path(repo_root);
+    let unusable = |why: String| {
+        RlyError::Daemon(format!(
+            "cannot tell whether rlyd is running: {} {why}. If no rlyd is running, delete that file",
+            path.display()
+        ))
+    };
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(unusable(format!("cannot be read ({err})"))),
+    };
+    // Only the position: serde's own text can quote the file, which holds a token.
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|err| unusable(format!("is not a daemon lock (line {})", err.line())))
+}
+
+/// `lock`, read from `path`, must be of the daemon that serves `repo_root`. In a copy of a
+/// repository's folder it is not.
+fn check_repo_root(lock: &DaemonLockInfo, path: &Path, repo_root: &Path) -> Result<()> {
+    let same = lock.repo_root == repo_root
+        || matches!(
+            (fs::canonicalize(&lock.repo_root), fs::canonicalize(repo_root)),
+            (Ok(served), Ok(ours)) if served == ours
+        );
+    if same {
+        return Ok(());
+    }
+    Err(RlyError::Daemon(format!(
+        "{} is of the rlyd (pid {}) that serves {}, not {}. If this folder is a copy of that one, \
+         delete {}",
+        path.display(),
+        lock.pid,
+        lock.repo_root.display(),
+        repo_root.display(),
+        daemon_lock_path(repo_root).display(),
+    )))
+}
+
+/// The **operator** credential: the file that `.relay/daemon.json` points to.
+///
+/// The result comes from the operator's file alone, its `host` and `port` included: an agent can
+/// rewrite `.relay/daemon.json` and must not be able to send the operator's token elsewhere.
+///
+/// Never falls back to the agent token. A file of another daemon (`pid`, `port` or repository
+/// differ) is an error too: the pointer is stale, or somebody changed `.relay/daemon.json`.
+pub fn read_operator_lock(repo_root: &Path) -> Result<DaemonLockInfo> {
+    follow_operator_lock(&read_daemon_lock(repo_root)?, repo_root)
+}
+
+fn follow_operator_lock(agent_lock: &DaemonLockInfo, repo_root: &Path) -> Result<DaemonLockInfo> {
+    check_repo_root(agent_lock, &daemon_lock_path(repo_root), repo_root)?;
+    let Some(path) = &agent_lock.operator_lock else {
+        return Err(RlyError::Auth(format!(
+            "this command needs the operator token, and the running rlyd (pid {}, version {}) does \
+             not say where it is. It is probably an older version: restart rlyd (`rly daemon stop` \
+             cannot end that one, so end its process)",
+            agent_lock.pid, agent_lock.version
+        )));
+    };
+    let cannot_read = |why: String| {
+        RlyError::Auth(format!(
+            "this command needs the operator token at {}, which cannot be read from here: {why}",
+            path.display()
+        ))
+    };
+    let raw = fs::read_to_string(path).map_err(|e| cannot_read(e.to_string()))?;
+    // Only the position: serde's own text can quote the file, which holds the token.
+    let lock: DaemonLockInfo = serde_json::from_str(&raw)
+        .map_err(|e| cannot_read(format!("not a daemon lock (line {})", e.line())))?;
+    if (lock.pid, lock.port) != (agent_lock.pid, agent_lock.port) {
+        return Err(RlyError::Auth(format!(
+            "the operator token at {} belongs to another rlyd (pid {}, port {}) than \
+             .relay/daemon.json names (pid {}, port {}); one of the files is stale. Restart rlyd",
+            path.display(),
+            lock.pid,
+            lock.port,
+            agent_lock.pid,
+            agent_lock.port
         )));
     }
-    let raw = fs::read_to_string(&path).map_err(|e| {
-        RlyError::Daemon(format!(
-            "failed to read daemon lock {}: {e}",
-            path.display()
-        ))
-    })?;
-    let lock: DaemonLockInfo = serde_json::from_str(&raw).map_err(|e| {
-        RlyError::Daemon(format!(
-            "invalid daemon lock JSON at {}: {e}",
-            path.display()
-        ))
-    })?;
+    check_repo_root(&lock, path, repo_root)?;
     Ok(lock)
 }
 
@@ -456,9 +608,29 @@ async fn parse_value_or_empty_response(resp: Response, route: &str) -> Result<Va
         .map_err(|e| RlyError::Daemon(format!("invalid JSON response from {route}: {e}")))
 }
 
+/// The agent token was used for `action`, or for a form of it that only the operator may use
+/// (`detail` says which). Agents read this too, in MCP tool results.
+fn operator_required(action: &str, detail: &str) -> RlyError {
+    RlyError::Auth(format!(
+        "`{action}` was refused for the agent token: {detail}. Do not retry it unchanged; if it is \
+         needed, ask the operator (the person who runs Relay) to do it",
+        detail = detail.trim_end_matches('.')
+    ))
+}
+
 fn map_http_error(status: StatusCode, route: &str, body_text: &str) -> RlyError {
     let message = if let Ok(err_body) = serde_json::from_str::<ApiErrorBody>(body_text) {
-        match err_body.code {
+        match err_body.code.as_deref() {
+            Some(API_CODE_OPERATOR_REQUIRED) if status == StatusCode::FORBIDDEN => {
+                return operator_required(route, &err_body.error);
+            }
+            Some(CODE_PROMOTE_CONFIG_CHANGE) => {
+                // The variant's own text starts the body and would otherwise be there twice.
+                let prefix = RlyError::PromoteConfigChange(String::new()).to_string();
+                let detail = err_body.error.strip_prefix(&prefix);
+                let detail = detail.unwrap_or(&err_body.error).to_string();
+                return RlyError::PromoteConfigChange(detail);
+            }
             Some(code) => format!("{} ({code})", err_body.error),
             None => err_body.error,
         }
@@ -493,8 +665,6 @@ fn encode_path_segment(segment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
     use serde_json::json;
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -523,15 +693,19 @@ mod tests {
         (port, handle)
     }
 
+    /// Above what any system hands out.
+    const DEAD_PID: u32 = 999_999_999;
+
     fn sample_lock(port: u16, token: &str) -> DaemonLockInfo {
         DaemonLockInfo {
-            pid: 4242,
+            pid: std::process::id(),
             host: "127.0.0.1".to_string(),
             port,
             token: token.to_string(),
             repo_root: PathBuf::from("/repo"),
             started_at_ms: 1_700_000_000_000,
             version: "0.1.0".to_string(),
+            operator_lock: None,
         }
     }
 
@@ -541,57 +715,193 @@ mod tests {
         let err = DaemonHttpClient::from_repo_root(dir.path()).unwrap_err();
         assert!(matches!(err, RlyError::Daemon(_)));
 
-        let lock_path = daemon_lock_path(dir.path());
-        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
-        let lock = sample_lock(7501, "secret-token-123");
-        fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+        let lock = DaemonLockInfo {
+            repo_root: dir.path().to_path_buf(),
+            ..sample_lock(7501, "secret-token-123")
+        };
+        write_agent_lock(dir.path(), &lock);
 
         let client = DaemonHttpClient::from_repo_root(dir.path()).unwrap();
         assert_eq!(client.lock_info(), &lock);
         assert_eq!(client.base_url(), "http://127.0.0.1:7501");
     }
 
-    #[tokio::test]
-    async fn probe_tells_live_stale_and_unresponsive_daemons_apart() {
-        let probe =
-            |port| DaemonHttpClient::probe(sample_lock(port, "tok"), Duration::from_secs(5));
+    /// The body of `/health` of the daemon `sample_lock` names.
+    fn health_body(pid: u32) -> String {
+        let health = HealthResponse {
+            status: "ok".to_string(),
+            pid,
+            version: "0.1.0".to_string(),
+            started_at_ms: 1_700_000_000_000,
+        };
+        serde_json::to_string(&health).unwrap()
+    }
 
-        let (port, _server) = spawn_mock_http_server("200 OK", "{}".to_string()).await;
-        assert!(probe(port).await.unwrap().is_some());
-
-        let (port, _server) = spawn_mock_http_server("401 Unauthorized", "{}".to_string()).await;
-        assert!(probe(port).await.unwrap().is_none());
-
+    async fn closed_port() -> u16 {
         let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
-        assert!(probe(port).await.unwrap().is_none());
+        closed.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn only_the_daemon_of_the_lock_counts_as_an_answer() {
+        let answers = |port| async move {
+            DaemonHttpClient::answers(&sample_lock(port, "tok"), Duration::from_secs(5)).await
+        };
+
+        let (port, server) =
+            spawn_mock_http_server("200 OK", health_body(std::process::id())).await;
+        assert!(answers(port).await.unwrap());
+        let request = server.await.unwrap();
+        assert!(!request.contains("tok"), "{request}");
+
+        for (status, body) in [
+            ("200 OK", health_body(1)),
+            ("200 OK", "{}".to_string()),
+            ("401 Unauthorized", health_body(std::process::id())),
+        ] {
+            let (port, _server) = spawn_mock_http_server(status, body.clone()).await;
+            assert!(!answers(port).await.unwrap(), "{status} {body}");
+        }
+        assert!(!answers(closed_port().await).await.unwrap());
 
         // Accepts connections (kernel backlog) but never answers.
         let hung = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let lock = sample_lock(hung.local_addr().unwrap().port(), "tok");
-        let err = DaemonHttpClient::probe(lock, Duration::from_millis(200))
+        let err = DaemonHttpClient::answers(&lock, Duration::from_millis(200))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not answering"), "{err}");
+    }
 
-        let no_lock = tempdir().unwrap();
-        assert!(DaemonHttpClient::connect_if_live(no_lock.path())
-            .await
-            .unwrap()
-            .is_none());
+    #[tokio::test]
+    async fn only_a_missing_file_or_a_dead_process_means_no_daemon() {
+        let dir = tempdir().unwrap();
+        let connect = || async {
+            let settle = Duration::from_millis(250);
+            DaemonHttpClient::operator_connect_within(dir.path(), settle).await
+        };
+        let lock_path = daemon_lock_path(dir.path());
+        assert!(connect().await.unwrap().is_none());
+
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        for damaged in ["{}", "", "\"secret\""] {
+            fs::write(&lock_path, damaged).unwrap();
+            let err = connect().await.unwrap_err().to_string();
+            assert!(err.contains("is not a daemon lock"), "{damaged}: {err}");
+            assert!(!err.contains("secret"), "{err}");
+        }
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+        let err = connect().await.unwrap_err().to_string();
+        assert!(err.contains("cannot be read"), "{err}");
+        fs::remove_dir(&lock_path).unwrap();
+
+        let port = closed_port().await;
+        write_agent_lock(dir.path(), &sample_lock(port, "agent"));
+        let err = connect().await.unwrap_err().to_string();
+        assert!(err.contains("is running, so nothing was changed"), "{err}");
+
+        let dead = |port| DaemonLockInfo {
+            pid: DEAD_PID,
+            ..sample_lock(port, "agent")
+        };
+        write_agent_lock(dir.path(), &dead(port));
+        assert!(connect().await.unwrap().is_none());
+
+        // Its port now belongs to the daemon of another repository.
+        let (port, _server) =
+            spawn_mock_http_server("200 OK", health_body(std::process::id())).await;
+        write_agent_lock(dir.path(), &dead(port));
+        assert!(connect().await.unwrap().is_none());
+    }
+
+    /// `rly daemon stop && rly up`: the daemon no longer answers, but has not ended yet.
+    #[tokio::test]
+    async fn a_daemon_that_is_stopping_is_waited_for() {
+        let dir = tempdir().unwrap();
+        write_agent_lock(dir.path(), &sample_lock(closed_port().await, "agent"));
+        let ends = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            fs::remove_file(daemon_lock_path(dir.path())).unwrap();
+        };
+        let settle = Duration::from_secs(20);
+        let (connected, ()) = tokio::join!(
+            DaemonHttpClient::operator_connect_within(dir.path(), settle),
+            ends
+        );
+        assert!(connected.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_lock_of_another_repository_is_refused() {
+        let (original, copy) = (tempdir().unwrap(), tempdir().unwrap());
+        let (port, _server) =
+            spawn_mock_http_server("200 OK", health_body(std::process::id())).await;
+        let (agent, operator) = (sample_lock(port, "agent"), sample_lock(port, "operator"));
+        write_locks(original.path(), &agent, &operator);
+
+        // The same folder under another spelling is the same repository.
+        fs::create_dir(original.path().join("sub")).unwrap();
+        let detour = original.path().join("sub").join("..");
+        assert!(read_daemon_lock(&detour).is_ok());
+        assert!(read_operator_lock(&detour).is_ok());
+
+        let copied = daemon_lock_path(copy.path());
+        fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        fs::copy(daemon_lock_path(original.path()), &copied).unwrap();
+        let refused = |err: RlyError| {
+            let text = err.to_string();
+            assert!(text.contains("If this folder is a copy"), "{text}");
+        };
+        refused(read_daemon_lock(copy.path()).unwrap_err());
+        refused(DaemonHttpClient::from_repo_root(copy.path()).unwrap_err());
+        refused(DaemonHttpClient::operator_from_repo_root(copy.path()).unwrap_err());
+        let live = DaemonHttpClient::operator_connect_if_live(copy.path()).await;
+        refused(live.unwrap_err());
+
+        // Also when only the operator's file is of another repository.
+        let foreign = write_locks(original.path(), &agent, &operator);
+        let own = DaemonLockInfo {
+            operator_lock: Some(foreign),
+            ..agent
+        };
+        write_agent_lock(copy.path(), &own);
+        assert!(read_daemon_lock(copy.path()).is_ok());
+        refused(read_operator_lock(copy.path()).unwrap_err());
+    }
+
+    const PROXY_TEST_CHILD: &str = "RLY_TEST_BEHIND_A_PROXY";
+
+    /// In a process of its own, because the proxy comes from the environment.
+    #[tokio::test]
+    async fn requests_do_not_go_to_a_proxy() {
+        if std::env::var_os(PROXY_TEST_CHILD).is_some() {
+            let (port, server) = spawn_mock_http_server("200 OK", "[]".to_string()).await;
+            let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+            client.agents_list().await.unwrap();
+            assert!(server.await.unwrap().starts_with("GET /api/v1/agents "));
+            return;
+        }
+        let proxy = format!("http://127.0.0.1:{}", closed_port().await);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "client::tests::requests_do_not_go_to_a_proxy"])
+            .env(PROXY_TEST_CHILD, "1");
+        for name in ["NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
+            child.env_remove(name);
+        }
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            child.env(name, &proxy);
+        }
+        let output = child.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
     }
 
     #[tokio::test]
     async fn health_attaches_bearer_token_and_parses_response() {
-        let body = serde_json::to_string(&HealthResponse {
-            status: "ok".to_string(),
-            pid: 4242,
-            version: "0.1.0".to_string(),
-            started_at_ms: 1_700_000_000_000,
-        })
-        .unwrap();
-        let (port, server) = spawn_mock_http_server("200 OK", body).await;
+        let (port, server) = spawn_mock_http_server("200 OK", health_body(4242)).await;
 
         let client = DaemonHttpClient::from_lock(sample_lock(port, "tok-abc"));
         let health = client.health().await.unwrap();
@@ -603,6 +913,227 @@ mod tests {
         assert!(raw_req
             .to_ascii_lowercase()
             .contains("authorization: bearer tok-abc"));
+    }
+
+    /// Write both lock files the way the `rlyd` of `repo` does; returns the path of the operator's.
+    fn write_locks(repo: &Path, agent: &DaemonLockInfo, operator: &DaemonLockInfo) -> PathBuf {
+        let operator_path = repo.join("operator-home").join("rlyd.json");
+        fs::create_dir_all(operator_path.parent().unwrap()).unwrap();
+        let operator = DaemonLockInfo {
+            repo_root: repo.to_path_buf(),
+            ..operator.clone()
+        };
+        fs::write(&operator_path, serde_json::to_string(&operator).unwrap()).unwrap();
+        let agent = DaemonLockInfo {
+            operator_lock: Some(operator_path.clone()),
+            ..agent.clone()
+        };
+        write_agent_lock(repo, &agent);
+        operator_path
+    }
+
+    fn write_agent_lock(repo: &Path, agent: &DaemonLockInfo) {
+        let path = daemon_lock_path(repo);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let agent = DaemonLockInfo {
+            repo_root: repo.to_path_buf(),
+            ..agent.clone()
+        };
+        fs::write(&path, serde_json::to_string(&agent).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn read_operator_lock_follows_the_pointer() {
+        let dir = tempdir().unwrap();
+        let (agent, operator) = (sample_lock(7501, "agent"), sample_lock(7501, "operator"));
+        let operator_path = write_locks(dir.path(), &agent, &operator);
+        let read = read_operator_lock(dir.path()).unwrap();
+        assert_eq!(read.token, operator.token);
+        assert_eq!(read.repo_root, dir.path());
+        assert_eq!(read_daemon_lock(dir.path()).unwrap().token, "agent");
+
+        // Whoever rewrites the agent's file cannot choose where the operator's token goes.
+        let rewritten = DaemonLockInfo {
+            host: "192.0.2.1".to_string(),
+            ..agent
+        };
+        write_locks(dir.path(), &rewritten, &operator);
+        let client = DaemonHttpClient::operator_from_repo_root(dir.path()).unwrap();
+        assert_eq!(client.base_url(), "http://127.0.0.1:7501");
+        assert_eq!(client.operator_file(), Some(operator_path.as_path()));
+        let agent_client = DaemonHttpClient::from_repo_root(dir.path()).unwrap();
+        assert_eq!(agent_client.operator_file(), None);
+    }
+
+    #[test]
+    fn read_operator_lock_never_falls_back_to_the_agent_token() {
+        let dir = tempdir().unwrap();
+        let agent = sample_lock(7501, "agent-secret");
+        let refused = |expected: &str| {
+            let err = read_operator_lock(dir.path()).unwrap_err();
+            assert!(matches!(err, RlyError::Auth(_)), "{err:?}");
+            let text = err.to_string();
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("secret"), "{text}");
+            assert!(DaemonHttpClient::operator_from_repo_root(dir.path()).is_err());
+        };
+
+        write_agent_lock(dir.path(), &agent);
+        refused("restart rlyd");
+
+        for other in [
+            DaemonLockInfo {
+                pid: 1,
+                ..sample_lock(7501, "operator-secret")
+            },
+            sample_lock(7502, "operator-secret"),
+        ] {
+            write_locks(dir.path(), &agent, &other);
+            refused("belongs to another rlyd");
+        }
+
+        let path = write_locks(dir.path(), &agent, &agent);
+        fs::write(&path, r#""operator-secret""#).unwrap();
+        refused("not a daemon lock");
+
+        fs::remove_file(&path).unwrap();
+        refused("which cannot be read from here");
+        refused(&path.display().to_string());
+    }
+
+    #[tokio::test]
+    async fn a_live_daemon_without_a_readable_operator_token_is_an_error() {
+        let dir = tempdir().unwrap();
+        let lock = |port| (sample_lock(port, "agent"), sample_lock(port, "operator"));
+
+        let (port, server) =
+            spawn_mock_http_server("200 OK", health_body(std::process::id())).await;
+        let (agent, operator) = lock(port);
+        write_locks(dir.path(), &agent, &operator);
+        let client = DaemonHttpClient::operator_connect_if_live(dir.path())
+            .await
+            .unwrap()
+            .expect("live");
+        assert_eq!(client.lock_info().token, "operator");
+        server.await.unwrap();
+
+        let (port, _server) =
+            spawn_mock_http_server("200 OK", health_body(std::process::id())).await;
+        let (agent, operator) = lock(port);
+        let path = write_locks(dir.path(), &agent, &operator);
+        fs::remove_file(path).unwrap();
+        let err = DaemonHttpClient::operator_connect_if_live(dir.path())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot be read"), "{err}");
+
+        // The same files of a daemon that is gone do not stop the work on the store.
+        let (mut agent, mut operator) = lock(closed_port().await);
+        (agent.pid, operator.pid) = (DEAD_PID, DEAD_PID);
+        let path = write_locks(dir.path(), &agent, &operator);
+        fs::remove_file(path).unwrap();
+        assert!(DaemonHttpClient::operator_connect_if_live(dir.path())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn each_client_sends_the_token_it_was_built_from() {
+        for (build, token) in [
+            (
+                DaemonHttpClient::from_repo_root as fn(&Path) -> Result<DaemonHttpClient>,
+                "agent",
+            ),
+            (DaemonHttpClient::operator_from_repo_root, "operator"),
+        ] {
+            let dir = tempdir().unwrap();
+            let (port, server) = spawn_mock_http_server("200 OK", "[]".to_string()).await;
+            let (agent, operator) = (sample_lock(port, "agent"), sample_lock(port, "operator"));
+            write_locks(dir.path(), &agent, &operator);
+            build(dir.path()).unwrap().agents_list().await.unwrap();
+            let request = server.await.unwrap().to_ascii_lowercase();
+            assert!(
+                request.contains(&format!("authorization: bearer {token}\r\n")),
+                "{request}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operator_only_refusal_names_the_action_and_the_operator() {
+        let says_so = |err: RlyError, action: &str| {
+            assert!(matches!(err, RlyError::Auth(_)), "{err:?}");
+            let text = err.to_string();
+            for part in [action, "ask the operator", "Do not retry"] {
+                assert!(text.contains(part), "{text}");
+            }
+        };
+        let body = |code: &str| {
+            serde_json::to_string(&ApiErrorBody {
+                error: "refused".to_string(),
+                code: Some(code.to_string()),
+            })
+            .unwrap()
+        };
+
+        let refusal = body(API_CODE_OPERATOR_REQUIRED);
+        let (port, _server) = spawn_mock_http_server("403 Forbidden", refusal).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        says_so(client.stop_agent("w").await.unwrap_err(), "/agents/w/stop");
+
+        // Any other 403 keeps its own meaning.
+        let (port, _server) = spawn_mock_http_server("403 Forbidden", body("other")).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let err = client.stop_agent("w").await.unwrap_err();
+        assert!(matches!(err, RlyError::Daemon(_)), "{err:?}");
+
+        let rpc = |code: i32| {
+            json!({
+                "jsonrpc": "2.0", "id": 1,
+                "error": {
+                    "code": code, "message": "refused",
+                    "data": { "code": API_CODE_OPERATOR_REQUIRED }
+                }
+            })
+            .to_string()
+        };
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(1),
+            method: "gate.run".to_string(),
+            params: json!({}),
+        };
+        let (port, _server) =
+            spawn_mock_http_server("200 OK", rpc(RPC_ERROR_OPERATOR_REQUIRED)).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        says_so(client.json_rpc(&request).await.unwrap_err(), "`gate.run`");
+
+        let (port, _server) = spawn_mock_http_server("200 OK", rpc(-32601)).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let response = client.json_rpc(&request).await.unwrap();
+        assert_eq!(response.error.unwrap().code, -32601);
+    }
+
+    #[tokio::test]
+    async fn a_refused_configuration_change_keeps_its_type_and_says_it_once() {
+        let refused = RlyError::PromoteConfigChange("relay.toml".to_string());
+        let body = serde_json::to_string(&ApiErrorBody {
+            error: refused.to_string(),
+            code: Some(CODE_PROMOTE_CONFIG_CHANGE.to_string()),
+        })
+        .unwrap();
+        let (port, server) = spawn_mock_http_server("409 Conflict", body).await;
+        let client = DaemonHttpClient::from_lock(sample_lock(port, "tok"));
+        let request = PromoteApiRequest {
+            allow_config_change: true,
+            ..PromoteApiRequest::default()
+        };
+        let err = client.promote(&request).await.unwrap_err();
+        assert!(matches!(err, RlyError::PromoteConfigChange(_)), "{err:?}");
+        assert_eq!(err.to_string(), refused.to_string());
+        let sent = server.await.unwrap();
+        assert!(sent.contains(r#""allow_config_change":true"#), "{sent}");
     }
 
     #[tokio::test]

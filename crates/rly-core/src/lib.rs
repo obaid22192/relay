@@ -1,4 +1,5 @@
 pub mod api;
+pub mod auth;
 pub mod config;
 pub mod error;
 pub mod git;
@@ -10,10 +11,11 @@ pub mod types;
 pub mod workspace;
 
 pub use api::*;
+pub use auth::*;
 pub use config::{
-    daemon_lock_path, ensure_relay_dirs, find_repo_root, list_team_blueprints, load_config,
-    load_team_blueprint, relay_db_path, relay_dir, runtime_dir, save_team_blueprint, shadow_dir,
-    teams_dir, workspaces_dir, write_default_config,
+    daemon_lock_path, ensure_relay_dirs, find_repo_root, is_relay_config_path,
+    list_team_blueprints, load_config, load_team_blueprint, relay_db_path, relay_dir, runtime_dir,
+    save_team_blueprint, shadow_dir, teams_dir, workspaces_dir, write_default_config,
 };
 pub use error::{Result, RlyError};
 pub use git::{

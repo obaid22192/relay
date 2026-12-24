@@ -2,11 +2,16 @@
 
 pub mod daemon;
 pub mod exe;
+pub mod operator;
 pub mod promote;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+
+// Not every test binary starts a daemon.
+#[allow(unused_imports)]
+pub use operator::{operator_lock, start_daemon};
 
 use rly_core::{
     relay_db_path, GitConfig, RelayConfig, SqliteStateStore, StateNode, StateStore,

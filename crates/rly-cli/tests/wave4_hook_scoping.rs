@@ -1,5 +1,6 @@
 mod common;
 
+use common::start_daemon;
 use common::{
     resolve_workspace_path, run_rly_ok, run_rly_with_stdin_and_env, write_file_utf8, TestRepo,
 };
@@ -10,7 +11,7 @@ use rly_core::{
     SemanticConfig, CHANNEL_TEAM_DECISIONS, ROUTE_BUS_SEND, ROUTE_HOOK_PRE_EDIT,
     ROUTE_LEASES_TOUCH,
 };
-use rly_daemon::{start_daemon, DaemonConfig};
+use rly_daemon::DaemonConfig;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

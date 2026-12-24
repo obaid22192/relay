@@ -62,6 +62,11 @@ pub enum RlyError {
     #[error("Promoted, but the checkout was not updated: {0}")]
     CheckoutNotSynced(String),
 
+    /// The tree to promote changes `relay.toml` or a team blueprint and the request did not
+    /// allow it. The text lists the paths.
+    #[error("Promote would change Relay's configuration: {0}")]
+    PromoteConfigChange(String),
+
     #[error("Nothing to promote: {0}")]
     NothingToPromote(String),
 

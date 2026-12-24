@@ -3,12 +3,13 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+use common::start_daemon;
 use common::{
     resolve_workspace_path, rly_bin, run_rly_ok, write_file_utf8, FixtureOptions, TestRepo,
 };
 use reqwest::StatusCode;
 use rly_core::{BusSendRequest, CHANNEL_AST_ALERTS, CHANNEL_TEAM_DECISIONS, ROUTE_BUS_SEND};
-use rly_daemon::{start_daemon, DaemonConfig};
+use rly_daemon::DaemonConfig;
 use serde_json::{json, Value};
 
 fn send_mcp_line(stdin: &mut impl Write, payload: &Value) {

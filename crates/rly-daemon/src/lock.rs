@@ -4,7 +4,11 @@ use std::path::{Path, PathBuf};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
-use rly_core::{daemon_lock_path, relay_dir, DaemonLockInfo, Result, RlyError};
+use rly_core::{
+    daemon_lock_path, operator_lock_file_name, relay_dir, DaemonLockInfo, Result, RlyError,
+    ENV_OPERATOR_DIR,
+};
+use tracing::warn;
 
 /// Generate a cryptographically random 32-byte bearer token encoded as 64 lowercase hex characters.
 pub fn generate_bearer_token() -> String {
@@ -109,8 +113,132 @@ fn write_temp_file_restricted(tmp_path: &Path, payload: &[u8]) -> Result<()> {
     }
 }
 
+/// The absolute form of `dir`, the folder for operator files, which is created when it is missing.
+/// It must not be in the repository at `repo_root`, where agents can read.
+///
+/// Only a folder created here is restricted to the user. One that is there already may hold other
+/// things; the operator file in it is restricted on its own.
+pub fn prepare_operator_dir(dir: &Path, repo_root: &Path) -> Result<PathBuf> {
+    let create = || -> std::io::Result<PathBuf> {
+        let dir = std::path::absolute(dir)?;
+        if is_inside(&dir, repo_root) {
+            return Err(std::io::Error::other(
+                "it is inside the repository, where agents can read it",
+            ));
+        }
+        if !dir.is_dir() {
+            create_private_dir(&dir)?;
+        }
+        Ok(dir)
+    };
+    create().map_err(|err| operator_file_error(dir, &err))
+}
+
+/// Whether `dir`, which need not exist, is in `root` once links and short names are resolved.
+fn is_inside(dir: &Path, root: &Path) -> bool {
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    let mut existing = dir.ancestors().filter_map(|dir| dir.canonicalize().ok());
+    existing.next().is_some_and(|dir| dir.starts_with(root))
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    #[cfg(windows)]
+    windows_owner_only(dir, "(OI)(CI)F");
+    Ok(())
+}
+
+fn operator_file_error(dir: &Path, err: &dyn std::fmt::Display) -> RlyError {
+    RlyError::Daemon(format!(
+        "cannot keep the operator token in {}: {err}. Set {ENV_OPERATOR_DIR} to a folder outside \
+         the repository that you can write to",
+        dir.display()
+    ))
+}
+
+/// Write `info`, which holds the operator token, to a new file of its own in `dir`.
+///
+/// The name is made of the pid and the start time. A process that runs several daemons may have
+/// taken it already; `info` then gets the next free start time.
+pub fn create_operator_lock(dir: &Path, info: &mut DaemonLockInfo) -> Result<PathBuf> {
+    loop {
+        let path = dir.join(operator_lock_file_name(info.pid, info.started_at_ms));
+        match create_restricted(&path, &serde_json::to_vec_pretty(info)?) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => info.started_at_ms += 1,
+            Err(err) => return Err(operator_file_error(dir, &err)),
+        }
+    }
+}
+
+/// Create `path`, readable by the user only before it has any content.
+fn create_restricted(path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(windows)]
+    best_effort_windows_owner_only(path);
+    let written = file.write_all(payload).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+/// Remove an operator file. One that is gone already is fine.
+pub fn remove_operator_lock(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(RlyError::Io(err)),
+        _ => Ok(()),
+    }
+}
+
+/// Remove what crashed daemons, of any repository, left in the folder for operator files.
+pub fn reap_operator_locks(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let pid = entry.file_name().to_str().and_then(operator_lock_pid);
+        if pid.is_some_and(|pid| !is_daemon_pid_alive(pid)) {
+            if let Err(err) = remove_operator_lock(&entry.path()) {
+                warn!(path = %entry.path().display(), error = %err, "cannot remove a stale operator file");
+            }
+        }
+    }
+}
+
+/// The pid in a name made by `operator_lock_file_name`.
+fn operator_lock_pid(file_name: &str) -> Option<u32> {
+    let ids = file_name.strip_prefix("rlyd-")?.strip_suffix(".json")?;
+    let (pid, started_at_ms) = ids.split_once('-')?;
+    started_at_ms.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
 #[cfg(windows)]
 fn best_effort_windows_owner_only(path: &Path) {
+    windows_owner_only(path, "(R,W)");
+}
+
+/// Leave `path` with nothing but `rights` for the current user.
+#[cfg(windows)]
+fn windows_owner_only(path: &Path, rights: &str) {
     // Best-effort owner-only ACL using built-in `icacls` without requiring Admin.
     // Never fail daemon startup if `USERNAME` or `icacls` is unavailable in a sandbox.
     let Ok(username) = std::env::var("USERNAME") else {
@@ -119,7 +247,7 @@ fn best_effort_windows_owner_only(path: &Path) {
     if username.trim().is_empty() {
         return;
     }
-    let grant_arg = format!("{username}:(R,W)");
+    let grant_arg = format!("{username}:{rights}");
     let _ = std::process::Command::new("icacls")
         .arg(path)
         .arg("/inheritance:r")

@@ -361,6 +361,7 @@ mod tests {
             repo_root: PathBuf::from(dir.path()),
             started_at_ms: 1_700_000_000_000,
             version: "0.1.0".to_string(),
+            operator_lock: None,
         };
         fs::write(&lock_path, serde_json::to_string(&lock).unwrap()).unwrap();
 
@@ -571,6 +572,7 @@ mod tests {
             repo_root: repo.to_path_buf(),
             started_at_ms: 1,
             version: "0.1.0".to_string(),
+            operator_lock: None,
         };
         fs::write(&lock_path, serde_json::to_string(&lock).unwrap()).unwrap();
     }

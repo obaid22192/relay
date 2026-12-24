@@ -734,6 +734,13 @@ mod tests {
 
     /// A daemon that answers one request with `body` and yields the raw request text.
     async fn one_shot_daemon(body: String) -> (DaemonHttpClient, tokio::task::JoinHandle<String>) {
+        one_shot_answer("200 OK", body).await
+    }
+
+    async fn one_shot_answer(
+        status_line: &'static str,
+        body: String,
+    ) -> (DaemonHttpClient, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -742,7 +749,7 @@ mod tests {
             let n = socket.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -758,6 +765,7 @@ mod tests {
             repo_root: PathBuf::from("/repo"),
             started_at_ms: 1_700_000_000_000,
             version: "0.1.0".to_string(),
+            operator_lock: None,
         });
         (client, server)
     }
@@ -847,6 +855,61 @@ mod tests {
         let control = tools.iter().find(|t| t["name"] == "rly_team_control");
         let schema = &control.unwrap()["inputSchema"]["properties"]["cli"];
         assert_eq!(schema["enum"], json!(AGENT_CLIS));
+    }
+
+    #[tokio::test]
+    async fn an_operator_only_refusal_tells_the_agent_to_ask_and_handoff_is_never_forced() {
+        let body = serde_json::to_string(&rly_core::ApiErrorBody {
+            error: "refused".to_string(),
+            code: Some(rly_core::API_CODE_OPERATOR_REQUIRED.to_string()),
+        })
+        .unwrap();
+        let (client, server) = one_shot_answer("403 Forbidden", body).await;
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            // `force` is not an argument of the tool, so it must not get through either.
+            "params": { "name": "rly_handoff", "arguments": { "summary": "s", "force": true } }
+        })
+        .to_string();
+        let worker = test_config(AgentRole::Worker);
+        let responses = run_session(worker, Some(client), &[&request]).await;
+        let result = responses[0].result.as_ref().unwrap();
+        assert_eq!(result["isError"], true);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        for part in [
+            "/agents/worker-1/handoff",
+            "Do not retry",
+            "ask the operator",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        let sent = server.await.unwrap();
+        assert!(sent.contains(r#""force":false"#), "{sent}");
+    }
+
+    /// The bridge and the hooks work without ever opening the operator file.
+    #[test]
+    fn the_bridge_holds_only_the_agent_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = McpServerConfig {
+            repo_root: dir.path().to_path_buf(),
+            ..test_config(AgentRole::Lead)
+        };
+        let lock = DaemonLockInfo {
+            pid: 99,
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            token: "agent".to_string(),
+            repo_root: dir.path().to_path_buf(),
+            started_at_ms: 0,
+            version: "0".to_string(),
+            operator_lock: Some(dir.path().join("not-readable.json")),
+        };
+        let path = rly_core::daemon_lock_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string(&lock).unwrap()).unwrap();
+        let client = resolve_client(&config, None).unwrap();
+        assert_eq!(client.lock_info().token, "agent");
     }
 
     #[tokio::test]

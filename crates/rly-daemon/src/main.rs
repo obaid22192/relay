@@ -52,6 +52,7 @@ async fn main() {
         host: args.host,
         port: args.port,
         team: args.team,
+        operator_dir: None,
     };
 
     if let Err(err) = run_daemon_forever(config).await {

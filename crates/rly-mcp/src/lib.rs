@@ -2,7 +2,7 @@ pub mod client;
 pub mod hook;
 pub mod mcp;
 
-pub use client::{read_daemon_lock, DaemonHttpClient};
+pub use client::{read_daemon_lock, read_operator_lock, DaemonHttpClient};
 pub use hook::{
     agy_pre_edit_output, claude_pre_edit_output, hook_context_text, parse_hook_stdin_json,
     run_hook_post_edit, run_hook_pre_edit, run_hook_pre_edit_request, safe_allow_response,

@@ -5,13 +5,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use common::start_daemon;
 use common::{create_stdin_recording_mock_cli, run_rly_ok, FixtureOptions, TestRepo};
 use reqwest::StatusCode;
 use rly_core::{
     daemon_lock_path, runtime_dir, AdapterMode, AgentAdapter, AgentRole, ComputeProfile,
     EffortLevel, RuntimeAgentInfo, SpawnAgentRequest, SpawnConfig, ROUTE_AGENTS_SPAWN,
 };
-use rly_daemon::{start_daemon, DaemonConfig};
+use rly_daemon::DaemonConfig;
 use rly_runtime::{is_pid_alive, materialize_ephemeral_configs, AntigravityAdapter, ClaudeAdapter};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -335,13 +336,14 @@ async fn mock_cli_spawned_via_rlyd_receives_ephemeral_settings_with_hooks() {
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
     // 1. Spawn mock claude agent via rlyd
     let claude_resp = client
         .post(format!("{base}{ROUTE_AGENTS_SPAWN}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&SpawnAgentRequest {
             name: "hook-claude".to_string(),
             role: Some(AgentRole::Worker),
@@ -365,7 +367,7 @@ async fn mock_cli_spawned_via_rlyd_receives_ephemeral_settings_with_hooks() {
     // 2. Spawn mock agy agent via rlyd
     let agy_resp = client
         .post(format!("{base}{ROUTE_AGENTS_SPAWN}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&SpawnAgentRequest {
             name: "hook-agy".to_string(),
             role: Some(AgentRole::Worker),

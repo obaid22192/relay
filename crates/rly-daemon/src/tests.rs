@@ -24,6 +24,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::lock::{read_live_daemon_lock, reap_stale_lock, write_lock_file};
@@ -33,7 +34,7 @@ use crate::{start_daemon, start_daemon_inner, DaemonConfig};
 /// Deterministic in-process mock runtime for unit-testing autonomous/supervised handoffs,
 /// stream event ingestion, and graceful shutdown without invoking external CLIs.
 pub struct MockRuntime {
-    agents: RwLock<BTreeMap<String, RuntimeAgentInfo>>,
+    pub agents: RwLock<BTreeMap<String, RuntimeAgentInfo>>,
     events_tx: broadcast::Sender<(String, StreamEvent)>,
     pub stop_all_called: AtomicBool,
     pub handoff_calls: RwLock<Vec<HandoffRequest>>,
@@ -245,9 +246,26 @@ impl MockRuntime {
     }
 }
 
-pub(crate) fn init_test_git_repo() -> TempDir {
-    let dir = TempDir::new().expect("create tempdir");
-    let root = dir.path();
+/// A repository in a temporary folder that has room beside it: see [`test_config`].
+pub(crate) struct TestRepo {
+    root: PathBuf,
+    _folder: TempDir,
+}
+
+impl TestRepo {
+    pub(crate) fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+pub(crate) fn init_test_git_repo() -> TestRepo {
+    let folder = TempDir::new().expect("create tempdir");
+    let repo = TestRepo {
+        root: folder.path().join("repo"),
+        _folder: folder,
+    };
+    let root = repo.path();
+    fs::create_dir(root).expect("create the repository folder");
 
     run_git(root, &["init"]);
     run_git(root, &["config", "user.email", "test@relay.local"]);
@@ -256,7 +274,16 @@ pub(crate) fn init_test_git_repo() -> TempDir {
     run_git(root, &["add", "README.md"]);
     run_git(root, &["commit", "-m", "initial commit"]);
 
-    dir
+    repo
+}
+
+/// Any port, and an operator folder beside the [`TestRepo`] at `repo`, which goes away with it.
+pub(crate) fn test_config(repo: &Path) -> DaemonConfig {
+    DaemonConfig {
+        port: 0,
+        operator_dir: Some(repo.with_file_name("operator")),
+        ..DaemonConfig::new(repo)
+    }
 }
 
 pub(crate) fn run_git(cwd: &Path, args: &[&str]) {
@@ -276,8 +303,7 @@ pub(crate) fn run_git(cwd: &Path, args: &[&str]) {
 #[tokio::test]
 async fn auth_enforces_401_vs_200_and_lockfile_cleanup() {
     let repo = init_test_git_repo();
-    let mut cfg = DaemonConfig::new(repo.path());
-    cfg.port = 0;
+    let cfg = test_config(repo.path());
 
     let handle = start_daemon(cfg).await.expect("start daemon");
     let lock = handle.lock_info().clone();
@@ -376,6 +402,7 @@ fn stale_lock_reaping_removes_dead_pid_and_corrupt_lockfiles() {
         repo_root: repo.path().to_path_buf(),
         started_at_ms: now_ms(),
         version: "0.1.0".to_string(),
+        operator_lock: None,
     };
     write_lock_file(repo.path(), &stale).expect("write stale lock");
     assert!(daemon_lock_path(repo.path()).exists());
@@ -408,16 +435,16 @@ fn stale_lock_reaping_removes_dead_pid_and_corrupt_lockfiles() {
 #[tokio::test]
 async fn bus_auto_pin_ws_broadcast_since_id_and_pre_edit_hook() {
     let repo = init_test_git_repo();
-    let mut cfg = DaemonConfig::new(repo.path());
-    cfg.port = 0;
+    let cfg = test_config(repo.path());
 
     let handle = start_daemon(cfg).await.expect("start daemon");
-    let lock = handle.lock_info().clone();
+    let lock = handle.operator_lock_info().clone();
     let client = Client::new();
 
-    // Connect authenticated WebSocket via ?token= query param.
-    let ws_url = format!("{}?token={}", lock.ws_url(), lock.token);
-    let (mut ws_stream, _) = connect_async(&ws_url).await.expect("connect ws");
+    let mut request = lock.ws_url().into_client_request().expect("ws request");
+    let bearer = format!("Bearer {}", lock.token).parse().expect("header");
+    request.headers_mut().insert("authorization", bearer);
+    let (mut ws_stream, _) = connect_async(request).await.expect("connect ws");
 
     // Send a #team-decisions message (pinned=false in request, must auto-pin!).
     let decision_msg: AgentMessage = client
@@ -531,11 +558,10 @@ async fn bus_auto_pin_ws_broadcast_since_id_and_pre_edit_hook() {
 #[tokio::test]
 async fn json_rpc_dispatches_methods_and_errors() {
     let repo = init_test_git_repo();
-    let mut cfg = DaemonConfig::new(repo.path());
-    cfg.port = 0;
+    let cfg = test_config(repo.path());
 
     let handle = start_daemon(cfg).await.expect("start daemon");
-    let lock = handle.lock_info().clone();
+    let lock = handle.operator_lock_info().clone();
     let client = Client::new();
     let rpc_url = format!("{}{}", lock.base_url(), ROUTE_RPC);
 
@@ -631,13 +657,12 @@ async fn json_rpc_dispatches_methods_and_errors() {
 async fn autonomous_and_supervised_telemetry_approvals_and_team_control() {
     let repo = init_test_git_repo();
     let mock = Arc::new(MockRuntime::new());
-    let mut cfg = DaemonConfig::new(repo.path());
-    cfg.port = 0;
+    let cfg = test_config(repo.path());
 
     let handle = start_daemon_inner(cfg, Some(RuntimeBackend::Mock(Arc::clone(&mock))))
         .await
         .expect("start daemon with mock runtime");
-    let lock = handle.lock_info().clone();
+    let lock = handle.operator_lock_info().clone();
     let state = handle.state();
     let client = Client::new();
 
