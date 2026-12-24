@@ -132,7 +132,8 @@ function New-RustSessionRepo {
         [Parameter(Mandatory = $true)][string]$TeamName
     )
     New-Item -ItemType Directory -Path $RepoPath -Force | Out-Null
-    Invoke-Git -WorkDir $RepoPath -GitArgs @("init", "-b", "main") | Out-Null
+    Invoke-Git -WorkDir $RepoPath -GitArgs @("init") | Out-Null
+    Invoke-Git -WorkDir $RepoPath -GitArgs @("symbolic-ref", "HEAD", "refs/heads/main") | Out-Null
     Invoke-Git -WorkDir $RepoPath -GitArgs @("config", "user.name", "Relay Live QA") | Out-Null
     Invoke-Git -WorkDir $RepoPath -GitArgs @("config", "user.email", "qa-live@relay.local") | Out-Null
     Invoke-Git -WorkDir $RepoPath -GitArgs @("config", "core.longpaths", "true") | Out-Null

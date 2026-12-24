@@ -2614,7 +2614,8 @@ fn run_git_cmd(repo: &Path, args: &[&str]) -> String {
 }
 
 fn init_real_git_repo(repo: &Path, initial_check_txt: &str) {
-    run_git_cmd(repo, &["init", "-b", "main"]);
+    run_git_cmd(repo, &["init"]);
+    run_git_cmd(repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     run_git_cmd(repo, &["config", "user.name", "Relay Test"]);
     run_git_cmd(repo, &["config", "user.email", "relay@test.local"]);
     fs::write(repo.join("check.txt"), initial_check_txt).unwrap();

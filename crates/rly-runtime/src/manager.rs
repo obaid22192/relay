@@ -752,7 +752,8 @@ mod tests {
             );
         };
 
-        run_git(&["init", "-b", "main"]);
+        run_git(&["init"]);
+        run_git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
         run_git(&["config", "user.name", "Relay Test"]);
         run_git(&["config", "user.email", "test@relay.local"]);
         fs::write(root.join("README.md"), "# Relay Runtime Test\n").expect("write readme");

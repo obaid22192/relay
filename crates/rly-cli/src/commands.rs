@@ -1882,7 +1882,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         for args in [
-            &["init", "-q", "-b", "main"][..],
+            &["init", "-q"][..],
+            &["symbolic-ref", "HEAD", "refs/heads/main"],
             &["config", "user.name", "Relay Test"],
             &["config", "user.email", "test@relay.local"],
             &["commit", "-q", "--allow-empty", "-m", "initial"],

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+#[cfg(windows)]
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -8,9 +9,10 @@ use rly_core::{
     StreamEvent,
 };
 use rly_runtime::{
-    adapter_for_cli, is_pid_alive, AntigravityAdapter, ClaudeAdapter, GenericPtyAdapter,
-    ManagedChild, PtySession,
+    adapter_for_cli, AntigravityAdapter, ClaudeAdapter, GenericPtyAdapter, PtySession,
 };
+#[cfg(windows)]
+use rly_runtime::{is_pid_alive, ManagedChild};
 use tempfile::TempDir;
 
 fn sample_spawn_config(cli: &str, model: &str, effort: EffortLevel) -> SpawnConfig {

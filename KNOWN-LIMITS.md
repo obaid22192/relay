@@ -1,23 +1,29 @@
 # Relay (`rly`) — Known Limits and Open Fixes
 
-State: `main` at `668f60b` (after the Wave 4 hardening pass), written 2026-12-24.
+State: after the Wave 4 hardening pass and the first Linux run, last updated 2026-12-24.
 Everything below is known and **not fixed**. Each item names the crate that owns the fix. Remove an item when it is fixed and covered by a test.
 
 Priority: **P1** can lose work, break the "promoted code passed the gate" promise, or blocks a platform. **P2** is wrong or confusing behaviour with a workaround. **P3** is polish or cleanup.
 
 ---
 
-## 1. Platform: Linux and macOS have never been built
+## 1. Platform
+
+Linux was built and tested in WSL2 Ubuntu on 2026-12-24: clippy clean, 303 tests passed on three consecutive runs (Windows: 310). `rlyd` shut down cleanly on SIGINT, SIGTERM and SIGHUP there. What remains:
 
 | # | P | Limit | Fix | Owner |
 |---|---|---|---|---|
-| 1.1 | P1 | No `cfg(unix)` code has been compiled or run. Only the Windows target is installed, and WSL Ubuntu has no Rust toolchain. | Install Rust in WSL or add CI, then run `cargo clippy` and `cargo test --workspace` there and fix what fails. | Lead |
-| 1.2 | P1 | Written but never compiled: verifier process groups and `killpg` through `libc` (`rly-gate/src/runner.rs`), `SIGTERM`/`SIGHUP` daemon shutdown (`rly-daemon/src/lib.rs`), agent process-group `SIGKILL` and its test (`rly-runtime/src/process/unix.rs`, `process.rs`), symlink workspace links (`rly-gate/src/workspace.rs`), the Unix branch of the scripted mock CLI (`rly-cli/tests/common/mod.rs`), the Unix variants of the Wave 4 gate tests. | Covered by 1.1. | each crate |
-| 1.3 | P2 | macOS: `killpg` may return `EPERM` when only an unreaped group leader is left, so `terminate` could report an error after a normal stop. From memory, not checked. | Check on macOS; tolerate `EPERM` in that case. | `rly-runtime` |
-| 1.4 | P2 | `nohup rlyd` no longer survives closing the terminal, because the daemon now handles `SIGHUP` itself. `setsid rlyd` should, untested. | Decide the intended way to run `rlyd` detached on Unix and document it (or add `rly daemon start --detach`). | `rly-daemon`, `rly-cli` |
-| 1.5 | P3 | Unknown whether `agy` runs hook commands through a shell on Unix; the hook quoting assumes it does. | Check on Unix with real `agy`. | `rly-runtime` |
-| 1.6 | P3 | Go files are matched case-insensitively (`.GO`), while Go tooling on Unix only accepts lowercase. | Match case-sensitively off Windows. | `rly-core`, `rly-gate` |
-| 1.7 | P3 | The new git calls in `rly-gate/src/ancestry.rs` were not run against a `\\?\`-prefixed repo root. | Add a test. | `rly-gate` |
+| 1.1 | P1 | Relay needs Git 2.38 or newer (`git merge-tree --write-tree`) and does not check. On an older Git, gate runs and promotes fail with Git's usage text. | Check the Git version in `rly init` and at daemon start; fail with a clear message. | `rly-core`, `rly-cli` |
+| 1.2 | P1 | macOS has never been built or run. | Build and test on macOS or in CI. | Lead |
+| 1.3 | P2 | No CI. Linux was checked by hand in WSL; nothing stops a Windows-only change from breaking it again. | Add CI for Windows, Linux and macOS (clippy and tests). | Lead |
+| 1.4 | P2 | On Linux only the automated tests and signal shutdown without agents were run. Not run there: real `claude`/`agy` agents, the smoke script (PowerShell only), shutdown by signal with agents running. | Port `scripts/smoke.ps1` to a shell script; run a live agent on Linux. | QA |
+| 1.5 | P2 | macOS: `killpg` may return `EPERM` when only an unreaped group leader is left, so `terminate` could report an error after a normal stop. From memory, not checked. | Check on macOS; tolerate `EPERM` in that case. | `rly-runtime` |
+| 1.6 | P2 | `nohup rlyd` no longer survives closing the terminal, because the daemon handles `SIGHUP` itself. `setsid rlyd` should, untested. | Decide the intended way to run `rlyd` detached on Unix and document it (or add `rly daemon start --detach`). | `rly-daemon`, `rly-cli` |
+| 1.7 | P3 | Unknown whether `agy` runs hook commands through a shell on Unix; the hook quoting assumes it does. | Check on Unix with real `agy`. | `rly-runtime` |
+| 1.8 | P3 | Go files are matched case-insensitively (`.GO`), while Go tooling on Unix only accepts lowercase. | Match case-sensitively off Windows. | `rly-core`, `rly-gate` |
+| 1.9 | P3 | The git calls in `rly-gate/src/ancestry.rs` were not run against a `\\?\`-prefixed repo root. | Add a test. | `rly-gate` |
+| 1.10 | P3 | On Linux cargo warns that `async-trait` is an unused dependency of `rly-runtime`. | Make it a Windows-only dependency or remove it. | Lead |
+| 1.11 | P3 | `cargo fmt --check` reports differences; formatting is not enforced. | Run `cargo fmt` once and add the check to CI. | Lead |
 
 ## 2. Promote and the shadow base
 
@@ -71,7 +77,7 @@ Priority: **P1** can lose work, break the "promoted code passed the gate" promis
 | # | P | Limit | Fix | Owner |
 |---|---|---|---|---|
 | 6.1 | P1 | Headless `agy` writes files outside its workspace whatever the pre-edit hook returns. This is `agy`'s own default; Relay does not confine `agy` workers. | Run `agy` workers with `--sandbox` or a deny rule for paths outside the workspace, and verify it live (see 6.2, 6.3). | `rly-runtime` |
-| 6.2 | P2 | Not proven that the warn-mode hook change makes a difference in `agy`: the test with an `ask` rule hit the quota limit. | Rerun when Antigravity quota is back. | `rly-runtime` |
+| 6.2 | P2 | Not proven that the warn-mode hook change makes a difference in `agy`: the test with an `ask` rule hit the quota limit and was not repeated. | Rerun the `ask`-rule test. | `rly-runtime` |
 | 6.3 | P2 | `agy --sandbox` was checked only in a hand-started session, not on an agent spawned by `rlyd`. | Check live through `rlyd`. | `rly-runtime` |
 | 6.4 | P2 | A headless `claude` agent cannot edit files unless started with `rly run --permission-mode`. `rly up` and the `rly_team_control spawn` MCP tool have no such option, so team blueprints cannot grant it. | Add a per-agent `permission_mode` to the team blueprint (kept opt-in). | `rly-core`, `rly-cli`, `rly-mcp` |
 | 6.5 | P2 | In warn mode the `agy` pre-edit hook returns nothing, so an `agy` agent sees the alert only after its edit. | Find a way to add context before the edit in `agy` without granting permission; otherwise recommend block mode for `agy`. | `rly-mcp` |
@@ -83,13 +89,14 @@ Priority: **P1** can lose work, break the "promoted code passed the gate" promis
 
 ## 7. Verification gaps (not limits in the code, but things nobody has seen work)
 
+The live two-agent run passed 21 of 21 on 2026-12-24 with one real `claude` worker (Haiku) and one real `agy` worker (`gemini-4-neon-low`), after all Wave 4 fixes.
+
 | # | P | Gap | To close it |
 |---|---|---|---|
-| 7.1 | P1 | The live two-agent run has never included a real `agy` worker; Antigravity ran out of quota on 2026-12-23. | `scripts\live-two-agent.ps1 -CheckoutCli agy` once quota is back (Gemini weekly reset 2026-12-29). |
-| 7.2 | P2 | The live two-agent script was not rerun after the holder-warning fix; that assertion (S1.5c) has passed in tests and in the Lead smoke test, not in the live script. | Rerun the script. |
-| 7.3 | P2 | In the live script, the script itself writes the broken code, the no-op worker has no edit permission, and the Lead agent is registered but not spawned. It does not cover block mode, a context handoff, promote, or a restart mid-self-heal. | Extend the script; let a model make the breaking change. |
-| 7.4 | P2 | A context-driven handoff has never been run with real CLIs, only with mocks. | Live run with a small configured window. |
-| 7.5 | P3 | The Lead smoke scripts live in a session scratch folder and are not in the repo. | Move a cleaned-up version into `scripts/`. |
+| 7.1 | P2 | For an `agy` worker the live script cannot confirm that a soft-lease warning reached the model (no transcript check); it only confirms the alert was recorded. | Find where `agy` keeps its transcript, or have the worker echo the warning to the bus. |
+| 7.2 | P2 | In the live script, the script itself writes the broken code, the no-op worker has no edit permission, and the Lead agent is registered but not spawned. It does not cover block mode, a context handoff, promote, or a restart mid-self-heal (the last two are in `scripts/smoke.ps1`, without models). | Extend the script; let a model make the breaking change. |
+| 7.3 | P2 | A context-driven handoff has never been run with real CLIs, only with mocks. | Live run with a small configured window. |
+| 7.4 | P3 | The gaugeless telemetry fallback is covered only in a dry-run team (`wave4_telemetry.rs`); the Slice 2 handoff tests now report a gauge. | Acceptable; noted so nobody assumes otherwise. |
 
 ## 8. Small code notes
 

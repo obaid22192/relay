@@ -5,17 +5,18 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    create_stdin_recording_mock_cli, decode_mock_stdin_prompts, read_file_utf8,
-    resolve_workspace_path, run_rly_ok, write_file_utf8, FixtureOptions, TestRepo,
+    create_mock_cli_with_turn_control, create_stdin_recording_mock_cli, decode_mock_stdin_prompts,
+    read_file_utf8, resolve_workspace_path, run_rly_ok, write_file_utf8, FixtureOptions,
+    MockTurnMode, TestRepo,
 };
 use reqwest::StatusCode;
 use rly_core::{
     daemon_lock_path, relay_db_path, save_team_blueprint, AgentRole, ApiComputeRequest,
-    BusSendRequest, ContextPolicy, EffortLevel, GovernanceMode, HandoffOutcome,
-    ResolveApprovalRequest, ResolveApprovalResponse, SqliteStateStore, StateStore, TeamAgentSpec,
-    TeamBlueprint, TeamMeta, TeamUpRequest, TeamUpResponse, TelemetryIngestRequest,
+    BusSendRequest, ContextPolicy, DaemonStatusResponse, EffortLevel, GovernanceMode,
+    HandoffOutcome, ResolveApprovalRequest, ResolveApprovalResponse, SqliteStateStore, StateStore,
+    TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest, TeamUpResponse, TelemetryIngestRequest,
     TelemetryIngestResponse, TokenUsage, CHANNEL_HANDOFFS, CHANNEL_TEAM_DECISIONS,
-    MAX_HANDOFF_BRIEF_TOKENS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_TEAMS_UP,
+    MAX_HANDOFF_BRIEF_TOKENS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_STATUS, ROUTE_TEAMS_UP,
 };
 use rly_daemon::{start_daemon, DaemonConfig};
 use rly_runtime::is_pid_alive;
@@ -81,6 +82,44 @@ fn wait_for_stdin_prompt_contains(stdin_log: &Path, needle: &str, timeout: Durat
     }
 }
 
+/// Context gauge in the last line a `HoldOpen` claude mock prints for its first prompt.
+const MOCK_CLAUDE_LAST_GAUGE: u64 = 180;
+
+/// Wait until the daemon has booked everything `worker-backend`'s `HoldOpen` mock has to say.
+///
+/// How soon a mock talks differs a lot (`sh` on Unix, PowerShell on Windows). Telemetry posted
+/// before that competes with the mock's own gauge, and with the policy check at the end of its
+/// turn. Afterwards the turn stays open and silent, so only the posted telemetry can act.
+async fn wait_until_worker_is_silent(client: &reqwest::Client, base: &str, token: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status: DaemonStatusResponse = client
+            .get(format!("{base}{ROUTE_STATUS}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("GET /api/v1/status")
+            .json()
+            .await
+            .expect("parse DaemonStatusResponse");
+        let worker = status
+            .telemetry
+            .into_iter()
+            .find(|t| t.agent_id == "worker-backend");
+        if worker
+            .as_ref()
+            .is_some_and(|t| t.usage.context_used == MOCK_CLAUDE_LAST_GAUGE)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker-backend never reported its last gauge; last telemetry: {worker:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
     let repo = TestRepo::new_rust_fixture(FixtureOptions::default());
@@ -94,12 +133,13 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
     let claude_stdin = mock_dir.path().join("claude_stdin.log");
     let agy_log = mock_dir.path().join("agy_invocations.log");
     let agy_stdin = mock_dir.path().join("agy_stdin.log");
-    let mock_claude = create_stdin_recording_mock_cli(
+    let mock_claude = create_mock_cli_with_turn_control(
         mock_dir.path(),
         "s2_claude",
         "claude",
         &claude_log,
         &claude_stdin,
+        MockTurnMode::HoldOpen,
     );
     let mock_agy = create_stdin_recording_mock_cli(
         mock_dir.path(),
@@ -111,7 +151,8 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
 
     let mut cfg = DaemonConfig::new(&repo.root);
     cfg.port = 0;
-    cfg.team = Some("slice2-e2e".to_string());
+    // No `cfg.team`: a team named in the daemon config is booted with the real CLIs on PATH.
+    // The team is booted below through `teams/up` with the mock binaries.
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
     let base = lock.base_url();
@@ -178,6 +219,7 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
     write_file_utf8(&worker_ws_path.join("src/auth.rs"), edited_auth_content);
 
     // 4. Trigger autonomous context-threshold handoff (utilization 0.90 >= compact_at 0.85)
+    wait_until_worker_is_silent(&client, &base, &lock.token).await;
     let telemetry_resp = client
         .post(format!("{base}/api/v1/agents/worker-backend/telemetry"))
         .bearer_auth(&lock.token)
@@ -189,7 +231,7 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
                 cache_write_tokens: 0,
                 context_window: 200_000,
                 cost_usd: 0.45,
-                context_used: 0,
+                context_used: 180_000,
             }),
             gate_failed: None,
             summary: Some("Context pressure reached 90% during OAuth2 implementation".to_string()),
@@ -372,12 +414,13 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
     let claude_stdin = mock_dir.path().join("claude_sup_stdin.log");
     let agy_log = mock_dir.path().join("agy_sup.log");
     let agy_stdin = mock_dir.path().join("agy_sup_stdin.log");
-    let mock_claude = create_stdin_recording_mock_cli(
+    let mock_claude = create_mock_cli_with_turn_control(
         mock_dir.path(),
         "s2_sup_claude",
         "claude",
         &claude_log,
         &claude_stdin,
+        MockTurnMode::HoldOpen,
     );
     let mock_agy = create_stdin_recording_mock_cli(
         mock_dir.path(),
@@ -389,7 +432,8 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
 
     let mut cfg = DaemonConfig::new(&repo.root);
     cfg.port = 0;
-    cfg.team = Some("slice2-supervised".to_string());
+    // No `cfg.team`: a team named in the daemon config is booted with the real CLIs on PATH.
+    // The team is booted below through `teams/up` with the mock binaries.
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
     let base = lock.base_url();
@@ -414,6 +458,7 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
     assert_eq!(up_resp.status(), StatusCode::OK);
 
     // High-utilization telemetry in supervised mode must pause with PendingApproval instead of auto-respawning
+    wait_until_worker_is_silent(&client, &base, &lock.token).await;
     let telemetry_resp = client
         .post(format!("{base}/api/v1/agents/worker-backend/telemetry"))
         .bearer_auth(&lock.token)
@@ -425,7 +470,7 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
                 cache_write_tokens: 0,
                 context_window: 200_000,
                 cost_usd: 0.50,
-                context_used: 0,
+                context_used: 185_000,
             }),
             gate_failed: None,
             summary: Some("Context threshold reached in supervised mode".to_string()),

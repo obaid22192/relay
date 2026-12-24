@@ -191,7 +191,8 @@ impl TestRepo {
         let dir = tempfile::tempdir().expect("create tempdir");
         let root = dir.path().to_path_buf();
 
-        run_git_ok(&root, &["init", "-b", "main"]);
+        run_git_ok(&root, &["init"]);
+        run_git_ok(&root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
         run_git_ok(&root, &["config", "user.name", "Relay QA"]);
         run_git_ok(&root, &["config", "user.email", "qa@relay.local"]);
         run_git_ok(&root, &["config", "core.longpaths", "true"]);
@@ -500,7 +501,8 @@ impl TestRepo {
         let dir = tempfile::tempdir().expect("create tempdir");
         let root = dir.path().to_path_buf();
 
-        run_git_ok(&root, &["init", "-b", "main"]);
+        run_git_ok(&root, &["init"]);
+        run_git_ok(&root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
         run_git_ok(&root, &["config", "user.name", "Relay QA"]);
         run_git_ok(&root, &["config", "user.email", "qa@relay.local"]);
         run_git_ok(&root, &["config", "core.longpaths", "true"]);
@@ -572,7 +574,8 @@ export function guestCheckout(): UserSession {
         let dir = tempfile::tempdir().expect("create tempdir");
         let root = dir.path().to_path_buf();
 
-        run_git_ok(&root, &["init", "-b", "main"]);
+        run_git_ok(&root, &["init"]);
+        run_git_ok(&root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
         run_git_ok(&root, &["config", "user.name", "Relay QA"]);
         run_git_ok(&root, &["config", "user.email", "qa@relay.local"]);
         run_git_ok(&root, &["config", "core.longpaths", "true"]);

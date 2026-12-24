@@ -17,6 +17,7 @@ use crate::error::{Result, RlyError};
 use crate::traits::{GitPlumbing, WorkspaceDriver};
 use crate::types::{RelayConfig, WorkspaceEnv, WorkspaceRecord};
 
+#[cfg(windows)]
 const WINDOWS_EXTENDED_PATH_THRESHOLD: usize = 240;
 
 /// Select the best available cross-platform `WorkspaceDriver` for `repo_root`.
@@ -693,6 +694,13 @@ mod tests {
             .join("layer5_eeeeeeeeeeeeeeeeeeeeeeeeeeee")
             .join("layer6_ffffffffffffffffffffffffffff")
             .join("payload.txt");
+        // Pad with more layers until the path is past the classic Windows MAX_PATH, whatever
+        // the length of the temp directory on this platform.
+        let mut deep_rel = deep_rel.parent().unwrap().to_path_buf();
+        while src.join(&deep_rel).to_string_lossy().len() <= 260 {
+            deep_rel.push("layer_pad_gggggggggggggggggggggggggg");
+        }
+        let deep_rel = deep_rel.join("payload.txt");
         let deep_src = src.join(&deep_rel);
         assert!(deep_src.to_string_lossy().len() > 260);
 
