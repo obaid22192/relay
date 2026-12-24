@@ -67,6 +67,15 @@ fn build_cross_vendor_blueprint(name: &str, mode: GovernanceMode) -> TeamBluepri
     }
 }
 
+/// Pass a 200 response through; fail with the body of anything else.
+async fn expect_ok(resp: reqwest::Response) -> reqwest::Response {
+    let status = resp.status();
+    if status == StatusCode::OK {
+        return resp;
+    }
+    panic!("{status}: {}", resp.text().await.unwrap_or_default());
+}
+
 fn wait_for_stdin_prompt_contains(stdin_log: &Path, needle: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     loop {
@@ -238,7 +247,7 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
         .send()
         .await
         .expect("POST telemetry");
-    assert_eq!(telemetry_resp.status(), StatusCode::OK);
+    let telemetry_resp = expect_ok(telemetry_resp).await;
     let telemetry: TelemetryIngestResponse = telemetry_resp
         .json()
         .await
@@ -482,7 +491,7 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
         .send()
         .await
         .expect("POST telemetry");
-    assert_eq!(telemetry_resp.status(), StatusCode::OK);
+    let telemetry_resp = expect_ok(telemetry_resp).await;
     let telemetry: TelemetryIngestResponse = telemetry_resp
         .json()
         .await
@@ -504,7 +513,7 @@ async fn slice2_supervised_mode_gates_handoff_until_approved() {
         .send()
         .await
         .expect("resolve approval");
-    assert_eq!(resolve_resp.status(), StatusCode::OK);
+    let resolve_resp = expect_ok(resolve_resp).await;
     let resolved: ResolveApprovalResponse = resolve_resp
         .json()
         .await

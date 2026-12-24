@@ -175,8 +175,18 @@ mod tests {
             let listed = Command::new("icacls").arg(&path).output().unwrap().stdout;
             let listed = String::from_utf8_lossy(&listed).to_lowercase();
             let entries: Vec<&str> = listed.lines().filter(|l| l.contains(":(")).collect();
-            assert_eq!(entries.len(), 1, "{listed}");
-            assert!(entries[0].contains(&format!("{user}:(")), "{listed}");
+            // An elevated account (a CI runner) also gets SYSTEM and Administrators from its
+            // default access list. Both can read any file anyway.
+            let known = [
+                format!("{user}:("),
+                "nt authority\\system:(".to_string(),
+                "builtin\\administrators:(".to_string(),
+            ];
+            assert!(
+                entries.iter().all(|e| known.iter().any(|k| e.contains(k))),
+                "{listed}"
+            );
+            assert!(entries.iter().any(|e| e.contains(&known[0])), "{listed}");
         }
         drop(file);
         assert!(!path.exists());

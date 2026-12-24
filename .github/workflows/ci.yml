@@ -34,5 +34,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       # Relay needs Git 2.38 or newer; the hosted images ship a newer one.
       - run: git --version
+      # The Windows image sets core.autocrlf=true; the tests compare file contents byte for byte.
+      - run: git config --global core.autocrlf false
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast

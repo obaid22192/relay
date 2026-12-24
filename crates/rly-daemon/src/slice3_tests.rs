@@ -930,7 +930,8 @@ async fn failed_gate_prompts_worker_until_healed() {
     let diagnostic = failed.last_diagnostic.expect("diagnostic");
     assert_eq!(diagnostic.status, "FAILED");
     assert!(diagnostic.excerpt.contains(RED_ERROR), "{diagnostic:?}");
-    assert!(!fx.leases_of("worker-1").is_empty(), "work is in flight");
+    // The lease comes from the file watcher, which can report after a fast gate run.
+    fx.wait_leased("worker-1", "check.txt", true).await;
 
     let prompts = fx.mock.prompts.read().await.clone();
     assert_eq!(prompts.len(), 1);
