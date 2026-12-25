@@ -2,6 +2,8 @@ mod agy;
 mod claude;
 mod decoder;
 mod ephemeral;
+#[cfg(windows)]
+mod owner_only;
 mod parse;
 mod permission;
 mod pty;

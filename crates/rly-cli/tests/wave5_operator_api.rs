@@ -264,7 +264,36 @@ async fn dashboard_agrees_with_the_detail_routes_and_truncates_reports() {
     assert!(!touched.leases.is_empty(), "the fixture must hold a lease");
 
     let before_ms = daemon.operator.started_at_ms;
-    let raw: Value = daemon.get_json(ROUTE_DASHBOARD).await;
+    // The file watcher records leases some time after a file is written, so the dashboard is
+    // only compared with `/leases` once both files are leased and the list reads the same before
+    // and after it. Nothing else read here changes by itself: no agent runs, and no gate run or
+    // self-heal starts on its own.
+    let mut tries = 0;
+    let (raw, leases): (Value, LeasesResponse) = loop {
+        let first: LeasesResponse = daemon.get_json(ROUTE_LEASES).await;
+        let raw: Value = daemon.get_json(ROUTE_DASHBOARD).await;
+        let then: LeasesResponse = daemon.get_json(ROUTE_LEASES).await;
+        let held = |ws: &str, file: &str| {
+            first
+                .leases
+                .iter()
+                .any(|l| l.workspace_id == ws && l.file_path == file)
+        };
+        if held("ws-a", "src/auth/session.rs")
+            && held("ws-b", "VERIFY_FAIL")
+            && leased(&first.leases) == leased(&then.leases)
+        {
+            break (raw, then);
+        }
+        tries += 1;
+        assert!(
+            tries < 100,
+            "leases not settled: {:?} then {:?}",
+            first.leases,
+            then.leases
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(
         keys(&raw),
         BTreeSet::from([
@@ -282,7 +311,6 @@ async fn dashboard_agrees_with_the_detail_routes_and_truncates_reports() {
     let dash: DashboardSnapshot = serde_json::from_value(raw).expect("DashboardSnapshot");
     let status: DaemonStatusResponse = daemon.get_json(ROUTE_STATUS).await;
     let heal: SelfHealResponse = daemon.get_json(ROUTE_GATE_HEAL).await;
-    let leases: LeasesResponse = daemon.get_json(ROUTE_LEASES).await;
     let states: StatesResponse = daemon.get_json(ROUTE_STATES).await;
     let workspaces: Vec<WorkspaceRecord> = daemon.get_json(ROUTE_WORKSPACES).await;
 

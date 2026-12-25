@@ -273,17 +273,8 @@ fn write_config(path: &Path, value: &Value, secret: bool) -> Result<()> {
 /// so that the next spawn can delete the file wherever the repository is.
 #[cfg(windows)]
 fn restrict_to_user(path: &Path) {
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let restricted = !user.trim().is_empty()
-        && std::process::Command::new("icacls")
-            .arg(plain_path(path))
-            .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-    if !restricted {
-        warn!(path = %path.display(), "cannot restrict a file with an agent token to the user");
+    if let Err(error) = super::owner_only::set_owner_only(path) {
+        warn!(path = %path.display(), %error, "cannot restrict a file with an agent token to the user");
     }
 }
 
@@ -1316,6 +1307,29 @@ mod tests {
             let files = materialize_ephemeral_configs(repo.path(), &config).unwrap();
             assert_eq!(holders(&files, token), Vec::<String>::new(), "{cli}");
         }
+    }
+
+    /// An entry of the file's own survives turning inheritance off. CI's runner gives a new file
+    /// such entries.
+    #[cfg(windows)]
+    #[test]
+    fn a_token_file_loses_the_entries_it_already_had() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("secret.json");
+        fs::write(&path, "").unwrap();
+        // Everyone and Users, by SID: their names are translated.
+        let granted = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:(R)", "*S-1-5-32-545:(F)"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+
+        restrict_to_user(&path);
+
+        assert_user_only(&path);
+        fs::write(&path, "token").unwrap();
+        fs::remove_file(&path).unwrap();
     }
 
     #[cfg(windows)]
