@@ -10,6 +10,7 @@ pub mod server;
 pub mod state;
 pub mod telemetry;
 mod text;
+mod tokens;
 pub mod watcher;
 
 #[cfg(test)]
@@ -24,8 +25,11 @@ mod wave5_control_tests;
 mod wave5_tests;
 #[cfg(test)]
 mod wave6_tests;
+#[cfg(test)]
+mod wave7_tests;
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +44,7 @@ use rly_runtime::RuntimeManager;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
 
 use crate::state::{DaemonState, RuntimeBackend};
 
@@ -79,7 +84,7 @@ pub struct DaemonHandle {
 }
 
 impl DaemonHandle {
-    /// What `.relay/daemon.json` says: the agent token, and where the operator file is.
+    /// What `.relay/daemon.json` says: the shared token, and where the operator file is.
     pub fn lock_info(&self) -> &DaemonLockInfo {
         &self.lock_info
     }
@@ -87,6 +92,11 @@ impl DaemonHandle {
     /// What the operator file says: the operator token.
     pub fn operator_lock_info(&self) -> &DaemonLockInfo {
         &self.state.operator_lock
+    }
+
+    /// The own token of a running agent, for tests in this process. No route tells it.
+    pub fn agent_token(&self, agent_id: &str) -> Option<String> {
+        self.state.agent_token(agent_id)
     }
 
     pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
@@ -303,7 +313,17 @@ pub(crate) async fn start_daemon_with_git(
 
 /// Run `rlyd` until Ctrl+C (on Unix also `SIGTERM` or `SIGHUP`) or `POST /api/v1/shutdown`, then
 /// perform graceful shutdown.
+///
+/// If the process has no logging yet (`rly daemon serve`), the daemon's log goes to stderr.
 pub async fn run_daemon_forever(config: DaemonConfig) -> Result<()> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let stop_signal = listen_for_stop_signal()
         .map_err(|err| RlyError::Daemon(format!("failed to listen for stop signals: {err}")))?;
     let handle = start_daemon(config).await?;

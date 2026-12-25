@@ -85,7 +85,11 @@ try {
     $o
     "CHECK claude warn output grants no permission: $(-not ($o -match 'permissionDecision'))"
     W "$repo\.relay\workspaces\ws-checkout\src\checkout.ts" "import { UserSession, verifySession } from './auth/session'`nexport function checkout(s: UserSession): number { return verifySession(s, BROKEN) ? 1 : 0 }`n"
+    # No agent runs in this script, so there is no own token and rlyd takes no lease from this
+    # hook: it has to stay quiet. The script records the edit as the operator instead, so that the
+    # lease holder's warning below does not race the watcher.
     & $rly hook post-edit --agent worker-checkout --workspace ws-checkout --file src/checkout.ts | Out-Null
+    & $rly leases touch ws-checkout src/checkout.ts | Out-Null
     $o = & $rly hook pre-edit --agent worker-checkout --workspace ws-checkout --file src/util.ts | Out-String
     "CHECK unrelated file gets no alert: $(-not ($o -match 'SEMANTIC ALERT'))"
     $o = & $rly hook pre-edit --agent worker-auth --workspace ws-auth --file src/auth/session.ts | Out-String

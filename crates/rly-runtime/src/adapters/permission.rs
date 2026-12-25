@@ -63,7 +63,7 @@ pub fn permission_mode_args(cli: &str, mode: &str) -> Result<Vec<String>> {
 
 /// Carry `args` over from CLI `from` to CLI `to`, translating the permission mode. A mode without
 /// an equivalent is dropped, which leaves the agent with fewer permissions, never more.
-pub(crate) fn carry_extra_args(args: &[String], from: &str, to: &str) -> Vec<String> {
+pub fn carry_extra_args(args: &[String], from: &str, to: &str) -> Vec<String> {
     let (from, to) = (Vendor::of(from), Vendor::of(to));
     let Some(source) = from.filter(|_| from != to) else {
         return args.to_vec();

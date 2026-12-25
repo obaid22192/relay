@@ -22,7 +22,7 @@ use rly_core::{
 };
 use serde_json::{json, Map, Value};
 
-use crate::client::{read_daemon_lock, DaemonHttpClient};
+use crate::client::DaemonHttpClient;
 
 /// Upper bound for one hook round-trip; past it the hook fails open.
 pub const HOOK_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -180,11 +180,7 @@ pub async fn run_hook_post_edit(repo_root: &Path, workspace: &str, file_path: &s
 }
 
 fn hook_client(repo_root: &Path) -> Result<DaemonHttpClient> {
-    let lock = read_daemon_lock(repo_root)?;
-    Ok(DaemonHttpClient::from_lock_with_timeout(
-        lock,
-        HOOK_HTTP_TIMEOUT,
-    ))
+    DaemonHttpClient::from_repo_root_with_timeout(repo_root, HOOK_HTTP_TIMEOUT)
 }
 
 /// Workspace directory name of a file located under `.relay/workspaces/<name>/`.

@@ -8,8 +8,8 @@
 use std::fmt::Write;
 
 use rly_core::{
-    AdapterMode, ApiHandoffRequest, ComputeProfile, EffortLevel, HandoffRequest, HandoffTrigger,
-    Result, RlyError, SpawnAgentRequest, TokenScope,
+    AdapterMode, ApiHandoffRequest, Caller, ComputeProfile, EffortLevel, ForkApiRequest,
+    GovernanceMode, HandoffRequest, HandoffTrigger, Result, RlyError, SpawnAgentRequest,
 };
 
 use crate::text;
@@ -85,16 +85,62 @@ pub fn spawn_reason(caller: &str, said: Option<&str>, req: &SpawnAgentRequest) -
     text
 }
 
-/// Reason of the approval for a handoff that a caller with the token of `scope` wants, with what
-/// `req` tells the new process.
+/// Reason of the approval for the fork `req` that agent `caller` wants to make for another CLI.
+pub fn fork_reason(caller: &str, req: &ForkApiRequest) -> String {
+    let compute = req.compute.as_ref();
+    format!(
+        "{RELAY_LINE} Agent `{}` asks to fork workspace `{}` as `{}` for an agent{}",
+        one_line(caller),
+        one_line(&req.workspace),
+        one_line(&req.new_name),
+        compute.map_or_else(String::new, |compute| {
+            format!(" on {}", compute_text(compute, &[]))
+        })
+    )
+}
+
+/// Added to the reason of an approval that only what is in this line made necessary: agent `caller`
+/// works on `caller_cli`, confined, and wants a process on `cli`, which would not be.
+pub fn confinement_note(caller: &str, caller_cli: &str, cli: &str) -> String {
+    format!(
+        "\n{RELAY_LINE} Agent `{}` runs on {}, which Relay confines to its workspace. The new agent, \
+         on {}, would not be confined: it runs with all your rights.",
+        one_line(caller),
+        one_line(caller_cli),
+        one_line(cli)
+    )
+}
+
+/// Added to the reason of an approval for a handoff that only what is in this line made necessary:
+/// agent `caller` works on `caller_cli`, confined, and wrote text for the new process of `agent_id`,
+/// which works on `cli` and is not.
+pub fn foreign_text_note(caller: &str, caller_cli: &str, agent_id: &str, cli: &str) -> String {
+    format!(
+        "\n{RELAY_LINE} Agent `{caller}` runs on {}, which Relay confines to its workspace. Agent \
+         `{}` runs on {}, not confined: it has all your rights. `{caller}` wrote the text for its new \
+         process.",
+        one_line(caller_cli),
+        one_line(agent_id),
+        one_line(cli),
+        caller = one_line(caller),
+    )
+}
+
+/// Reason of the approval for a handoff that `caller` wants in a team in `mode`, with what `req`
+/// tells the new process.
 pub fn handoff_reason(
-    scope: TokenScope,
+    mode: GovernanceMode,
+    caller: &Caller,
     trigger: HandoffTrigger,
     req: &ApiHandoffRequest,
 ) -> String {
+    let approval = match mode {
+        GovernanceMode::Supervised => "Supervised approval",
+        GovernanceMode::Autonomous => "Approval",
+    };
     let mut text = format!(
-        "Supervised approval required for handoff ({trigger}){}",
-        asked_with(scope)
+        "{approval} required for handoff ({trigger}){}",
+        asked_with(caller)
     );
     push_brief(&mut text, "Objective", req.pinned_objective.as_deref());
     push_brief(&mut text, "Summary", req.summary.as_deref());
@@ -102,18 +148,17 @@ pub fn handoff_reason(
     text
 }
 
-/// The agent that asks for something through team control, as it says itself.
+/// The agent in whose name something is asked for through team control.
 #[derive(Clone, Copy)]
 pub struct Lead<'a> {
     pub agent_id: &'a str,
     pub said: Option<&'a str>,
-    /// Of the token it asks with.
-    pub scope: TokenScope,
+    /// Whose token it is asked with: that agent's, or the operator's.
+    pub caller: &'a Caller,
 }
 
 /// Reason of the approval for the compute switch `req` to `compute`, requested by `lead` or by an
-/// operator (`None`). The new process gets the `extra_args` of the running agent, and with them its
-/// permission mode.
+/// operator (`None`). The new process gets `extra_args`, and with them its permission mode.
 pub fn compute_reason(
     lead: Option<Lead>,
     req: &HandoffRequest,
@@ -133,7 +178,7 @@ pub fn compute_reason(
         " agent `{}` on {}{}",
         one_line(&req.agent_id),
         compute_text(compute, extra_args),
-        lead.map_or("", |lead| asked_with(lead.scope))
+        lead.map_or_else(String::new, |lead| asked_with(lead.caller))
     );
     let summary = req.summary.as_deref().filter(|s| said != Some(s));
     push_brief(&mut text, "Summary", summary);
@@ -141,11 +186,11 @@ pub fn compute_reason(
     text
 }
 
-/// Whoever holds the agent token can say to be any agent, or none, so this comes from the token.
-fn asked_with(scope: TokenScope) -> &'static str {
-    match scope {
-        TokenScope::Agent => ", asked with the agent token",
-        TokenScope::Operator => "",
+/// From the token, not from the request.
+fn asked_with(caller: &Caller) -> String {
+    match caller.agent_id() {
+        Some(agent_id) => format!(", asked with the token of agent `{}`", one_line(agent_id)),
+        None => String::new(),
     }
 }
 

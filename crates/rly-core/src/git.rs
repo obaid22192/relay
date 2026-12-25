@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,8 @@ pub(crate) const RELAY_GIT_EXCLUDE_PATTERNS: &[&str] = &[
     "/.relay/relay.db-shm",
     "/.relay/daemon.json",
     "/.relay/runtime/",
+    "/.relay/gate-temp/",
+    "/.relay/gate-cache/",
 ];
 
 /// Git CLI plumbing adapter using `.git/objects`, `refs/relay/*`, and private `GIT_INDEX_FILE`s.
@@ -107,7 +111,7 @@ impl GitCliPlumbing {
             self.safe_repo_root()
         };
 
-        let output = base_git_command()
+        let output = worktree_git_command(&self.safe_git_dir())
             .current_dir(cwd)
             .env("GIT_DIR", self.safe_git_dir())
             .env("GIT_WORK_TREE", &safe_work_tree)
@@ -115,6 +119,249 @@ impl GitCliPlumbing {
             .args(args)
             .output()?;
         check_git_output(args, output)
+    }
+
+    /// Like [`Self::run_worktree_checked`], with `input` on the command's standard input and
+    /// the raw result. For path lists of any length (`--pathspec-from-file=-`, `--stdin`).
+    fn run_worktree_with_stdin(
+        &self,
+        index_id: &str,
+        work_tree: &Path,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<Output> {
+        let index_file = self.index_file_path(index_id)?;
+        let safe_work_tree = strip_windows_verbatim(work_tree);
+        let cwd = if safe_work_tree.as_os_str().len() < 240 && safe_work_tree.is_dir() {
+            safe_work_tree.clone()
+        } else {
+            self.safe_repo_root()
+        };
+
+        let mut child = worktree_git_command(&self.safe_git_dir())
+            .current_dir(cwd)
+            .env("GIT_DIR", self.safe_git_dir())
+            .env("GIT_WORK_TREE", &safe_work_tree)
+            .env("GIT_INDEX_FILE", &index_file)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // Written from a second thread: a command that answers while it reads would otherwise
+        // stop with both pipes full.
+        let stdin = child.stdin.take();
+        let output = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                if let Some(mut stdin) = stdin {
+                    // The command may close its input early; its exit status says why.
+                    let _ = stdin.write_all(input);
+                }
+            });
+            child.wait_with_output()
+        })?;
+        Ok(output)
+    }
+
+    /// Junctions in the part of `work_tree` that a snapshot covers (not ignored), as
+    /// `/`-separated paths relative to it.
+    ///
+    /// Git for Windows reads a junction as an ordinary folder: `git add` stores the files
+    /// behind it, and `git read-tree -u` writes and deletes through it. A junction can point
+    /// anywhere, so both would reach outside the workspace (`KNOWN-LIMITS.md` 6.14). Symbolic
+    /// links are not listed: Git stores a link as a link and does not write through one.
+    #[cfg(windows)]
+    fn snapshot_junctions(&self, index_id: &str, work_tree: &Path) -> Result<Vec<String>> {
+        let under_found = |found: &BTreeSet<String>, rel: &str| {
+            found.iter().any(|junction| {
+                rel.strip_prefix(junction.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        };
+        let mut found: BTreeSet<String> = BTreeSet::new();
+
+        // A folder of files the index knows may have been replaced by a junction.
+        let cached = self.run_worktree_checked(index_id, work_tree, &["ls-files", "-z"])?;
+        found.extend(junctions_on_the_way(work_tree, cached.split('\0')));
+
+        // Folders the index does not know. Git names only the topmost new folder, so what is
+        // inside is walked here, without following links and without going into what Git
+        // ignores (a `node_modules` that pnpm builds out of junctions, a `target`).
+        let others = self.run_worktree_checked(
+            index_id,
+            work_tree,
+            &["ls-files", "-z", "-o", "--exclude-standard", "--directory"],
+        )?;
+        let ignored = self.run_worktree_checked(
+            index_id,
+            work_tree,
+            &[
+                "ls-files",
+                "-z",
+                "-o",
+                "-i",
+                "--exclude-standard",
+                "--directory",
+            ],
+        )?;
+        let ignored: BTreeSet<&str> = ignored
+            .split('\0')
+            .map(|path| path.trim_end_matches('/'))
+            .collect();
+        for entry in others.split('\0') {
+            let Some(folder) = entry.strip_suffix('/') else {
+                continue;
+            };
+            if under_found(&found, folder) {
+                continue;
+            }
+            let fs_folder = to_fs_path(&work_tree.join(folder));
+            if is_junction(&fs_folder) {
+                found.insert(folder.to_string());
+                continue;
+            }
+            let rel_of = |path: &Path| {
+                let inside = path.strip_prefix(&fs_folder).ok()?;
+                let inside = inside.to_string_lossy().replace('\\', "/");
+                Some(format!("{folder}/{inside}"))
+            };
+            let walk = walkdir::WalkDir::new(&fs_folder)
+                .follow_links(false)
+                .min_depth(1)
+                .into_iter()
+                .filter_entry(|item| {
+                    item.file_name() != ".git"
+                        && rel_of(item.path()).is_some_and(|rel| !ignored.contains(rel.as_str()))
+                });
+            for item in walk.filter_map(|item| item.ok()) {
+                if item.path_is_symlink() && is_junction(item.path()) {
+                    found.extend(rel_of(item.path()));
+                }
+            }
+        }
+        Ok(found.into_iter().collect())
+    }
+
+    #[cfg(not(windows))]
+    fn snapshot_junctions(&self, _index_id: &str, _work_tree: &Path) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Junctions at a path of `tree_sha` or at a folder above one, ignored or not: where
+    /// `git read-tree -u <tree_sha>` would write or delete through a junction.
+    #[cfg(windows)]
+    fn junctions_in_the_way_of(&self, work_tree: &Path, tree_sha: &str) -> Result<Vec<String>> {
+        let paths = self.run_repo_checked(&["ls-tree", "-r", "-z", "--name-only", tree_sha])?;
+        Ok(junctions_on_the_way(work_tree, paths.split('\0'))
+            .into_iter()
+            .collect())
+    }
+
+    #[cfg(not(windows))]
+    fn junctions_in_the_way_of(&self, _work_tree: &Path, _tree_sha: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// `git add -A` that leaves `junctions` (from [`Self::snapshot_junctions`]) out of the
+    /// index, together with anything the index held at those paths before.
+    fn stage_all_except(
+        &self,
+        index_id: &str,
+        work_tree: &Path,
+        junctions: &[String],
+    ) -> Result<()> {
+        // `git add` looks into a nested repository whose gitlink is in the index, with that
+        // repository's own configuration, and so runs the `filter.*.clean` programs it names:
+        // code of the agent's choosing, run by the daemon. The gitlinks are hidden from `add`
+        // and recorded afterwards by `update-index`, which reads the nested `HEAD` and runs
+        // nothing.
+        let links = self.gitlinks(index_id, work_tree, junctions)?;
+        self.update_gitlinks(index_id, work_tree, &["--assume-unchanged"], &links)?;
+        self.add_all_except(index_id, work_tree, junctions)?;
+        self.update_gitlinks(index_id, work_tree, &["--no-assume-unchanged"], &links)?;
+        self.update_gitlinks(index_id, work_tree, &["--add", "--remove"], &links)
+    }
+
+    /// The gitlinks in the index that are not behind one of `junctions`, each ended by NUL.
+    /// Bytes, because a name on Linux need not be UTF-8.
+    fn gitlinks(&self, index_id: &str, work_tree: &Path, junctions: &[String]) -> Result<Vec<u8>> {
+        let list = ["ls-files", "-s", "-z"];
+        let output = self.run_worktree_with_stdin(index_id, work_tree, &list, &[])?;
+        let listed = output.stdout.clone();
+        check_git_output(&list, output)?;
+        let mut links = Vec::new();
+        for entry in listed.split(|&byte| byte == 0) {
+            let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else {
+                continue;
+            };
+            let path = &entry[tab + 1..];
+            let behind_junction = junctions.iter().any(|junction| {
+                path.strip_prefix(junction.as_bytes())
+                    .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+            });
+            if entry.starts_with(b"160000 ") && !behind_junction {
+                links.extend_from_slice(path);
+                links.push(0);
+            }
+        }
+        Ok(links)
+    }
+
+    fn update_gitlinks(
+        &self,
+        index_id: &str,
+        work_tree: &Path,
+        how: &[&str],
+        links: &[u8],
+    ) -> Result<()> {
+        if links.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["update-index", "-z"];
+        args.extend_from_slice(how);
+        args.push("--stdin");
+        let output = self.run_worktree_with_stdin(index_id, work_tree, &args, links)?;
+        check_git_output(&args, output).map(drop)
+    }
+
+    fn add_all_except(&self, index_id: &str, work_tree: &Path, junctions: &[String]) -> Result<()> {
+        if junctions.is_empty() {
+            self.run_worktree_checked(index_id, work_tree, &["add", "-A"])?;
+            return Ok(());
+        }
+        let path_list = |first: Option<&str>, magic: &str| {
+            let mut list = Vec::new();
+            for spec in first
+                .map(str::to_string)
+                .into_iter()
+                .chain(junctions.iter().map(|path| format!(":({magic}){path}")))
+            {
+                list.extend_from_slice(spec.as_bytes());
+                list.push(0);
+            }
+            list
+        };
+        let from_stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+
+        let add = ["add", "-A", from_stdin[0], from_stdin[1]];
+        let input = path_list(Some(":(top)"), "top,exclude,literal");
+        let output = self.run_worktree_with_stdin(index_id, work_tree, &add, &input)?;
+        check_git_output(&add, output)?;
+
+        let forget = [
+            "rm",
+            "-r",
+            "-f",
+            "-q",
+            "--cached",
+            "--ignore-unmatch",
+            from_stdin[0],
+            from_stdin[1],
+        ];
+        let input = path_list(None, "top,literal");
+        let output = self.run_worktree_with_stdin(index_id, work_tree, &forget, &input)?;
+        check_git_output(&forget, output)?;
+        Ok(())
     }
 
     fn git_config_get(&self, key: &str) -> Option<String> {
@@ -223,7 +470,20 @@ impl GitCliPlumbing {
         // uncheckpointed non-ignored files, and restores deleted files—all without
         // disturbing ignored caches (`target/`, `node_modules/`, `.env`) or touching
         // mtimes of unchanged files.
-        self.run_worktree_checked(index_id, work_tree, &["add", "-A"])?;
+        //
+        // A junction that is not ignored goes first, the link only and not what it points to:
+        // Git would stage the files behind it and then delete them, or write the tree's files
+        // through it.
+        //
+        // The same for a junction, ignored or not, where the tree has a path: an agent can
+        // checkpoint `x/file`, then ignore `x` and put a junction there.
+        for junction in self.snapshot_junctions(index_id, work_tree)? {
+            remove_junction(&to_fs_path(&work_tree.join(&junction)))?;
+        }
+        for junction in self.junctions_in_the_way_of(work_tree, tree_sha)? {
+            remove_junction(&to_fs_path(&work_tree.join(&junction)))?;
+        }
+        self.stage_all_except(index_id, work_tree, &[])?;
         self.run_worktree_checked(
             index_id,
             work_tree,
@@ -356,7 +616,9 @@ impl GitPlumbing for GitCliPlumbing {
             ));
         }
 
-        self.run_worktree_checked(workspace_id, work_tree, &["add", "-A"])?;
+        // A junction is left out of the snapshot: what is behind it is not the workspace's.
+        let junctions = self.snapshot_junctions(workspace_id, work_tree)?;
+        self.stage_all_except(workspace_id, work_tree, &junctions)?;
         let tree_sha = self
             .run_worktree_checked(workspace_id, work_tree, &["write-tree"])?
             .trim()
@@ -373,6 +635,11 @@ impl GitPlumbing for GitCliPlumbing {
 
     fn materialize_tree(&self, index_id: &str, work_tree: &Path, tree_sha: &str) -> Result<()> {
         self.sync_worktree_to_tree(index_id, work_tree, tree_sha)
+    }
+
+    fn load_index(&self, index_id: &str, work_tree: &Path, tree_sha: &str) -> Result<()> {
+        self.run_worktree_checked(index_id, work_tree, &["read-tree", tree_sha])?;
+        Ok(())
     }
 
     fn merge_trees_in_memory(
@@ -559,6 +826,93 @@ fn base_git_command() -> Command {
     cmd
 }
 
+#[cfg(windows)]
+fn is_junction(path: &Path) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    // Asked of the link itself: the `junction` crate follows the link first, and so sees none
+    // where the target is gone. A folder link whose target is gone counts as a junction, be
+    // it one or a symbolic link, since nothing but its reparse tag tells them apart then:
+    // it is left out of a checkpoint and removed where it is in the way.
+    let is_folder_link =
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink_dir());
+    is_folder_link && (junction::exists(path).unwrap_or(false) || fs::metadata(path).is_err())
+}
+
+/// The junctions at one of `paths` (`/`-separated, relative to `work_tree`) or at a folder
+/// above one. The topmost only: what is below a junction is not the workspace's to look at.
+#[cfg(windows)]
+fn junctions_on_the_way<'a>(
+    work_tree: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    let mut steps: BTreeSet<&str> = BTreeSet::new();
+    for path in paths.filter(|path| !path.is_empty()) {
+        for (slash, _) in path.match_indices('/') {
+            steps.insert(&path[..slash]);
+        }
+        steps.insert(path);
+    }
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    // Sorted, so a folder comes before what is inside it.
+    for step in steps {
+        let below_one = found.iter().any(|junction| {
+            step.strip_prefix(junction.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if !below_one && is_junction(&to_fs_path(&work_tree.join(step))) {
+            found.insert(step.to_string());
+        }
+    }
+    found
+}
+
+/// Remove a junction and leave the folder it points to as it is.
+#[cfg(windows)]
+fn remove_junction(path: &Path) -> Result<()> {
+    if !is_junction(path) {
+        return Ok(());
+    }
+    // Removes the link itself, also when its target is gone.
+    fs::remove_dir(path)?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_junction(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Git for a workspace or the shadow workspace, which agents and the code they write can
+/// fill, and which must not change the user's own repository. With a relative
+/// `core.hooksPath` (husky's `.husky`), Git would run a hook from that work tree, as the user
+/// and outside every sandbox, on a plain `git add`; `core.fsmonitor` names a program in the
+/// same way. `-c` reaches the Git processes that Git starts too.
+fn worktree_git_command(git_dir: &Path) -> Command {
+    let no_hooks = no_hooks_path(git_dir);
+    let mut cmd = base_git_command();
+    cmd.arg("-c").arg({
+        let mut setting = std::ffi::OsString::from("core.hooksPath=");
+        setting.push(no_hooks.as_os_str());
+        setting
+    });
+    cmd.args(["-c", "core.fsmonitor=false"]);
+    // With `true` in the user's configuration, Git would check a submodule out into the work
+    // tree, run its filters, and point the user's own `.git/modules/<name>` at the workspace.
+    cmd.args(["-c", "submodule.recurse=false"]);
+    cmd
+}
+
+/// Where the hooks of a work-tree command are looked for: nowhere. The path must be absolute:
+/// a relative one, `NUL` included, is looked up in the work tree, where an agent can make a
+/// folder of that name (`\\?\...\NUL`) and put a `post-index-change.exe` in it.
+fn no_hooks_path(git_dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        git_dir.join("relay-no-hooks")
+    } else {
+        PathBuf::from("/dev/null")
+    }
+}
+
 fn check_git_output(args: &[&str], output: Output) -> Result<String> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -595,11 +949,21 @@ fn sanitize_index_id(index_id: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim_matches('.');
-    if trimmed.is_empty() {
-        "default".to_string()
+    let name = if trimmed.is_empty() {
+        "default"
     } else {
-        trimmed.to_string()
+        trimmed
+    };
+    if name == index_id {
+        return name.to_string();
     }
+    // Two ids that differ only in what was replaced (`a b`, `a_b`) must not share an index.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in index_id.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    // `~` cannot be in an id that passes unchanged, so no other id comes to this name.
+    format!("{name}~{hash:016x}")
 }
 
 /// Strip Windows verbatim prefix (`\\?\` or `\\?\UNC\`) before passing a path to `git.exe`.
@@ -1123,6 +1487,314 @@ mod tests {
         assert!(log_text.contains("Relay <relay@local>"));
         assert!(log_text.contains("Agent-Id: worker-1"));
         assert!(log_text.contains("Relay-State: SP1"));
+    }
+
+    /// `KNOWN-LIMITS.md` 6.14: a junction to a folder outside the workspace.
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_leaves_junctions_out_and_rewind_does_not_reach_through_them() {
+        let (_dir, git) = init_test_repo();
+        let root = git.repo_root();
+        let head_tree = git.head_tree_sha().unwrap();
+        let ws_path = root.join(".relay/workspaces/ws-junction");
+        git.materialize_tree("ws-junction", &ws_path, &head_tree)
+            .unwrap();
+
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("operator.json"), "secret\n").unwrap();
+        fs::write(outside.path().join("lib.rs"), "not the workspace's\n").unwrap();
+        let link = |rel: &str| junction::create(outside.path(), ws_path.join(rel)).unwrap();
+
+        // At the top, inside a new folder, and in the place of a folder with tracked files.
+        link("top");
+        fs::create_dir_all(ws_path.join("new/deep")).unwrap();
+        fs::write(ws_path.join("new/deep/real.txt"), "real\n").unwrap();
+        link("new/deep/inner");
+        fs::remove_dir_all(ws_path.join("src")).unwrap();
+        link("src");
+        // An ignored junction, as Relay makes for linked dependencies.
+        fs::create_dir_all(ws_path.join("web")).unwrap();
+        fs::write(ws_path.join("web/app.js"), "app\n").unwrap();
+        link("web/node_modules");
+
+        let tree = git.checkpoint_tree("ws-junction", &ws_path, "SJ").unwrap();
+        let files = git.list_tracked_files(&tree).unwrap();
+        assert_eq!(
+            files,
+            vec![".gitignore", "README.md", "new/deep/real.txt", "web/app.js"]
+        );
+        // A second checkpoint sees the same junctions through a filled index.
+        let again = git.checkpoint_tree("ws-junction", &ws_path, "SJ2").unwrap();
+        assert_eq!(again, tree);
+
+        // Rewinding to a tree with `src/lib.rs` must not write that file through the junction,
+        // nor delete anything behind one.
+        git.rewind_tree("ws-junction", &ws_path, &head_tree)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(outside.path().join("lib.rs")).unwrap(),
+            "not the workspace's\n"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.path().join("operator.json")).unwrap(),
+            "secret\n"
+        );
+        assert!(!junction::exists(ws_path.join("src")).unwrap_or(false));
+        assert!(ws_path.join("src/lib.rs").is_file());
+        assert!(!ws_path.join("top").exists());
+        assert!(!ws_path.join("new").exists());
+        assert!(!ws_path.join("src/operator.json").exists());
+        // The ignored junction is left alone.
+        assert!(junction::exists(ws_path.join("web/node_modules")).unwrap());
+        assert!(ws_path.join("web/node_modules/operator.json").is_file());
+    }
+
+    /// The base review's B1: the tree has a path where an ignored junction now is.
+    #[cfg(windows)]
+    #[test]
+    fn rewind_does_not_reach_through_an_ignored_junction_where_the_tree_has_a_path() {
+        for tree_has_a_file_at_x in [false, true] {
+            let (_dir, git) = init_test_repo();
+            let root = git.repo_root();
+            let head_tree = git.head_tree_sha().unwrap();
+            let ws_path = root.join(".relay/workspaces/ws-b1");
+            git.materialize_tree("ws-b1", &ws_path, &head_tree).unwrap();
+
+            if tree_has_a_file_at_x {
+                fs::write(ws_path.join("x"), "a file\n").unwrap();
+            } else {
+                fs::create_dir_all(ws_path.join("x")).unwrap();
+                fs::write(ws_path.join("x/evil.txt"), "the agent's\n").unwrap();
+            }
+            let with_x = git.checkpoint_tree("ws-b1", &ws_path, "B1").unwrap();
+
+            let outside = tempdir().unwrap();
+            fs::create_dir_all(outside.path().join("sub")).unwrap();
+            fs::write(outside.path().join("sub/keep.txt"), "keep\n").unwrap();
+            if tree_has_a_file_at_x {
+                fs::remove_file(ws_path.join("x")).unwrap();
+            } else {
+                fs::remove_dir_all(ws_path.join("x")).unwrap();
+            }
+            fs::write(ws_path.join(".gitignore"), "x\ntarget/\n").unwrap();
+            git.checkpoint_tree("ws-b1", &ws_path, "B1-ignored")
+                .unwrap();
+            junction::create(outside.path(), ws_path.join("x")).unwrap();
+
+            git.rewind_tree("ws-b1", &ws_path, &with_x).unwrap();
+
+            assert!(!outside.path().join("evil.txt").exists());
+            assert_eq!(
+                fs::read_to_string(outside.path().join("sub/keep.txt")).unwrap(),
+                "keep\n"
+            );
+            assert!(!junction::exists(ws_path.join("x")).unwrap_or(false));
+            if tree_has_a_file_at_x {
+                assert_eq!(fs::read_to_string(ws_path.join("x")).unwrap(), "a file\n");
+            } else {
+                assert!(ws_path.join("x/evil.txt").is_file());
+            }
+        }
+    }
+
+    /// The base review's B2: many junctions in an ignored folder of a new folder.
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_does_not_walk_into_ignored_folders_of_a_new_folder() {
+        let (_dir, git) = init_test_repo();
+        let root = git.repo_root();
+        let head_tree = git.head_tree_sha().unwrap();
+        let ws_path = root.join(".relay/workspaces/ws-b2");
+        git.materialize_tree("ws-b2", &ws_path, &head_tree).unwrap();
+
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("dep.js"), "dep\n").unwrap();
+        let modules = ws_path.join("web/node_modules");
+        fs::create_dir_all(&modules).unwrap();
+        for n in 0..300 {
+            junction::create(outside.path(), modules.join(format!("pkg{n}"))).unwrap();
+        }
+        fs::write(ws_path.join("web/app.js"), "app\n").unwrap();
+        junction::create(outside.path(), ws_path.join("web/linked")).unwrap();
+
+        let tree = git.checkpoint_tree("ws-b2", &ws_path, "B2").unwrap();
+        let files = git.list_tracked_files(&tree).unwrap();
+        assert_eq!(
+            files,
+            vec![".gitignore", "README.md", "src/lib.rs", "web/app.js"]
+        );
+        assert!(junction::exists(modules.join("pkg0")).unwrap());
+    }
+
+    /// A confined agent, or the gate's confined command, can write into its work tree.
+    #[test]
+    fn checkpoint_and_rewind_run_no_hook_from_the_work_tree() {
+        let (_dir, git) = init_test_repo();
+        let root = git.repo_root();
+        let head_tree = git.head_tree_sha().unwrap();
+        let config = |key: &str, value: &str| {
+            let out = Command::new("git")
+                .args(["config", key, value])
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        config("core.hooksPath", ".husky");
+        let ws_path = root.join(".relay/workspaces/ws-hook");
+        git.materialize_tree("ws-hook", &ws_path, &head_tree)
+            .unwrap();
+
+        fs::create_dir_all(ws_path.join(".husky")).unwrap();
+        let hook = "#!/bin/sh\necho ran > hook-ran.txt\n";
+        for name in ["post-index-change", "post-checkout", "pre-commit"] {
+            let path = ws_path.join(".husky").join(name);
+            fs::write(&path, hook).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        fs::write(ws_path.join("src/lib.rs"), "pub fn a() -> i32 { 3 }\n").unwrap();
+
+        git.checkpoint_tree("ws-hook", &ws_path, "SH").unwrap();
+        git.rewind_tree("ws-hook", &ws_path, &head_tree).unwrap();
+        assert!(!ws_path.join("hook-ran.txt").exists());
+        assert!(!root.join("hook-ran.txt").exists());
+    }
+
+    #[test]
+    fn checkpoint_and_rewind_run_no_filter_of_a_nested_repository() {
+        let (dir, git) = init_test_repo();
+        let head_tree = git.head_tree_sha().unwrap();
+        let ws_path = git.repo_root().join(".relay/workspaces/ws-filter");
+        git.materialize_tree("ws-filter", &ws_path, &head_tree)
+            .unwrap();
+
+        // All of this is inside what a confined agent may write.
+        let nested = ws_path.join("vendor");
+        fs::create_dir_all(&nested).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@local"])
+                .args(args)
+                .current_dir(&nested)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        run(&["init", "-q"]);
+        fs::write(nested.join("f"), "one\n").unwrap();
+        run(&["add", "f"]);
+        run(&["commit", "-qm", "s"]);
+        // The first checkpoint only puts the gitlink in the private index.
+        git.checkpoint_tree("ws-filter", &ws_path, "SF1").unwrap();
+
+        let marker = dir.path().join("filter-ran");
+        let filter = format!(
+            "echo ran > '{}'; cat",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        run(&["config", "filter.x.clean", &filter]);
+        run(&["config", "filter.x.smudge", &filter]);
+        fs::create_dir_all(nested.join(".git/info")).unwrap();
+        fs::write(nested.join(".git/info/attributes"), "* filter=x\n").unwrap();
+        // Same size, later time: Git has to read the file to know whether it changed.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(nested.join("f"), "two\n").unwrap();
+
+        git.checkpoint_tree("ws-filter", &ws_path, "SF2").unwrap();
+        assert!(!marker.exists(), "the checkpoint ran the nested filter");
+        git.rewind_tree("ws-filter", &ws_path, &head_tree).unwrap();
+        assert!(!marker.exists(), "the rewind ran the nested filter");
+    }
+
+    #[test]
+    fn a_workspace_leaves_submodules_alone_when_the_user_recurses_into_them() {
+        let (_dir, git) = init_test_repo();
+        let root = git.repo_root().to_path_buf();
+        let lib = tempdir().unwrap();
+        let run = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@local"])
+                .args(["-c", "protocol.file.allow=always"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(lib.path(), &["init", "-q"]);
+        fs::write(lib.path().join("a"), "lib\n").unwrap();
+        run(lib.path(), &["add", "a"]);
+        run(lib.path(), &["commit", "-qm", "lib"]);
+        let url = lib.path().to_string_lossy().replace('\\', "/");
+        run(&root, &["submodule", "add", "-q", &url, "vendor"]);
+        run(&root, &["commit", "-qm", "submodule"]);
+        run(&root, &["config", "submodule.recurse", "true"]);
+        let module = root.join(".git/modules/vendor");
+        let before = run(&module, &["config", "core.worktree"]);
+
+        let head_tree = git.head_tree_sha().unwrap();
+        let ws_path = root.join(".relay/workspaces/ws-sub");
+        git.materialize_tree("ws-sub", &ws_path, &head_tree)
+            .unwrap();
+
+        assert_eq!(run(&module, &["config", "core.worktree"]), before);
+        assert!(fs::read_dir(ws_path.join("vendor"))
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    /// The review's B1: `NUL` is a relative path, and a folder can have that name.
+    #[test]
+    fn work_tree_commands_look_for_hooks_at_an_absolute_path_outside_the_work_tree() {
+        let (_dir, git) = init_test_repo();
+        let hooks = no_hooks_path(&git.safe_git_dir());
+        assert!(hooks.is_absolute(), "{hooks:?}");
+        assert!(!hooks.starts_with(git.repo_root().join(".relay")));
+        // `/dev/null` exists, but nothing can be under it.
+        assert!(!hooks.is_dir());
+    }
+
+    /// The review's S3: a junction whose target is gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_dangling_junction_is_still_a_junction() {
+        let (_dir, git) = init_test_repo();
+        let root = git.repo_root();
+        let head_tree = git.head_tree_sha().unwrap();
+        let ws_path = root.join(".relay/workspaces/ws-dangling");
+        git.materialize_tree("ws-dangling", &ws_path, &head_tree)
+            .unwrap();
+
+        let outside = tempdir().unwrap();
+        let target = outside.path().join("gone");
+        fs::create_dir_all(&target).unwrap();
+        fs::remove_dir_all(ws_path.join("src")).unwrap();
+        junction::create(&target, ws_path.join("src")).unwrap();
+        fs::remove_dir(&target).unwrap();
+        assert!(is_junction(&ws_path.join("src")));
+
+        git.checkpoint_tree("ws-dangling", &ws_path, "SD").unwrap();
+        git.rewind_tree("ws-dangling", &ws_path, &head_tree)
+            .unwrap();
+        assert!(ws_path.join("src/lib.rs").is_file());
+        assert!(!is_junction(&ws_path.join("src")));
+    }
+
+    #[test]
+    fn index_ids_that_differ_only_in_replaced_characters_stay_apart() {
+        assert_eq!(sanitize_index_id("worker-1"), "worker-1");
+        assert_eq!(sanitize_index_id("a_b"), "a_b");
+        assert_ne!(sanitize_index_id("a b"), sanitize_index_id("a_b"));
+        assert_ne!(sanitize_index_id("a b"), sanitize_index_id("a/b"));
+        assert!(sanitize_index_id("a b").starts_with("a_b~"));
+        let hashed = sanitize_index_id("a b");
+        assert_ne!(sanitize_index_id(&hashed), hashed);
     }
 
     #[test]

@@ -90,15 +90,17 @@ fn truncated(nodes: Vec<StateNode>) -> Vec<StateNode> {
         .collect()
 }
 
-/// `ShadowGate::status`, but made from `nodes` instead of two more reads of the store.
+/// `DaemonState::gate_status`, but made from `nodes` instead of two more reads of the store.
 fn gate_status(state: &DaemonState, nodes: &[StateNode]) -> Result<GateStatus> {
     let select = |wanted: fn(&StateNode) -> bool| -> Vec<StateNode> {
         nodes.iter().filter(|n| wanted(n)).cloned().collect()
     };
+    let queued_nodes = select(|n| n.ready_for_gate && n.verification.is_pending_gate());
     Ok(GateStatus {
         shadow_main_tree_sha: state.git.resolve_ref(SHADOW_MAIN_REF)?,
         shadow_workspace_path: shadow_dir(&state.repo_root),
-        queued_nodes: select(|n| n.ready_for_gate && n.verification.is_pending_gate()),
+        run_error: state.gate_run_error(&queued_nodes),
+        queued_nodes,
         integrated_nodes: select(|n| n.verification.is_integrated()),
         failed_nodes: select(|n| matches!(n.verification, VerificationState::Failed(_))),
         conflict_nodes: select(|n| matches!(n.verification, VerificationState::Conflict(_))),

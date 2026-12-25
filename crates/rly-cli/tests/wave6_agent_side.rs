@@ -1,5 +1,6 @@
-//! Wave 6: what an agent has is `.relay/daemon.json`. Its hooks and MCP tools work with that
-//! alone; `rly promote` and `rly run` do not, and do not fall back to working on the store.
+//! Wave 6: what an agent has is `.relay/daemon.json` and, since Wave 7, its own token in
+//! `RLY_AGENT_TOKEN`. Its hooks and MCP tools work with those alone; `rly promote` and `rly run`
+//! do not, and do not fall back to working on the store.
 //! Owner of the code under test: `cli-tui` (`rly-cli`, `rly-mcp`).
 
 mod common;
@@ -9,18 +10,19 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use common::agent::running_agent;
 use common::daemon::Daemon;
 use common::promote::{files_of, rev, verified_repo};
 use common::{
     fast_rust_verify_cmd, git_status_porcelain, resolve_workspace_path, rly_bin, run_rly,
-    run_rly_ok, write_file_utf8, CmdOutput, TestRepo,
+    run_rly_ok, run_rly_with_stdin_and_env, write_file_utf8, CmdOutput, TestRepo,
 };
 use reqwest::StatusCode;
 use rly_core::{
-    daemon_lock_path, AgentStatus, DaemonStatusResponse, GateAutomationConfig, HookPreEditResponse,
-    LeasesResponse, RelayConfig, RuntimeAgentInfo, SemanticConfig, VerificationConfig,
-    CHANNEL_TEAM_DECISIONS, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_BUS_SEND, ROUTE_LEASES,
-    ROUTE_STATUS,
+    daemon_lock_path, AgentRole, AgentStatus, DaemonStatusResponse, GateAutomationConfig,
+    HookPreEditResponse, LeasesResponse, RelayConfig, RuntimeAgentInfo, SemanticConfig,
+    VerificationConfig, CHANNEL_TEAM_DECISIONS, ENV_AGENT_TOKEN, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN,
+    ROUTE_BUS_SEND, ROUTE_LEASES, ROUTE_STATUS,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -108,7 +110,7 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(root: &Path, agent: &str, role: &str) -> Self {
+    fn start(root: &Path, agent: &str, role: &str, token: &str) -> Self {
         let mut child = Command::new(rly_bin())
             .args([
                 "mcp",
@@ -121,6 +123,7 @@ impl Mcp {
                 role,
             ])
             .current_dir(root)
+            .env(ENV_AGENT_TOKEN, token)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -177,6 +180,7 @@ fn agent_repo() -> TestRepo {
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: true,
@@ -200,9 +204,11 @@ async fn hooks_and_mcp_tools_work(how: Without) {
     let repo = agent_repo();
     let root = &repo.root;
     let daemon = Daemon::start(root).await;
-    for name in ["worker-1", "victim"] {
-        spawn_dry_run(&daemon, name).await;
-    }
+    spawn_dry_run(&daemon, "victim").await;
+    let mocks = tempfile::tempdir().expect("mock dir");
+    let operator = &daemon.operator;
+    let own = running_agent(operator, mocks.path(), "worker-1", AgentRole::Worker, None).await;
+    let leads = running_agent(operator, mocks.path(), "lead", AgentRole::Lead, None).await;
     let decision = json!({ "channel": CHANNEL_TEAM_DECISIONS, "body": DECISION, "pinned": true });
     let posted = daemon.post(ROUTE_BUS_SEND, &decision).await;
     assert_eq!(posted.status(), StatusCode::OK);
@@ -237,7 +243,7 @@ async fn hooks_and_mcp_tools_work(how: Without) {
     );
     assert_ne!(source, changed);
     write_file_utf8(&edited, &changed);
-    run_rly_ok(
+    let post = run_rly_with_stdin_and_env(
         root,
         &[
             "hook",
@@ -249,14 +255,17 @@ async fn hooks_and_mcp_tools_work(how: Without) {
             "--file",
             edited.to_str().expect("utf-8 path"),
         ],
+        "",
+        &[(ENV_AGENT_TOKEN, own.as_str())],
     );
+    assert!(post.status.success(), "{}", post.stderr);
     let leases: LeasesResponse = as_agent(&daemon, ROUTE_LEASES).await;
     assert!(
         leases.leases.iter().any(|l| l.agent_id == "worker-1"),
         "the post-edit hook did not reach rlyd: {leases:?}"
     );
 
-    let mut worker = Mcp::start(root, "worker-1", "worker");
+    let mut worker = Mcp::start(root, "worker-1", "worker", &own);
     let checkpoint = worker.call("rly_checkpoint", json!({ "summary": "as an agent" }));
     let checkpoint: Value = serde_json::from_str(&checkpoint).expect("checkpoint result");
     let state_id = checkpoint["node"]["id"].as_str().expect("node id");
@@ -264,10 +273,10 @@ async fn hooks_and_mcp_tools_work(how: Without) {
     worker.call("rly_fork", json!({ "name": "worker-1-try" }));
     worker.call(
         "rly_bus_post",
-        json!({ "target": "#qa", "message": "posted with the agent token" }),
+        json!({ "target": "#qa", "message": "posted with its own token" }),
     );
     let read = worker.call("rly_bus_read", json!({ "channel": "#qa" }));
-    assert!(read.contains("posted with the agent token"), "{read}");
+    assert!(read.contains("posted with its own token"), "{read}");
     worker.call("rly_handoff", json!({ "summary": "context is full" }));
     let status: DaemonStatusResponse = as_agent(&daemon, ROUTE_STATUS).await;
     let handed_off = status
@@ -277,7 +286,7 @@ async fn hooks_and_mcp_tools_work(how: Without) {
         .expect("telemetry");
     assert_eq!(handed_off.handoff_count, 1, "{handed_off:?}");
 
-    let mut lead = Mcp::start(root, "lead", "lead");
+    let mut lead = Mcp::start(root, "lead", "lead", &leads);
     lead.call(
         "rly_team_control",
         json!({ "action": "pause", "target_agent_id": "victim" }),

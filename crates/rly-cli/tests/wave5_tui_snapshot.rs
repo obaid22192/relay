@@ -26,6 +26,7 @@ fn repo() -> TestRepo {
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         gate: GateAutomationConfig {
             auto_run: false,

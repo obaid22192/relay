@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 use rly_core::{
-    AgentRole, AgentStatus, ApiComputeRequest, ApiErrorBody, ApprovalKind, DaemonEvent,
+    AgentRole, AgentStatus, ApiComputeRequest, ApiErrorBody, ApprovalKind, Caller, DaemonEvent,
     EffortLevel, GovernanceMode, HandoffOutcome, HandoffTrigger, PendingApproval,
     ResolveApprovalRequest, ResolveApprovalResponse, RuntimeAgentInfo, SpawnAgentRequest,
-    TeamControlRequest, TeamControlResponse, TokenScope, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN,
-    ROUTE_APPROVALS, ROUTE_TEAM_CONTROL,
+    TeamControlRequest, TeamControlResponse, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_APPROVALS,
+    ROUTE_TEAM_CONTROL,
 };
 use rly_runtime::is_pid_alive;
 use serde::Serialize;
@@ -55,6 +55,7 @@ fn compute(cli: &str) -> ApiComputeRequest {
         next_actions: vec![],
         cli_binary_override: None,
         force: false,
+        permission_mode: None,
     }
 }
 
@@ -167,8 +168,9 @@ async fn a_lead_can_only_start_known_agent_clis() {
     assert_eq!(info.compute.cli, "my-tool");
 
     *fx.state.governance_mode.write().await = GovernanceMode::Autonomous;
-    for cli in ["claude", "claude-code", "agy", "antigravity", "AGY"] {
-        let request = spawn_by_lead(worker(&format!("on-{cli}"), cli));
+    let known = ["claude", "claude-code", "agy", "antigravity", "AGY"];
+    for (number, cli) in known.into_iter().enumerate() {
+        let request = spawn_by_lead(worker(&format!("known-{number}"), cli));
         let started: TeamControlResponse = fx.post(ROUTE_TEAM_CONTROL, &request).await;
         assert_eq!(started.status, "spawned", "{cli}");
         let request = escalate_by_lead("worker-1", compute(cli));
@@ -317,12 +319,11 @@ async fn approvals_are_listed_oldest_first() {
     // Many within one millisecond.
     for number in 0..200 {
         let request = worker(&format!("worker-{number}"), "claude");
-        let scope = TokenScope::Agent;
-        let action = DeferredApprovalAction::Spawn { request, scope };
-        let kind = ApprovalKind::WorkerSpawn;
+        let by_agent = true;
+        let action = DeferredApprovalAction::Spawn { request, by_agent };
         let approval = fx
             .state
-            .create_pending_approval(kind, "worker", number.to_string(), None, None, action)
+            .create_pending_approval(Some("lead-1"), number.to_string(), action)
             .await;
         created.push(approval);
     }
@@ -407,7 +408,7 @@ async fn an_agent_is_not_handed_off_twice_at_a_time_nor_behind_a_shutdown() {
     assert_eq!(agents[0].pid, None, "still running: {agents:?}");
 
     let late = state
-        .handoff_agent(TokenScope::Operator, "worker-1", forced_handoff())
+        .handoff_agent(&Caller::Operator, "worker-1", forced_handoff())
         .await;
     assert!(late.is_err());
     assert_eq!(mock.handoff_calls.read().await.len(), 1);
@@ -483,8 +484,8 @@ async fn a_shutdown_waits_for_an_approved_spawn_and_refuses_later_ones() {
     assert_eq!(agents.len(), 1, "{agents:?}");
     assert_eq!(agents[0].pid, None, "still running: {agents:?}");
     let approvals = state.approvals.read().await;
-    assert!(approvals[&first.id].0.resolved);
-    assert!(!approvals[&second.id].0.resolved);
+    assert!(approvals[&first.id].approval.resolved);
+    assert!(!approvals[&second.id].approval.resolved);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -581,8 +582,9 @@ fn main() {
     if env::args().nth(1).as_deref() == Some("bridge") {
         let mut daemon = TcpStream::connect(env::var("MOCK_DAEMON").expect("address")).expect("connect");
         write("bridge.pid", std::process::id().to_string());
-        let request = fs::read(dir.join("request.txt")).expect("request");
-        daemon.write_all(&request).expect("send");
+        let request = fs::read_to_string(dir.join("request.txt")).expect("request");
+        let request = request.replace("OWN_TOKEN", &env::var("RLY_AGENT_TOKEN").expect("token"));
+        daemon.write_all(request.as_bytes()).expect("send");
         let mut answer = String::new();
         let _ = daemon.read_to_string(&mut answer);
         write("answer.txt", answer);
@@ -600,10 +602,10 @@ fn main() {
 }
 "#;
 
-fn build_cli(dir: &Path) -> PathBuf {
+pub(crate) fn build_cli(dir: &Path, code: &str) -> PathBuf {
     let source = dir.join("cli.rs");
     let program = dir.join(format!("cli{}", std::env::consts::EXE_SUFFIX));
-    fs::write(&source, SELF_HANDOFF_CLI).expect("write source");
+    fs::write(&source, code).expect("write source");
     let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .args(["--edition", "2021", "-o"])
         .arg(&program)
@@ -619,13 +621,12 @@ fn build_cli(dir: &Path) -> PathBuf {
 async fn an_agent_can_hand_itself_off() {
     let scratch = TempDir::new().expect("tempdir");
     let read = |name: &str| fs::read_to_string(scratch.path().join(name)).ok();
-    let program = build_cli(scratch.path());
+    let program = build_cli(scratch.path(), SELF_HANDOFF_CLI);
     let repo = init_test_git_repo();
     let handle = start_daemon(test_config(repo.path()))
         .await
         .expect("start daemon");
     let state = handle.state();
-    // The agent token, as its MCP bridge has it.
     let lock = handle.lock_info().clone();
 
     let mut handoff = forced_handoff();
@@ -635,8 +636,7 @@ async fn an_agent_can_hand_itself_off() {
     let address = format!("{}:{}", lock.host, lock.port);
     let request = format!(
         "POST {ROUTE_AGENTS}/worker-1/handoff HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer \
-         {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        lock.token,
+         OWN_TOKEN\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     fs::write(scratch.path().join("request.txt"), request).expect("write request");
@@ -654,6 +654,7 @@ async fn an_agent_can_hand_itself_off() {
         })
         .await
         .expect("spawn");
+    let token = state.agent_token("worker-1").expect("own token");
     let mut completed = None;
     let outcome = eventually("HandoffCompleted", || {
         completed = completed.take().or_else(|| {
@@ -681,13 +682,14 @@ async fn an_agent_can_hand_itself_off() {
     assert!(!is_pid_alive(bridge), "killed with the agent it belongs to");
     assert_eq!(read("answer.txt"), None, "nobody was left to read it");
 
+    assert_eq!(state.agent_token("worker-1"), Some(token), "it keeps it");
     let agent = state.get_agent("worker-1").await.expect("agent");
     assert_ne!(agent.pid, first.pid);
     assert!(is_pid_alive(agent.pid.expect("pid")));
     let telemetry = state.telemetry.read().await["worker-1"].clone();
     assert_eq!(telemetry.status, AgentStatus::Running);
     assert_eq!((telemetry.pid, telemetry.handoff_count), (agent.pid, 1));
-    assert!(state.handoff_in_flight.read().await.is_empty());
+    assert!(state.in_start.read().await.is_empty());
     handle.shutdown().await.expect("shutdown");
     assert!(!is_pid_alive(agent.pid.expect("pid")));
 }

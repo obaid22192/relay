@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use rly_core::{find_repo_root, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT};
+use rly_core::{find_repo_root, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, ENV_AGENT_TOKEN};
 use rly_daemon::{run_daemon_forever, DaemonConfig};
 use tracing_subscriber::EnvFilter;
 
@@ -25,8 +25,14 @@ struct DaemonCli {
     foreground: bool,
 }
 
+fn main() {
+    // Set if an agent's shell started this. What `rlyd` starts must not act as that agent.
+    std::env::remove_var(ENV_AGENT_TOKEN);
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

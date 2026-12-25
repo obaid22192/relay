@@ -67,6 +67,18 @@ async fn mcp_stdio_tools_and_hook_pre_edit() {
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
 
+    // The agent the bridge speaks for. Its CLI is a mock; the bridge gets its token.
+    let mocks = tempfile::tempdir().expect("mock dir");
+    let operator = common::operator_lock(&lock);
+    let own = common::agent::running_agent(
+        &operator,
+        mocks.path(),
+        "worker-auth",
+        rly_core::AgentRole::Worker,
+        Some("ws-worker"),
+    )
+    .await;
+
     // Drive `rly mcp serve` over real stdin/stdout pipes
     let mut mcp_child = Command::new(rly_bin())
         .args([
@@ -80,6 +92,7 @@ async fn mcp_stdio_tools_and_hook_pre_edit() {
             "worker",
         ])
         .current_dir(&repo.root)
+        .env(rly_core::ENV_AGENT_TOKEN, &own)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -256,7 +269,7 @@ async fn mcp_stdio_tools_and_hook_pre_edit() {
     let alert_msg = "Soft-lease alert: src/auth.rs::verify_token is currently active in ws-other";
     let alert_resp = client
         .post(format!("{}{}", lock.base_url(), ROUTE_BUS_SEND))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&BusSendRequest {
             channel: CHANNEL_AST_ALERTS.to_string(),
             body: alert_msg.to_string(),

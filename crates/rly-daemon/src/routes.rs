@@ -9,16 +9,18 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use futures_util::{SinkExt, StreamExt};
 use rly_core::{
-    required_scope, rpc_required_scope, AlertsQuery, ApiComputeRequest, ApiErrorBody,
-    ApiHandoffRequest, BusMessagesQuery, BusSendRequest, CheckpointApiRequest,
-    CheckpointApiResponse, DaemonEvent, ForkApiRequest, HealthResponse, HookPreEditRequest,
-    JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseTouchRequest, LeasesQuery,
-    PromoteApiRequest, PromptAgentRequest, ResolveApprovalRequest, RewindApiRequest, RlyError,
-    SpawnAgentRequest, StatesQuery, TeamControlRequest, TeamUpRequest, TelemetryIngestRequest,
-    TokenScope, API_CODE_OPERATOR_REQUIRED, ROUTE_WS, RPC_AGENTS_HANDOFF, RPC_AGENTS_LIST,
-    RPC_ALERTS_LIST, RPC_BUS_MESSAGES, RPC_BUS_SEND, RPC_DASHBOARD, RPC_ERROR_OPERATOR_REQUIRED,
-    RPC_GATE_HEAL, RPC_GATE_STATUS, RPC_HOOK_PRE_EDIT, RPC_LEASES_LIST, RPC_LEASES_RELEASE,
-    RPC_LEASES_TOUCH, RPC_PROMOTE, RPC_STATES_LIST, WS_PROTOCOL,
+    required_scope, rpc_needs_own_token, rpc_required_scope, AlertsQuery, ApiComputeRequest,
+    ApiErrorBody, ApiHandoffRequest, BusMessagesQuery, BusSendRequest, Caller,
+    CheckpointApiRequest, CheckpointApiResponse, DaemonEvent, ForkApiRequest, HealthResponse,
+    HookPreEditRequest, JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseTouchRequest,
+    LeasesQuery, PromoteApiRequest, PromptAgentRequest, ResolveApprovalRequest, RewindApiRequest,
+    RlyError, SpawnAgentRequest, StatesQuery, TeamControlRequest, TeamUpRequest,
+    TelemetryIngestRequest, API_CODE_AGENT_TOKEN_REQUIRED, API_CODE_OPERATOR_REQUIRED,
+    API_CODE_OTHER_AGENT, ENV_AGENT_TOKEN, ROUTE_WS, RPC_AGENTS_HANDOFF, RPC_AGENTS_LIST,
+    RPC_ALERTS_LIST, RPC_BUS_MESSAGES, RPC_BUS_SEND, RPC_DASHBOARD, RPC_ERROR_AGENT_TOKEN_REQUIRED,
+    RPC_ERROR_OPERATOR_REQUIRED, RPC_ERROR_OTHER_AGENT, RPC_GATE_HEAL, RPC_GATE_STATUS,
+    RPC_HOOK_PRE_EDIT, RPC_LEASES_LIST, RPC_LEASES_RELEASE, RPC_LEASES_TOUCH, RPC_PROMOTE,
+    RPC_STATES_LIST, WS_PROTOCOL,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -38,8 +40,12 @@ use crate::telemetry;
 #[derive(Debug)]
 pub enum ApiError {
     Core(RlyError),
-    /// The agent token was used for something only the operator may do. Names that thing.
+    /// An agent's token was used for something only the operator may do. Names that thing.
     OperatorRequired(String),
+    /// The shared token was used for something that an agent needs its own for. Names that thing.
+    AgentTokenRequired(String),
+    /// An agent's own token was used in another agent's name, or for its workspace. The message.
+    OtherAgent(String),
 }
 
 impl From<RlyError> for ApiError {
@@ -56,6 +62,12 @@ impl fmt::Display for ApiError {
                 f,
                 "{what} needs the operator token; agents have to ask the operator for it"
             ),
+            Self::AgentTokenRequired(what) => write!(
+                f,
+                "{what} needs the agent's own token ({ENV_AGENT_TOKEN}); the one in \
+                 .relay/daemon.json only reads"
+            ),
+            Self::OtherAgent(message) => f.write_str(message),
         }
     }
 }
@@ -65,6 +77,8 @@ impl IntoResponse for ApiError {
         let (status, code) = match &self {
             Self::Core(err) => core_error_status(err),
             Self::OperatorRequired(_) => (StatusCode::FORBIDDEN, API_CODE_OPERATOR_REQUIRED),
+            Self::AgentTokenRequired(_) => (StatusCode::FORBIDDEN, API_CODE_AGENT_TOKEN_REQUIRED),
+            Self::OtherAgent(_) => (StatusCode::FORBIDDEN, API_CODE_OTHER_AGENT),
         };
         (
             status,
@@ -176,8 +190,9 @@ pub async fn list_workspaces(
 /// `GET /api/v1/status`
 pub async fn status(
     State(state): State<Arc<DaemonState>>,
+    Extension(caller): Extension<Caller>,
 ) -> ApiResult<rly_core::DaemonStatusResponse> {
-    let resp = state.status().await?;
+    let resp = state.status_for(&caller).await?;
     Ok(Json(resp))
 }
 
@@ -260,12 +275,12 @@ pub async fn prompt_agent(
 /// `POST /api/v1/agents/:id/handoff`
 pub async fn handoff_agent(
     State(state): State<Arc<DaemonState>>,
-    Extension(scope): Extension<TokenScope>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     Json(req): Json<ApiHandoffRequest>,
 ) -> ApiResult<rly_core::HandoffOutcome> {
-    auth::check_handoff(&state, scope, &id, req.force).await?;
-    let outcome = state.handoff_agent(scope, &id, req).await?;
+    auth::check_handoff(&state, &caller, &id, req.force).await?;
+    let outcome = state.handoff_agent(&caller, &id, req).await?;
     Ok(Json(outcome))
 }
 
@@ -309,10 +324,10 @@ pub async fn resolve_approval(
 /// `POST /api/v1/bus/send`
 pub async fn bus_send(
     State(state): State<Arc<DaemonState>>,
-    Extension(scope): Extension<TokenScope>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<BusSendRequest>,
 ) -> ApiResult<rly_core::AgentMessage> {
-    auth::check_bus_sender(scope, &req)?;
+    auth::check_bus_sender(&caller, &req)?;
     let msg = bus::post_message(&state, req)?;
     Ok(Json(msg))
 }
@@ -329,18 +344,21 @@ pub async fn bus_messages(
 /// `POST /api/v1/checkpoints`
 pub async fn checkpoint(
     State(state): State<Arc<DaemonState>>,
-    Extension(scope): Extension<TokenScope>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<CheckpointApiRequest>,
 ) -> ApiResult<CheckpointApiResponse> {
-    let node = state.checkpoint(auth::own_checkpoint(&state, scope, req).await)?;
+    let node = state.checkpoint(auth::own_checkpoint(&state, &caller, req).await?)?;
     Ok(Json(CheckpointApiResponse { node }))
 }
 
 /// `POST /api/v1/rewind`
 pub async fn rewind(
     State(state): State<Arc<DaemonState>>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<RewindApiRequest>,
 ) -> ApiResult<rly_core::RewindApiResponse> {
+    let what = format!("a rewind of `{}`", req.workspace);
+    auth::check_workspace(&state, &caller, &req.workspace, &what).await?;
     let resp = state.rewind(req)?;
     Ok(Json(resp))
 }
@@ -348,11 +366,11 @@ pub async fn rewind(
 /// `POST /api/v1/fork`
 pub async fn fork(
     State(state): State<Arc<DaemonState>>,
-    Extension(scope): Extension<TokenScope>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<ForkApiRequest>,
 ) -> ApiResult<rly_core::WorkspaceRecord> {
-    auth::check_fork(&state, scope, &req).await?;
-    let ws = state.fork(req)?;
+    auth::check_fork(&state, &caller, &req).await?;
+    let ws = state.fork_by(&caller, req).await?;
     Ok(Json(ws))
 }
 
@@ -382,9 +400,10 @@ pub async fn promote(
 /// `POST /api/v1/hook/pre-edit`
 pub async fn hook_pre_edit(
     State(state): State<Arc<DaemonState>>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<HookPreEditRequest>,
 ) -> ApiResult<rly_core::HookPreEditResponse> {
-    let resp = bus::pre_edit_hook(&state, req).await?;
+    let resp = bus::pre_edit_hook(&state, auth::own_pre_edit(&caller, req)).await?;
     Ok(Json(resp))
 }
 
@@ -399,11 +418,17 @@ pub async fn list_leases(
     Ok(Json(resp))
 }
 
+/// What an agent may not ask of another agent's workspace, in the words of a refusal.
+const LEASE_TOUCH: &str = "a lease refresh";
+const LEASE_RELEASE: &str = "a release of leases";
+
 /// `POST /api/v1/leases/touch`
 pub async fn touch_lease(
     State(state): State<Arc<DaemonState>>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<LeaseTouchRequest>,
 ) -> ApiResult<rly_core::LeaseTouchResponse> {
+    auth::check_workspace(&state, &caller, &req.workspace, LEASE_TOUCH).await?;
     let resp = state
         .blocking(move |state| leases::touch(state, &req))
         .await?;
@@ -413,8 +438,10 @@ pub async fn touch_lease(
 /// `POST /api/v1/leases/release`
 pub async fn release_leases(
     State(state): State<Arc<DaemonState>>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<LeaseReleaseRequest>,
 ) -> ApiResult<rly_core::LeaseReleaseResponse> {
+    auth::check_workspace(&state, &caller, &req.workspace, LEASE_RELEASE).await?;
     let resp = state
         .blocking(move |state| leases::release(state, &req))
         .await?;
@@ -440,11 +467,11 @@ pub async fn gate_heal(State(state): State<Arc<DaemonState>>) -> Json<rly_core::
 /// `POST /api/v1/team/control`
 pub async fn team_control(
     State(state): State<Arc<DaemonState>>,
-    Extension(scope): Extension<TokenScope>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<TeamControlRequest>,
 ) -> ApiResult<rly_core::TeamControlResponse> {
-    auth::check_team_control(&state, scope, &req).await?;
-    let resp = state.team_control(scope, req).await?;
+    let req = auth::own_team_control(&state, &caller, req).await?;
+    let resp = state.team_control(&caller, req).await?;
     Ok(Json(resp))
 }
 
@@ -494,24 +521,32 @@ fn rpc_error(err: ApiError) -> (i32, String) {
     let code = match &err {
         ApiError::Core(_) => -32000,
         ApiError::OperatorRequired(_) => RPC_ERROR_OPERATOR_REQUIRED,
+        ApiError::AgentTokenRequired(_) => RPC_ERROR_AGENT_TOKEN_REQUIRED,
+        ApiError::OtherAgent(_) => RPC_ERROR_OTHER_AGENT,
     };
     (code, err.to_string())
 }
 
-/// Parse `params` (omitted/null params mean `{}`) and run a synchronous service call.
-async fn rpc_blocking<P, T>(
-    state: &Arc<DaemonState>,
+/// Omitted or null params mean `{}`.
+fn rpc_params<P: DeserializeOwned>(
     method: &str,
     params: Value,
+) -> std::result::Result<P, (i32, String)> {
+    let params = if params.is_null() { json!({}) } else { params };
+    serde_json::from_value(params)
+        .map_err(|e| (-32602, format!("invalid params for {method}: {e}")))
+}
+
+/// Run a synchronous service call.
+async fn rpc_blocking<P, T>(
+    state: &Arc<DaemonState>,
+    params: P,
     call: fn(&DaemonState, &P) -> rly_core::Result<T>,
 ) -> RpcResult
 where
-    P: DeserializeOwned + Send + 'static,
+    P: Send + 'static,
     T: Serialize + Send + 'static,
 {
-    let params = if params.is_null() { json!({}) } else { params };
-    let params: P = serde_json::from_value(params)
-        .map_err(|e| (-32602, format!("invalid params for {method}: {e}")))?;
     state
         .blocking(move |state| Ok(serde_json::to_value(call(state, &params)?)?))
         .await
@@ -520,10 +555,14 @@ where
 
 fn rpc_failure(id: Value, (code, message): (i32, String)) -> Json<JsonRpcResponse> {
     let mut response = JsonRpcResponse::err(id, code, message);
-    if let Some(error) = response.error.as_mut() {
-        if code == RPC_ERROR_OPERATOR_REQUIRED {
-            error.data = Some(json!({ "code": API_CODE_OPERATOR_REQUIRED }));
-        }
+    let name = match code {
+        RPC_ERROR_OPERATOR_REQUIRED => Some(API_CODE_OPERATOR_REQUIRED),
+        RPC_ERROR_AGENT_TOKEN_REQUIRED => Some(API_CODE_AGENT_TOKEN_REQUIRED),
+        RPC_ERROR_OTHER_AGENT => Some(API_CODE_OTHER_AGENT),
+        _ => None,
+    };
+    if let (Some(error), Some(name)) = (response.error.as_mut(), name) {
+        error.data = Some(json!({ "code": name }));
     }
     Json(response)
 }
@@ -531,7 +570,7 @@ fn rpc_failure(id: Value, (code, message): (i32, String)) -> Json<JsonRpcRespons
 /// `POST /rpc` — JSON-RPC 2.0 dispatcher. Each method is checked against the caller's token.
 pub async fn rpc_dispatch(
     State(state): State<Arc<DaemonState>>,
-    Extension(scope): Extension<TokenScope>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<JsonRpcRequest>,
 ) -> Json<JsonRpcResponse> {
     if req.jsonrpc != "2.0" {
@@ -543,21 +582,25 @@ pub async fn rpc_dispatch(
     }
 
     let id = req.id.clone();
-    let required = rpc_required_scope(&req.method);
-    if let Err(refused) = auth::check_scope(scope, required, format!("`{}`", req.method)) {
+    let (required, own_token) = (
+        rpc_required_scope(&req.method),
+        rpc_needs_own_token(&req.method),
+    );
+    let what = format!("`{}`", req.method);
+    if let Err(refused) = auth::check_caller(&caller, required, own_token, what) {
         return rpc_failure(id, rpc_error(refused));
     }
-    match call_method(state, scope, req).await {
+    match call_method(state, caller, req).await {
         Ok(val) => Json(JsonRpcResponse::ok(id, val)),
         Err(error) => rpc_failure(id, error),
     }
 }
 
-/// Does what `req` asks for. `scope` opens the method; what is checked here is what the caller may
+/// Does what `req` asks for. The token opens the method; what is checked here is what the caller may
 /// not ask of it, also for the methods that are the operator's today.
 pub(crate) async fn call_method(
     state: Arc<DaemonState>,
-    scope: TokenScope,
+    caller: Caller,
     req: JsonRpcRequest,
 ) -> RpcResult {
     let method = req.method.as_str();
@@ -566,13 +609,13 @@ pub(crate) async fn call_method(
         other if !known => Err((-32601, format!("method not found: `{other}`"))),
 
         "status" => state
-            .status()
+            .status_for(&caller)
             .await
             .and_then(|v| Ok(serde_json::to_value(v)?))
             .map_err(|e| (-32000, e.to_string())),
 
         RPC_BUS_SEND => match serde_json::from_value::<BusSendRequest>(req.params) {
-            Ok(params) => match auth::check_bus_sender(scope, &params) {
+            Ok(params) => match auth::check_bus_sender(&caller, &params) {
                 Ok(()) => bus::post_message(&state, params)
                     .and_then(|v| Ok(serde_json::to_value(v)?))
                     .map_err(|e| (-32000, e.to_string())),
@@ -596,25 +639,35 @@ pub(crate) async fn call_method(
         }
 
         "checkpoint" => match serde_json::from_value::<CheckpointApiRequest>(req.params) {
-            Ok(params) => state
-                .checkpoint(auth::own_checkpoint(&state, scope, params).await)
-                .and_then(|node| Ok(serde_json::to_value(CheckpointApiResponse { node })?))
-                .map_err(|e| (-32000, e.to_string())),
+            Ok(params) => {
+                let params = auth::own_checkpoint(&state, &caller, params).await;
+                state
+                    .checkpoint(params.map_err(rpc_error)?)
+                    .and_then(|node| Ok(serde_json::to_value(CheckpointApiResponse { node })?))
+                    .map_err(|e| (-32000, e.to_string()))
+            }
             Err(e) => Err((-32602, format!("invalid params for checkpoint: {e}"))),
         },
 
         "rewind" => match serde_json::from_value::<RewindApiRequest>(req.params) {
-            Ok(params) => state
-                .rewind(params)
-                .and_then(|v| Ok(serde_json::to_value(v)?))
-                .map_err(|e| (-32000, e.to_string())),
+            Ok(params) => {
+                let what = format!("a rewind of `{}`", params.workspace);
+                auth::check_workspace(&state, &caller, &params.workspace, &what)
+                    .await
+                    .map_err(rpc_error)?;
+                state
+                    .rewind(params)
+                    .and_then(|v| Ok(serde_json::to_value(v)?))
+                    .map_err(|e| (-32000, e.to_string()))
+            }
             Err(e) => Err((-32602, format!("invalid params for rewind: {e}"))),
         },
 
         "fork" => match serde_json::from_value::<ForkApiRequest>(req.params) {
-            Ok(params) => match auth::check_fork(&state, scope, &params).await {
+            Ok(params) => match auth::check_fork(&state, &caller, &params).await {
                 Ok(()) => state
-                    .fork(params)
+                    .fork_by(&caller, params)
+                    .await
                     .and_then(|v| Ok(serde_json::to_value(v)?))
                     .map_err(|e| (-32000, e.to_string())),
                 Err(refused) => Err(rpc_error(refused)),
@@ -640,9 +693,9 @@ pub(crate) async fn call_method(
 
         RPC_AGENTS_HANDOFF => match serde_json::from_value::<RpcHandoffParams>(req.params) {
             Ok(RpcHandoffParams { agent_id, request }) => {
-                match auth::check_handoff(&state, scope, &agent_id, request.force).await {
+                match auth::check_handoff(&state, &caller, &agent_id, request.force).await {
                     Ok(()) => state
-                        .handoff_agent(scope, &agent_id, request)
+                        .handoff_agent(&caller, &agent_id, request)
                         .await
                         .and_then(|v| Ok(serde_json::to_value(v)?))
                         .map_err(|e| (-32000, e.to_string())),
@@ -671,7 +724,7 @@ pub(crate) async fn call_method(
         },
 
         RPC_HOOK_PRE_EDIT => match serde_json::from_value::<HookPreEditRequest>(req.params) {
-            Ok(params) => bus::pre_edit_hook(&state, params)
+            Ok(params) => bus::pre_edit_hook(&state, auth::own_pre_edit(&caller, params))
                 .await
                 .and_then(|v| Ok(serde_json::to_value(v)?))
                 .map_err(|e| (-32000, e.to_string())),
@@ -684,18 +737,32 @@ pub(crate) async fn call_method(
             .map_err(|e| (-32000, e.to_string())),
 
         RPC_STATES_LIST => {
-            rpc_blocking(&state, RPC_STATES_LIST, req.params, dashboard::states).await
+            rpc_blocking(&state, rpc_params(method, req.params)?, dashboard::states).await
         }
 
-        RPC_LEASES_LIST => rpc_blocking(&state, RPC_LEASES_LIST, req.params, leases::list).await,
+        RPC_LEASES_LIST => {
+            rpc_blocking(&state, rpc_params(method, req.params)?, leases::list).await
+        }
 
-        RPC_LEASES_TOUCH => rpc_blocking(&state, RPC_LEASES_TOUCH, req.params, leases::touch).await,
+        RPC_LEASES_TOUCH => {
+            let params: LeaseTouchRequest = rpc_params(method, req.params)?;
+            auth::check_workspace(&state, &caller, &params.workspace, LEASE_TOUCH)
+                .await
+                .map_err(rpc_error)?;
+            rpc_blocking(&state, params, leases::touch).await
+        }
 
         RPC_LEASES_RELEASE => {
-            rpc_blocking(&state, RPC_LEASES_RELEASE, req.params, leases::release).await
+            let params: LeaseReleaseRequest = rpc_params(method, req.params)?;
+            auth::check_workspace(&state, &caller, &params.workspace, LEASE_RELEASE)
+                .await
+                .map_err(rpc_error)?;
+            rpc_blocking(&state, params, leases::release).await
         }
 
-        RPC_ALERTS_LIST => rpc_blocking(&state, RPC_ALERTS_LIST, req.params, leases::alerts).await,
+        RPC_ALERTS_LIST => {
+            rpc_blocking(&state, rpc_params(method, req.params)?, leases::alerts).await
+        }
 
         RPC_GATE_HEAL => serde_json::to_value(selfheal::status(&state).await)
             .map_err(|e| (-32000, e.to_string())),
@@ -730,11 +797,11 @@ pub async fn ws_handler(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let token = extract_bearer_header(&headers).or_else(|| extract_ws_protocol_token(&headers));
-    let Some(scope) = auth::token_scope(&state, token) else {
+    let Some(caller) = auth::caller(&state, token).await else {
         return unauthorized_response();
     };
     let required = required_scope("GET", ROUTE_WS);
-    if let Err(refused) = auth::check_scope(scope, required, format!("GET {ROUTE_WS}")) {
+    if let Err(refused) = auth::check_caller(&caller, required, false, format!("GET {ROUTE_WS}")) {
         return refused.into_response();
     }
     // From here on, not from when the socket is ready: a client that sees the answer must not miss

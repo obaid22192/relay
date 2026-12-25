@@ -194,6 +194,8 @@ fn ephemeral_configs_for_claude_and_agy_contain_pre_and_post_hooks_and_stay_sand
         env: BTreeMap::new(),
         cli_binary_override: None,
         extra_args: Vec::new(),
+        agent_token: None,
+        operator_dir: None,
     };
 
     let agy_cfg = SpawnConfig {
@@ -217,6 +219,8 @@ fn ephemeral_configs_for_claude_and_agy_contain_pre_and_post_hooks_and_stay_sand
         env: BTreeMap::new(),
         cli_binary_override: None,
         extra_args: Vec::new(),
+        agent_token: None,
+        operator_dir: None,
     };
 
     let claude_files =
@@ -462,6 +466,8 @@ fn claude_ephemeral_hooks_use_args_vector_form_when_values_contain_spaces() {
         env: BTreeMap::new(),
         cli_binary_override: None,
         extra_args: Vec::new(),
+        agent_token: None,
+        operator_dir: None,
     };
 
     let files =

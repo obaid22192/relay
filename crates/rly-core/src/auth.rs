@@ -17,9 +17,26 @@
 //! unconfined shell can still read the operator file, or run `rly` itself. The sandbox of a
 //! confined agent (`agy`) denies [`operator_dir`] to the agent's own tools, but not to code the
 //! agent writes and Relay runs outside the sandbox (the verification command), and not to an
-//! unconfined agent it is allowed to start in autonomous mode. All agents share one agent
-//! token, so the `agent_id` an agent sends is still its own claim. `KNOWN-LIMITS.md` 6.11 has
+//! unconfined agent it is allowed to start in autonomous mode. `KNOWN-LIMITS.md` 6.11 has
 //! the full list.
+//!
+//! # One token per agent (Wave 7, `KNOWN-LIMITS.md` 6.15)
+//!
+//! The token in `.relay/daemon.json` is the **shared** token: every agent can read it, so it
+//! says nothing about who is calling. It opens only [`SHARED_ROUTES`] and
+//! [`SHARED_RPC_METHODS`], which read (the pre-edit hook aside).
+//!
+//! Everything else an agent may do needs the agent's **own** token. The daemon makes one when
+//! it starts an agent and hands it over in [`SpawnConfig::agent_token`] (the adapters put it
+//! in the environment as [`ENV_AGENT_TOKEN`]). The agent keeps it across handoffs and compute
+//! switches, which start a new process under the same name; the daemon forgets it when the
+//! agent stops, and a later agent of that name gets a new one. A request made with it is that
+//! agent's
+//! ([`Caller::Agent`]): where a request names the agent that asks, sends or owns, the name
+//! must be the caller's ([`Caller::is`]); and it may change only its own workspace. Both have
+//! the scope [`TokenScope::Agent`], so [`required_scope`] is unchanged.
+//!
+//! [`SpawnConfig::agent_token`]: crate::SpawnConfig::agent_token
 
 use std::path::PathBuf;
 
@@ -47,6 +64,69 @@ impl TokenScope {
     /// Whether a caller holding `self` may use something that needs `required`.
     pub fn allows(self, required: TokenScope) -> bool {
         self == TokenScope::Operator || required == TokenScope::Agent
+    }
+}
+
+/// Who a bearer token stands for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Caller {
+    /// The operator token.
+    Operator,
+    /// The own token of this agent.
+    Agent { agent_id: String },
+    /// The token in `.relay/daemon.json`: some agent, or a tool beside one.
+    Shared,
+}
+
+impl Caller {
+    pub fn scope(&self) -> TokenScope {
+        match self {
+            Caller::Operator => TokenScope::Operator,
+            Caller::Agent { .. } | Caller::Shared => TokenScope::Agent,
+        }
+    }
+
+    /// The agent this caller is known to be.
+    pub fn agent_id(&self) -> Option<&str> {
+        match self {
+            Caller::Agent { agent_id } => Some(agent_id),
+            Caller::Operator | Caller::Shared => None,
+        }
+    }
+
+    /// Whether the caller may act under the name `agent_id`: the operator under any, an agent
+    /// under its own, the shared token under none.
+    pub fn is(&self, agent_id: &str) -> bool {
+        match self {
+            Caller::Operator => true,
+            Caller::Agent { agent_id: own } => own == agent_id,
+            Caller::Shared => false,
+        }
+    }
+}
+
+/// The environment variable in which an agent's processes find the agent's own token. `rly`
+/// (the MCP bridge, the hooks, a command the agent types) uses it in place of the token in
+/// `.relay/daemon.json` when it is set and not empty.
+pub const ENV_AGENT_TOKEN: &str = "RLY_AGENT_TOKEN";
+
+/// An agent's own token. It is kept out of `Debug` output and is never serialized.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentToken(String);
+
+impl AgentToken {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AgentToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentToken(..)")
     }
 }
 
@@ -102,6 +182,50 @@ pub const AGENT_RPC_METHODS: &[&str] = &[
     RPC_ALERTS_LIST,
     RPC_GATE_HEAL,
 ];
+
+/// The part of [`AGENT_ROUTES`] that the shared token opens. All of them read, but for the
+/// pre-edit hook, which can record an alert in Relay's own words about a real collision; it
+/// is among them so that an edit is never held up for want of a token.
+pub const SHARED_ROUTES: &[(&str, &str)] = &[
+    ("GET", ROUTE_STATUS),
+    ("GET", ROUTE_AGENTS),
+    ("GET", ROUTE_AGENT_BY_ID),
+    ("GET", ROUTE_BUS_MESSAGES),
+    ("GET", ROUTE_GATE_STATUS),
+    ("GET", ROUTE_GATE_HEAL),
+    ("GET", ROUTE_LEASES),
+    ("GET", ROUTE_ALERTS),
+    ("POST", ROUTE_HOOK_PRE_EDIT),
+    ("POST", ROUTE_RPC),
+];
+
+/// The part of [`AGENT_RPC_METHODS`] that the shared token may call.
+pub const SHARED_RPC_METHODS: &[&str] = &[
+    RPC_BUS_MESSAGES,
+    RPC_GATE_STATUS,
+    RPC_AGENTS_LIST,
+    RPC_HOOK_PRE_EDIT,
+    RPC_LEASES_LIST,
+    RPC_ALERTS_LIST,
+    RPC_GATE_HEAL,
+];
+
+/// Whether `method path` is closed to the shared token: an agent needs its own token for it
+/// (the operator token opens it too). `false` for a route that needs the operator token
+/// anyway; ask [`required_scope`] first. `path` is read as in [`required_scope`].
+pub fn needs_own_token(method: &str, path: &str) -> bool {
+    let listed = |routes: &[(&str, &str)]| {
+        routes.iter().any(|(route_method, template)| {
+            route_method.eq_ignore_ascii_case(method) && route_matches(template, path)
+        })
+    };
+    listed(AGENT_ROUTES) && !listed(SHARED_ROUTES)
+}
+
+/// [`needs_own_token`] for a JSON-RPC method.
+pub fn rpc_needs_own_token(method: &str) -> bool {
+    AGENT_RPC_METHODS.contains(&method) && !SHARED_RPC_METHODS.contains(&method)
+}
 
 /// The scope `method path` needs. `path` may be a router template (`/api/v1/agents/:id`) or a
 /// real request path (`/api/v1/agents/worker-1`), without the query. Anything that is not in
@@ -164,6 +288,16 @@ pub const API_CODE_UNAUTHORIZED: &str = "unauthorized";
 pub const API_CODE_OPERATOR_REQUIRED: &str = "operator_token_required";
 /// JSON-RPC error number that goes with [`API_CODE_OPERATOR_REQUIRED`].
 pub const RPC_ERROR_OPERATOR_REQUIRED: i32 = -32003;
+/// `code` of a `403` body: the shared token was used where an agent needs its own
+/// ([`needs_own_token`]).
+pub const API_CODE_AGENT_TOKEN_REQUIRED: &str = "agent_token_required";
+/// JSON-RPC error number that goes with [`API_CODE_AGENT_TOKEN_REQUIRED`].
+pub const RPC_ERROR_AGENT_TOKEN_REQUIRED: i32 = -32004;
+/// `code` of a `403` body: an agent's own token was used under another agent's name, or on
+/// another agent's workspace.
+pub const API_CODE_OTHER_AGENT: &str = "other_agent";
+/// JSON-RPC error number that goes with [`API_CODE_OTHER_AGENT`].
+pub const RPC_ERROR_OTHER_AGENT: i32 = -32005;
 
 /// WebSocket subprotocol the daemon selects in its answer.
 pub const WS_PROTOCOL: &str = "rly.v1";
@@ -311,6 +445,72 @@ mod tests {
         ] {
             assert_eq!(rpc_required_scope(method), TokenScope::Operator, "{method}");
         }
+    }
+
+    #[test]
+    fn the_shared_token_only_reads() {
+        for (method, route) in SHARED_ROUTES {
+            assert!(
+                AGENT_ROUTES.contains(&(*method, *route)),
+                "{method} {route}"
+            );
+            assert!(!needs_own_token(method, route), "{method} {route}");
+        }
+        for method in SHARED_RPC_METHODS {
+            assert!(AGENT_RPC_METHODS.contains(method), "{method}");
+            assert!(!rpc_needs_own_token(method), "{method}");
+        }
+        let own = [
+            ("POST", ROUTE_BUS_SEND),
+            ("POST", ROUTE_CHECKPOINTS),
+            ("POST", ROUTE_REWIND),
+            ("POST", ROUTE_FORK),
+            ("POST", ROUTE_LEASES_TOUCH),
+            ("POST", ROUTE_LEASES_RELEASE),
+            ("POST", ROUTE_TEAM_CONTROL),
+            ("POST", "/api/v1/agents/worker-1/handoff"),
+        ];
+        for (method, path) in own {
+            assert!(needs_own_token(method, path), "{method} {path}");
+        }
+        // Every agent route is on one side or the other.
+        assert_eq!(AGENT_ROUTES.len(), SHARED_ROUTES.len() + own.len());
+        for method in [
+            RPC_BUS_SEND,
+            RPC_AGENTS_HANDOFF,
+            RPC_LEASES_TOUCH,
+            RPC_LEASES_RELEASE,
+        ] {
+            assert!(rpc_needs_own_token(method), "{method}");
+        }
+        assert_eq!(AGENT_RPC_METHODS.len(), SHARED_RPC_METHODS.len() + 4);
+        // Operator routes are not this function's business.
+        assert!(!needs_own_token("POST", ROUTE_PROMOTE));
+        assert!(!rpc_needs_own_token(RPC_PROMOTE));
+    }
+
+    #[test]
+    fn a_caller_acts_only_under_its_own_name() {
+        let worker = Caller::Agent {
+            agent_id: "worker-1".to_string(),
+        };
+        assert!(worker.is("worker-1"));
+        assert!(!worker.is("Worker-1"));
+        assert!(!worker.is("worker-2"));
+        assert_eq!(worker.agent_id(), Some("worker-1"));
+        assert_eq!(worker.scope(), TokenScope::Agent);
+        assert!(!Caller::Shared.is("worker-1"));
+        assert_eq!(Caller::Shared.scope(), TokenScope::Agent);
+        assert_eq!(Caller::Shared.agent_id(), None);
+        assert!(Caller::Operator.is("worker-1"));
+        assert_eq!(Caller::Operator.scope(), TokenScope::Operator);
+    }
+
+    #[test]
+    fn an_agent_token_does_not_show_in_debug_output() {
+        let token = AgentToken::new("abc123");
+        assert_eq!(token.expose(), "abc123");
+        assert!(!format!("{token:?}").contains("abc123"));
     }
 
     #[test]

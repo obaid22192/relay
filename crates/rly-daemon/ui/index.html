@@ -196,6 +196,7 @@ pre {
       <h3 id="queue-title">Queue</h3>
       <p id="queue-empty" class="muted">Nothing is queued. Checkpoints marked ready are verified here before they
         can be promoted.</p>
+      <p id="queue-error" class="warn lines" hidden></p>
       <ol id="queue" class="rows"></ol>
       <h3 id="rejected-title">Failed and conflicting</h3>
       <p id="rejected-empty" class="muted">None.</p>
@@ -871,6 +872,14 @@ function updateEntry(entry, node, who, what) {
   setText(entry.lastElementChild, what);
 }
 
+/** Why the queue has no verdicts. The whole error: its end can name the setting that helps. */
+function gateError(failed) {
+  const wait = Math.ceil((failed.next_attempt_at_ms - now()) / 1000);
+  const next = !failed.next_attempt_at_ms ? "no retry planned" : wait > 0 ? "retry in " + wait + " s" : "retry due";
+  return "No verdict: the last gate run ended in an error, which says nothing about the code ("
+    + failed.attempts + " in a row, " + next + "). " + failed.error.trim();
+}
+
 function renderGate() {
   const { gate } = snapshot.status;
   const run = snapshot.gate_activity;
@@ -891,6 +900,9 @@ function renderGate() {
 
   setTitle("queue-title", "Queue (" + gate.queued_nodes.length + ")");
   $("queue-empty").hidden = gate.queued_nodes.length > 0;
+  const failed = gate.run_error;
+  $("queue-error").hidden = !failed;
+  setText($("queue-error"), failed ? gateError(failed) : "");
   list("queue", gate.queued_nodes, (n) => "number " + (gate.queued_nodes.indexOf(n) + 1) + ", "
     + workspaceName(n.workspace_id), (n) => n.intent);
 

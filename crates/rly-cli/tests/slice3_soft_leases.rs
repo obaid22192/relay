@@ -134,7 +134,7 @@ export function createSession(userId: string, token: string): UserSession {
 
     let touch_resp = client
         .post(format!("{base}{ROUTE_LEASES_TOUCH}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&LeaseTouchRequest {
             workspace: "ws-auth".to_string(),
             file_path: "src/auth/session.ts".to_string(),
@@ -576,6 +576,16 @@ export function createSession(userId: string, token: string): UserSession {
         }
     })
     .to_string();
+    // The hook runs in the agent's session, with the agent's token.
+    let mocks = tempfile::tempdir().expect("mock dir");
+    let own = common::agent::running_agent(
+        &operator,
+        mocks.path(),
+        "worker-checkout",
+        rly_core::AgentRole::Worker,
+        Some("ws-checkout"),
+    )
+    .await;
     let post_out = run_rly_with_stdin_and_env(
         &repo.root,
         &[
@@ -587,7 +597,7 @@ export function createSession(userId: string, token: string): UserSession {
             "ws-checkout",
         ],
         &post_stdin,
-        &[],
+        &[(rly_core::ENV_AGENT_TOKEN, own.as_str())],
     );
     assert!(
         post_out.status.success(),
@@ -626,7 +636,7 @@ export function createSession(userId: string, token: string): UserSession {
     );
     let revert_resp: LeaseTouchResponse = client
         .post(format!("{base}{ROUTE_LEASES_TOUCH}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&LeaseTouchRequest {
             workspace: "ws-auth".to_string(),
             file_path: "src/auth/session.ts".to_string(),
@@ -646,7 +656,7 @@ export function createSession(userId: string, token: string): UserSession {
     // Explicit release endpoint
     let rel_resp: LeaseReleaseResponse = client
         .post(format!("{base}{ROUTE_LEASES_RELEASE}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&LeaseReleaseRequest {
             workspace: "ws-checkout".to_string(),
             file_path: None,
@@ -811,6 +821,7 @@ async fn soft_leases_rust_fixture_import_coupled_and_block_on_collision() {
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -831,7 +842,7 @@ pub fn verify_session(session: &UserSession) -> bool {
 
     let touch_resp = client
         .post(format!("{base}{ROUTE_LEASES_TOUCH}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&LeaseTouchRequest {
             workspace: "ws-auth".to_string(),
             file_path: "src/auth/session.rs".to_string(),

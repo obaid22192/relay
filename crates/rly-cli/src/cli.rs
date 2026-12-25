@@ -527,6 +527,21 @@ pub struct ComputeArgs {
     #[arg(long, value_name = "SUMMARY")]
     pub summary: Option<String>,
 
+    /// Permission mode for this agent; what holds without it depends on the CLI.
+    ///
+    /// When it is left out, the agent gets the `permission_mode` of its entry in the team
+    /// blueprint; without one there it keeps the mode it runs in now, if it has one.
+    ///
+    /// claude: Relay sets no mode by itself. Without one a headless `claude` agent cannot edit
+    /// files, because nobody is there to approve the edit. `accept-edits` lets it edit its
+    /// workspace. Give it when you switch an agent from `agy` to `claude`.
+    ///
+    /// agy: by default Relay confines a headless `agy` agent to its workspace. It can edit files
+    /// there without this option, and `auto` is ignored with a warning in the log of `rlyd`. See
+    /// `rly run --help`.
+    #[arg(long, value_name = "MODE", value_parser = ["accept-edits", "auto", "plan"])]
+    pub permission_mode: Option<String>,
+
     /// Bypass supervised approval gating.
     #[arg(long)]
     pub force: bool,
@@ -555,7 +570,8 @@ pub struct BusSendArgs {
     /// Message body.
     pub message: String,
 
-    /// Sender agent identifier (defaults to `operator`).
+    /// Sender agent identifier (defaults to `operator`; in an agent's session with a running
+    /// `rlyd`, to that agent, which cannot send under another name).
     #[arg(long, value_name = "AGENT")]
     pub from: Option<String>,
 
@@ -1280,6 +1296,23 @@ mod tests {
             help.contains("confines a headless `agy` agent") && help.contains(&opt_out),
             "{help}"
         );
+    }
+
+    #[test]
+    fn compute_takes_the_permission_modes_of_run() {
+        let compute = |mode: Option<&'static str>| {
+            let mut args = vec!["rly", "compute", "w", "--cli", "claude", "--model", "m"];
+            args.extend(mode.iter().flat_map(|mode| ["--permission-mode", *mode]));
+            Cli::try_parse_from(args).map(|cli| match cli.command {
+                Commands::Compute(compute) => compute.permission_mode,
+                other => panic!("unexpected command {other:?}"),
+            })
+        };
+        assert_eq!(compute(None).unwrap(), None);
+        for mode in ["accept-edits", "auto", "plan"] {
+            assert_eq!(compute(Some(mode)).unwrap().as_deref(), Some(mode));
+        }
+        assert!(compute(Some("bypassPermissions")).is_err());
     }
 
     #[test]

@@ -64,11 +64,26 @@ Run `agy usage` before putting anyone back on it. Never buy credits.
 - Never build an altered copy of a crate into the shared `target/`: cargo gives it the same file name as the real one. Use `CARGO_TARGET_DIR` in the scratch folder.
 - A `tar` copy into WSL keeps Windows file times, so cargo there can keep a stale build; `touch` the changed files.
 - A long PowerShell line pasted by the user can wrap and run in two parts; give short lines.
+- In WSL a non-login shell finds Git 2.25, which Relay refuses; put `$HOME/gitenv/bin` first on `PATH`.
+- CI after a push: `gh run list --repo obaid22192/relay --limit 1`, then
+  `gh run view <id> --repo obaid22192/relay --log-failed` (only once every job has finished; the
+  Windows job takes about ten minutes). The run uses `--no-fail-fast`, so one run lists every failure.
+- The CI runners differ from this machine: the Windows one sets `core.autocrlf=true` (the workflow
+  turns it off) and runs as an administrator (new files also list SYSTEM and Administrators); all
+  three are slow enough that a test must wait for the file watcher, never assert on it at once.
 
 ## Docs to keep current, and project rules
 
 - `README.md` (build, test, use), `KNOWN-LIMITS.md` (remove an item only when it is fixed and
   covered by a test), `PLAN-WAVE<n>.md`, and `HANDOFF-LEAD.md` for the next wave.
-- Nothing is pushed until the user says so. Commit only when the user asks.
+- The repository is public (`origin`). Push only when the user says so. Commit only when the user asks.
 - Crate DAG stays acyclic: `rly-core` → none; `rly-gate` → core; `rly-runtime` → core;
   `rly-daemon` → core, gate, runtime; `rly-mcp` → core, runtime; `rly-cli` → all.
+
+## Notes from Wave 7 (2026-12-25)
+
+- Claude Code stops background shells when memory is low, also a plain `sleep` loop. Wait in the foreground, or expect to restart the waiter. A worker's long cargo run in the background can be stopped the same way.
+- Windows Defender quarantined a test program copied out of `target\debug` (`slice3_e2e_self_heal.exe`, twice). Run tests through `cargo test` or from `target\debug`; copy only `rly.exe` and `rlyd.exe`.
+- Claude Code's shells set `NoDefaultCurrentDirectoryInExePath=1`, which hides a class of Windows bugs (a program found through the current folder). A test for such a bug must unset it.
+- The Windows Clippy run cannot show dead code that only Linux and macOS have: run Clippy in WSL before calling a wave done. Use a new clone there (`~/relay-w7qa`); `~/relay` has old uncommitted changes.
+- A full `cargo test --workspace` that has to rebuild can take the machine down when other projects are open (it restarted once).

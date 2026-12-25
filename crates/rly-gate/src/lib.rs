@@ -4,6 +4,10 @@ pub mod lease;
 mod promote;
 mod reverify;
 mod runner;
+mod sandbox;
+#[cfg(all(test, windows))]
+mod sandbox_tests;
+mod shadow_lock;
 mod workspace;
 
 #[cfg(test)]
@@ -13,19 +17,20 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use rly_core::{
     new_ulid, now_ms, shadow_dir, AgentMessage, ConflictDetail, GateCandidateResult,
-    GateRunOutcome, GateStatus, GitPlumbing, MergeTreeOutcome, PromoteCompiler, PromoteRequest,
-    PromoteResult, RelayConfig, Result, ShadowGate, StateNode, StateStore, VerificationReport,
-    VerificationRunRecord, VerificationState, SHADOW_MAIN_REF,
+    GateRunOutcome, GateSandbox, GateStatus, GitPlumbing, MergeTreeOutcome, PromoteCompiler,
+    PromoteRequest, PromoteResult, RelayConfig, Result, RlyError, ShadowGate, StateNode,
+    StateStore, VerificationReport, VerificationRunRecord, VerificationState, SHADOW_MAIN_REF,
 };
 
 pub use indexer::{TreeSitterIndexer, MAX_INDEXED_FILE_BYTES};
 pub use lease::SoftLeaseEngine;
 pub use promote::{default_promote_branch, PROMOTED_STATE_IDS_META_KEY};
+use sandbox::SandboxPlan;
 
 /// Bus channel where Shadow Gate publishes integration, conflict, and failure diagnostics.
 pub const GATE_EVENTS_CHANNEL: &str = "#gate-events";
@@ -45,9 +50,19 @@ pub struct ShadowGateEngine {
     /// Enforces `max_parallel_verifiers = 1` across queue runs, workspace materialization,
     /// and promotion.
     verifier_lock: Mutex<()>,
+    /// How long to wait for another process that is in the same section (see `shadow_lock`).
+    lock_wait: shadow_lock::LockWait,
     /// Cooperative cancellation flag checked before each candidate and throughout
     /// verification command execution.
     cancelled: Arc<AtomicBool>,
+}
+
+/// The right to use `.relay/shadow/` and move `refs/relay/shadow/main`: against other threads
+/// of this engine and against other processes.
+struct ShadowGuard<'a> {
+    // Dropped in this order: the other processes are let in before the other threads.
+    _process: shadow_lock::ShadowLock,
+    _thread: MutexGuard<'a, ()>,
 }
 
 enum CandidateOutcome {
@@ -62,12 +77,15 @@ impl ShadowGateEngine {
         git: Arc<dyn GitPlumbing>,
         config: RelayConfig,
     ) -> Self {
+        let lock_wait =
+            shadow_lock::LockWait::for_verification_timeout(config.verification.timeout_secs);
         Self {
             repo_root: repo_root.into(),
             store,
             git,
             config,
             verifier_lock: Mutex::new(()),
+            lock_wait,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -109,6 +127,24 @@ impl ShadowGateEngine {
         })
     }
 
+    /// Wait for the other users of the shadow workspace. `None` when `is_cancelled` turned
+    /// true while another process had it.
+    fn lock_shadow(&self, is_cancelled: impl Fn() -> bool) -> Result<Option<ShadowGuard<'_>>> {
+        let thread = self.verifier_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let process = shadow_lock::acquire(&self.repo_root, self.lock_wait, is_cancelled)?;
+        Ok(process.map(|process| ShadowGuard {
+            _process: process,
+            _thread: thread,
+        }))
+    }
+
+    /// [`Self::lock_shadow`] for what cannot be cancelled.
+    fn lock_shadow_to_the_end(&self) -> Result<ShadowGuard<'_>> {
+        self.lock_shadow(|| false)?.ok_or_else(|| {
+            RlyError::Runtime("the wait for the shadow workspace was cancelled".to_string())
+        })
+    }
+
     fn run_queue_inner<F>(&self, is_cancelled: F) -> Result<GateRunOutcome>
     where
         F: Fn() -> bool,
@@ -121,9 +157,9 @@ impl ShadowGateEngine {
             });
         }
 
-        let _guard = self.verifier_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_shadow(&is_cancelled)?;
 
-        if is_cancelled() {
+        if guard.is_none() || is_cancelled() {
             let shadow_main = self.git.resolve_ref(SHADOW_MAIN_REF)?.unwrap_or_default();
             return Ok(GateRunOutcome {
                 processed: Vec::new(),
@@ -253,11 +289,37 @@ impl ShadowGateEngine {
             }
         };
 
-        self.git
-            .materialize_tree(SHADOW_INDEX_ID, &shadow_path, &shadow_tree)?;
+        self.materialize_shadow(&shadow_path, &shadow_tree)?;
         workspace::apply_workspace_extras(&self.repo_root, &shadow_path, &self.config)?;
 
         Ok((shadow_path, shadow_tree))
+    }
+
+    /// Every Git write into `.relay/shadow/` goes through here: it runs as the user, in a
+    /// folder that a confined command has written into.
+    pub(crate) fn materialize_shadow(&self, shadow_path: &Path, tree_sha: &str) -> Result<()> {
+        let Err(first) = self.checkout_shadow(shadow_path, tree_sha) else {
+            return Ok(());
+        };
+        // Something the last command left may be in the way, and it would be in the way of every
+        // later run. Start from nothing, once; that costs a cold build.
+        if let Err(err) = sandbox::remove_shadow(shadow_path) {
+            eprintln!(
+                "rly: cannot remove the shadow workspace `{}`: {err}",
+                shadow_path.display()
+            );
+            return Err(first);
+        }
+        eprintln!("rly: made the shadow workspace again after: {first}");
+        self.checkout_shadow(shadow_path, tree_sha)
+    }
+
+    fn checkout_shadow(&self, shadow_path: &Path, tree_sha: &str) -> Result<()> {
+        if sandbox::mode_of(&self.config) == GateSandbox::Auto {
+            sandbox::defuse(shadow_path)?;
+        }
+        self.git
+            .materialize_tree(SHADOW_INDEX_ID, shadow_path, tree_sha)
     }
 
     /// Compute the exact 3-way merge base for `candidate`:
@@ -360,12 +422,8 @@ impl ShadowGateEngine {
     where
         F: Fn() -> bool,
     {
-        let restore = || {
-            self.git
-                .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main)
-        };
-        self.git
-            .materialize_tree(SHADOW_INDEX_ID, shadow_path, tree_sha)?;
+        let restore = || self.materialize_shadow(shadow_path, shadow_main);
+        self.materialize_shadow(shadow_path, tree_sha)?;
         if let Err(err) =
             workspace::apply_workspace_extras(&self.repo_root, shadow_path, &self.config)
         {
@@ -378,11 +436,12 @@ impl ShadowGateEngine {
             return Ok(None);
         }
 
-        let exec = match runner::run_verification_command(
+        let exec = match runner::run_in_sandbox(
             shadow_path,
             &self.config.verification.command,
             self.config.verification.timeout_secs,
             &self.config.workspace.shared_cache_env,
+            &SandboxPlan::for_gate(&self.repo_root, sandbox::mode_of(&self.config)),
             is_cancelled,
         ) {
             Ok(res) => res,
@@ -565,8 +624,7 @@ impl ShadowGateEngine {
 
                     // Restore `.relay/shadow/` back to the last green `shadow_main` tree,
                     // leaving `refs/relay/shadow/main` untouched.
-                    self.git
-                        .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main)?;
+                    self.materialize_shadow(shadow_path, shadow_main)?;
 
                     Ok(CandidateOutcome::Processed(Box::new(GateCandidateResult {
                         state_node_id: candidate.id,
@@ -584,7 +642,7 @@ impl ShadowGateEngine {
 
 impl ShadowGate for ShadowGateEngine {
     fn ensure_shadow_workspace(&self) -> Result<PathBuf> {
-        let _guard = self.verifier_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_shadow_to_the_end()?;
         let (shadow_path, _shadow_tree) = self.ensure_shadow_workspace_inner()?;
         Ok(shadow_path)
     }
@@ -619,6 +677,7 @@ impl ShadowGate for ShadowGateEngine {
             integrated_nodes,
             failed_nodes,
             conflict_nodes,
+            run_error: None,
         })
     }
 
@@ -629,7 +688,7 @@ impl ShadowGate for ShadowGateEngine {
 
 impl PromoteCompiler for ShadowGateEngine {
     fn promote(&self, req: &PromoteRequest) -> Result<PromoteResult> {
-        let _guard = self.verifier_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_shadow_to_the_end()?;
         promote::execute_promote(self.store.as_ref(), self.git.as_ref(), &self.config, req)
     }
 }

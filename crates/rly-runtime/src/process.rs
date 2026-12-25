@@ -10,7 +10,7 @@ use windows as platform;
 
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 
-use rly_core::{CommandSpec, Result, RlyError};
+use rly_core::{CommandSpec, Result, RlyError, ENV_AGENT_TOKEN};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 
 /// Cross-platform OS handle ensuring all spawned descendant processes are terminated together
@@ -100,6 +100,8 @@ impl ManagedChild {
         if !spec.cwd.as_os_str().is_empty() {
             cmd.current_dir(&spec.cwd);
         }
+        // A daemon started from an agent's shell has that agent's token: not for its children.
+        cmd.env_remove(ENV_AGENT_TOKEN);
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -240,6 +242,90 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
+
+    /// Set for the process that `no_child_inherits_an_agent_token` starts.
+    const PROBE_DIR: &str = "RLY_TEST_TOKEN_PROBE_DIR";
+
+    /// Not a test of its own: a process that has an agent token in its environment, as a daemon
+    /// started from an agent's shell has, and starts children of both kinds.
+    #[test]
+    #[ignore = "run by no_child_inherits_an_agent_token"]
+    fn starts_children_with_an_inherited_token() {
+        let Some(dir) = std::env::var_os(PROBE_DIR) else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        for own in [None, Some("own-token-7")] {
+            for kind in ["pipes", "pty"] {
+                let name = format!("{kind}-{}", own.unwrap_or("none"));
+                let dump = format!("env > {name}.tmp && mv {name}.tmp {name}");
+                #[cfg(windows)]
+                let dump = dump.replace("env >", "set >").replace("&& mv", "&& ren");
+                let (program, flag) = if cfg!(windows) {
+                    ("cmd.exe", "/C")
+                } else {
+                    ("/bin/sh", "-c")
+                };
+                let spec = CommandSpec {
+                    program: program.to_string(),
+                    args: vec![flag.to_string(), dump],
+                    cwd: dir.clone(),
+                    env: own
+                        .map(|token| (ENV_AGENT_TOKEN.to_string(), token.to_string()))
+                        .into_iter()
+                        .collect(),
+                };
+                // Kept alive until the file is there: dropping either one kills the child.
+                let wait = || {
+                    let started = Instant::now();
+                    while !dir.join(&name).exists() {
+                        assert!(started.elapsed() < Duration::from_secs(30), "{name}");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                };
+                if kind == "pipes" {
+                    let _child = ManagedChild::spawn(&spec).unwrap();
+                    wait();
+                } else {
+                    let _session = crate::PtySession::spawn(&spec, 80, 24).unwrap();
+                    wait();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_child_inherits_an_agent_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::tests::starts_children_with_an_inherited_token",
+                "--ignored",
+            ])
+            .env(PROBE_DIR, dir.path())
+            .env(ENV_AGENT_TOKEN, "token-of-another-agent")
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        for kind in ["pipes", "pty"] {
+            let env = |own: &str| {
+                let text = std::fs::read(dir.path().join(format!("{kind}-{own}"))).unwrap();
+                let text = String::from_utf8_lossy(&text).into_owned();
+                // The environment was inherited, all but the token.
+                assert!(text.contains(PROBE_DIR), "{kind}: {text}");
+                assert!(!text.contains("token-of-another-agent"), "{kind}: {text}");
+                text
+            };
+            assert!(!env("none").contains(ENV_AGENT_TOKEN), "{kind}");
+            assert!(
+                env("own-token-7").contains(&format!("{ENV_AGENT_TOKEN}=own-token-7")),
+                "{kind}"
+            );
+        }
+    }
 
     #[test]
     fn is_pid_alive_reports_current_process_and_rejects_zero() {

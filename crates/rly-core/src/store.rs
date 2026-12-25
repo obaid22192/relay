@@ -490,9 +490,34 @@ const STATE_NODE_SELECT_COLS: &str = "\
     id, git_tree_sha, parents_json, workspace_id, agent_id, role, compute_json, \
     timestamp_ms, intent, handoff_id, ready_for_gate, touched_symbols_json, verification_json";
 
+/// What a workspace name comes to as a folder name on Windows and macOS: letters without
+/// case, and no dots or spaces at the end. Two names with one key are one folder there
+/// (`KNOWN-LIMITS.md` 6.17), so the store treats them as one name everywhere.
+pub fn workspace_name_key(name: &str) -> String {
+    name.trim_end_matches(['.', ' ']).to_lowercase()
+}
+
+/// The stored workspace name with the key of `name`, if there is one.
+fn same_folder_name(conn: &Connection, name: &str) -> Result<Option<String>> {
+    let key = workspace_name_key(name);
+    let mut stmt = conn.prepare("SELECT name FROM workspaces ORDER BY name = ?1 DESC")?;
+    let names = stmt.query_map(params![name], |row| row.get::<_, String>(0))?;
+    for stored in names {
+        let stored = stored?;
+        if workspace_name_key(&stored) == key {
+            return Ok(Some(stored));
+        }
+    }
+    Ok(None)
+}
+
 impl StateStore for SqliteStateStore {
     fn insert_workspace(&self, ws: &WorkspaceRecord) -> Result<()> {
         let conn = self.lock_conn()?;
+        // `Worker-1` and `worker-1` are one folder on Windows and macOS (6.17).
+        if let Some(taken) = same_folder_name(&conn, &ws.name)? {
+            return Err(RlyError::WorkspaceAlreadyExists(taken));
+        }
         let compute_json = serde_json::to_string(&ws.compute)?;
         let res = conn.execute(
             "INSERT INTO workspaces ( \
@@ -542,6 +567,22 @@ impl StateStore for SqliteStateStore {
                 row_to_workspace,
             )
             .optional()?;
+        // No such id or name as written: the name that is the same folder, if there is one.
+        let row = match row {
+            Some(row) => Some(row),
+            None => match same_folder_name(&conn, id_or_name)? {
+                Some(name) => conn
+                    .query_row(
+                        "SELECT id, name, path, agent_id, role, compute_json, base_tree_sha, \
+                                head_state_id, port_offset, driver_kind, status, created_at_ms \
+                         FROM workspaces WHERE name = ?1 LIMIT 1",
+                        params![name],
+                        row_to_workspace,
+                    )
+                    .optional()?,
+                None => None,
+            },
+        };
         match row {
             Some(parsed) => Ok(Some(parsed?)),
             None => Ok(None),
@@ -1290,6 +1331,31 @@ mod tests {
             store2.get_meta("schema_version").unwrap().as_deref(),
             Some("4")
         );
+    }
+
+    #[test]
+    fn workspace_names_that_differ_only_in_case_are_one_name() {
+        let store = SqliteStateStore::open_in_memory().unwrap();
+        store
+            .insert_workspace(&sample_workspace("ws_01", "Worker-1", 100, 1000))
+            .unwrap();
+        let dup = store.insert_workspace(&sample_workspace("ws_02", "worker-1", 200, 2000));
+        assert!(matches!(dup, Err(RlyError::WorkspaceAlreadyExists(name)) if name == "Worker-1"));
+        assert_eq!(
+            store.get_workspace("WORKER-1").unwrap().unwrap().id,
+            "ws_01"
+        );
+        // An id is matched as written.
+        assert!(store.get_workspace("WS_01").unwrap().is_none());
+        // Windows drops dots and spaces at the end of a folder name, and case is not only ASCII.
+        let dot = store.insert_workspace(&sample_workspace("ws_03", "worker-1.", 300, 3000));
+        assert!(matches!(dot, Err(RlyError::WorkspaceAlreadyExists(_))));
+        store
+            .insert_workspace(&sample_workspace("ws_04", "w\u{f6}rker", 400, 4000))
+            .unwrap();
+        let upper = store.insert_workspace(&sample_workspace("ws_05", "W\u{d6}RKER", 500, 5000));
+        assert!(matches!(upper, Err(RlyError::WorkspaceAlreadyExists(_))));
+        assert_eq!(workspace_name_key("Worker-1. ."), "worker-1");
     }
 
     #[test]

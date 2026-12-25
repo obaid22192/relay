@@ -6,17 +6,29 @@ mod parse;
 mod permission;
 mod pty;
 
-use rly_core::AgentAdapter;
+use std::collections::BTreeMap;
+
+use rly_core::{AgentAdapter, SpawnConfig, ENV_AGENT_TOKEN};
 
 pub(crate) use agy::{agy_system_prompt, fold_system_prompt};
 
-pub use agy::{AntigravityAdapter, AGY_CONFINE_ENV};
+pub use agy::{confinement_of, AntigravityAdapter, AGY_CONFINE_ENV};
 pub use claude::ClaudeAdapter;
 pub(crate) use decoder::StreamDecoder;
 pub use ephemeral::{materialize_ephemeral_configs, EphemeralConfigFiles};
-pub(crate) use permission::carry_extra_args;
-pub use permission::permission_mode_args;
+pub use permission::{carry_extra_args, permission_mode_args};
 pub use pty::{GenericPtyAdapter, PtySession};
+
+/// Put the agent's own daemon token in the environment of its CLI process, which hands it on to
+/// what the CLI starts. It replaces whatever the caller's `env` says: the token is the daemon's.
+/// Without one there is none; what the process would inherit is removed where it is started
+/// (`ManagedChild`, `PtySession`).
+fn add_agent_token(env: &mut BTreeMap<String, String>, config: &SpawnConfig) {
+    match &config.agent_token {
+        Some(token) => env.insert(ENV_AGENT_TOKEN.to_string(), token.expose().to_string()),
+        None => env.remove(ENV_AGENT_TOKEN),
+    };
+}
 
 pub fn adapter_for_cli(cli: &str) -> Box<dyn AgentAdapter> {
     match cli.trim().to_ascii_lowercase().as_str() {
@@ -32,7 +44,8 @@ mod tests {
     use std::path::PathBuf;
 
     use rly_core::{
-        AdapterMode, AgentRole, CommandSpec, ComputeProfile, EffortLevel, SpawnConfig, StreamEvent,
+        AdapterMode, AgentRole, AgentToken, CommandSpec, ComputeProfile, EffortLevel, SpawnConfig,
+        StreamEvent, ENV_AGENT_TOKEN,
     };
     use serde_json::json;
     use tempfile::tempdir;
@@ -65,6 +78,32 @@ mod tests {
             env: BTreeMap::new(),
             cli_binary_override: None,
             extra_args: vec!["--extra-flag".to_string()],
+            agent_token: None,
+            operator_dir: None,
+        }
+    }
+
+    #[test]
+    fn every_adapter_gives_the_cli_the_agents_own_token() {
+        for cli in ["claude", "agy", "custom-cli"] {
+            let adapter = adapter_for_cli(cli);
+            let mut cfg = sample_spawn_config(cli, "default", EffortLevel::Medium);
+            let env = adapter.build_command(&cfg).expect("build").env;
+            assert!(!env.contains_key(ENV_AGENT_TOKEN), "{cli}: {env:?}");
+
+            // One that came along in the request is not the agent's, and the daemon's wins.
+            cfg.env
+                .insert(ENV_AGENT_TOKEN.to_string(), "stale".to_string());
+            let env = adapter.build_command(&cfg).expect("build").env;
+            assert!(!env.contains_key(ENV_AGENT_TOKEN), "{cli}: {env:?}");
+            cfg.agent_token = Some(AgentToken::new("own-token-1"));
+            let spec = adapter.build_command(&cfg).expect("build");
+            assert_eq!(spec.env[ENV_AGENT_TOKEN], "own-token-1", "{cli}");
+            assert!(
+                !spec.args.iter().any(|arg| arg.contains("own-token-1")),
+                "{cli}: {:?}",
+                spec.args
+            );
         }
     }
 

@@ -39,6 +39,7 @@ struct Fixture {
 impl Fixture {
     fn new(auto_run: bool) -> Self {
         let signals = tempfile::tempdir().expect("signal dir");
+        common::open_to_the_gate(signals.path());
         let entered = signals.path().join("entered");
         let release = signals.path().join("release");
         let command = if cfg!(windows) {
@@ -51,6 +52,7 @@ impl Fixture {
                 command: command.to_string(),
                 timeout_secs: 90,
                 max_parallel_verifiers: 1,
+                sandbox: Default::default(),
             },
             semantic: SemanticConfig {
                 enabled: true,

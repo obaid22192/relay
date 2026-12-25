@@ -1,23 +1,26 @@
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rly_core::{
     default_workspace_driver, list_team_blueprints, load_team_blueprint, new_ulid, now_ms,
     workspaces_dir, AdapterMode, AgentRole, AgentStatus, AgentTelemetry, ApiComputeRequest,
-    ApiHandoffRequest, ApprovalKind, CheckpointApiRequest, ComputeProfile, ContextPolicy,
-    DaemonEvent, DaemonLockInfo, DaemonStatusResponse, EffortLevel, ForkApiRequest, GateActivity,
-    GateRunOutcome, GateStatus, GitPlumbing, GovernanceMode, HandoffOutcome, HandoffRequest,
-    HandoffTrigger, PendingApproval, PromoteApiRequest, PromoteCompiler, PromoteRequest,
-    PromoteResult, RelayConfig, ResolveApprovalResponse, Result, RewindApiRequest,
-    RewindApiResponse, RlyError, RuntimeAgentInfo, SelfHealStatus, ShadowGate, SpawnAgentRequest,
-    SpawnConfig, StateNode, StateStore, StreamEvent, TeamAgentSpec, TeamBlueprint,
-    TeamControlRequest, TeamControlResponse, TeamUpRequest, TeamUpResponse, TokenScope,
+    ApiHandoffRequest, ApprovalKind, Caller, CheckpointApiRequest, ComputeProfile, Confinement,
+    ContextPolicy, DaemonEvent, DaemonLockInfo, DaemonStatusResponse, EffortLevel, ForkApiRequest,
+    GateActivity, GateRunError, GateRunOutcome, GateStatus, GitPlumbing, GovernanceMode,
+    HandoffOutcome, HandoffRequest, HandoffTrigger, PendingApproval, PromoteApiRequest,
+    PromoteCompiler, PromoteRequest, PromoteResult, RelayConfig, ResolveApprovalResponse, Result,
+    RewindApiRequest, RewindApiResponse, RlyError, RuntimeAgentInfo, SelfHealStatus, ShadowGate,
+    SpawnAgentRequest, SpawnConfig, StateNode, StateStore, StreamEvent, TeamAgentSpec,
+    TeamBlueprint, TeamControlRequest, TeamControlResponse, TeamUpRequest, TeamUpResponse,
     VerificationState, WorkspaceRecord, WorkspaceStatus, NODES_REF_PREFIX,
 };
 use rly_gate::{ShadowGateEngine, SoftLeaseEngine};
-use rly_runtime::{permission_mode_args, RuntimeManager};
+use rly_runtime::{
+    carry_extra_args, confinement_of, is_pid_alive, permission_mode_args, RuntimeManager, Successor,
+};
 use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
 use tracing::warn;
 
@@ -26,31 +29,129 @@ use crate::bus;
 use crate::leases::{lock, LeaseTracker};
 use crate::selfheal::{self, OpenPrompt};
 use crate::telemetry::{self, SessionWindow, TelemetryMap};
+use crate::tokens::AgentTokens;
 
 /// Deferred action attached to a `PendingApproval` so resolving with `approve = true`
-/// executes the exact pending handoff, compute escalation, or worker spawn.
+/// executes the exact pending handoff, compute escalation, worker spawn, or fork.
 #[derive(Debug, Clone)]
 pub enum DeferredApprovalAction {
     Handoff {
         request: HandoffRequest,
-        cli_binary_override: Option<PathBuf>,
-        dry_run: bool,
+        respawn: Respawn,
     },
     Spawn {
         request: SpawnAgentRequest,
-        /// Of the token it was asked with.
-        scope: TokenScope,
+        /// Whether an agent asked for it, not the operator.
+        by_agent: bool,
     },
+    Fork {
+        request: ForkApiRequest,
+    },
+}
+
+impl DeferredApprovalAction {
+    /// The approval that asks for this action.
+    fn approval(&self, reason: String) -> PendingApproval {
+        let (kind, agent_id, requested_compute, trigger) = match self {
+            Self::Handoff { request, .. } => (
+                match request.target_compute {
+                    Some(_) => ApprovalKind::ComputeEscalation,
+                    None => ApprovalKind::ContextHandoff,
+                },
+                &request.agent_id,
+                request.target_compute.clone(),
+                Some(request.trigger),
+            ),
+            Self::Spawn { request, .. } => (
+                ApprovalKind::WorkerSpawn,
+                &request.name,
+                Some(approvals::spawn_compute(request)),
+                None,
+            ),
+            Self::Fork { request } => (
+                ApprovalKind::WorkerSpawn,
+                &request.new_name,
+                request.compute.clone(),
+                None,
+            ),
+        };
+        PendingApproval {
+            id: new_ulid(),
+            kind,
+            agent_id: agent_id.clone(),
+            reason,
+            requested_compute,
+            trigger,
+            created_at_ms: now_ms(),
+            resolved: false,
+            approved: None,
+        }
+    }
+}
+
+/// An approval, and what it is about.
+#[derive(Debug)]
+pub struct ApprovalEntry {
+    pub approval: PendingApproval,
+    /// `None` when it is resolved, and while it is being carried out.
+    pub action: Option<DeferredApprovalAction>,
+    /// The agent that asked, known by its token.
+    pub asked_by: Option<String>,
+}
+
+/// How a handoff starts the agent's new process.
+#[derive(Debug, Clone, Default)]
+pub struct Respawn {
+    pub cli_binary_override: Option<PathBuf>,
+    /// `None`: those of the running process.
+    pub extra_args: Option<Vec<String>>,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct AgentPolicyRecord {
     pub context_policy: Option<ContextPolicy>,
     pub pinned_objective: String,
+    /// This and the next two are what the running process was started with. A handoff carries them
+    /// over.
     pub cli_binary_override: Option<PathBuf>,
-    /// What the agent was started with. A handoff carries it over.
     pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// Of the agent's blueprint entry.
+    pub permission_mode: Option<String>,
     pub dry_run: bool,
+}
+
+impl AgentPolicyRecord {
+    pub fn respawn(&self) -> Respawn {
+        Respawn {
+            cli_binary_override: self.cli_binary_override.clone(),
+            extra_args: None,
+            dry_run: self.dry_run,
+        }
+    }
+
+    /// `extra_args` for a process on `cli` in the place of the one on `from` that this is about. Its
+    /// permission mode is `asked`, else that of the blueprint, else that of the running process. The
+    /// latter two are dropped if `cli` does not know them, which gives fewer permissions, not more.
+    pub(crate) fn args_on(
+        &self,
+        from: &str,
+        cli: &str,
+        asked: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let mode = match (asked, &self.permission_mode) {
+            (Some(asked), _) => Some(permission_mode_args(cli, asked)?),
+            (None, Some(mode)) => permission_mode_args(cli, mode).ok(),
+            (None, None) => None,
+        };
+        let mut args = carry_extra_args(&self.extra_args, from, cli);
+        if let Some(mode) = mode {
+            remove_option(&mut args, &mode[0]);
+            args.extend(mode);
+        }
+        Ok(args)
+    }
 }
 
 impl Default for AgentPolicyRecord {
@@ -60,6 +161,8 @@ impl Default for AgentPolicyRecord {
             pinned_objective: "Continue current workspace task".to_string(),
             cli_binary_override: None,
             extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            permission_mode: None,
             dry_run: false,
         }
     }
@@ -138,18 +241,13 @@ impl RuntimeBackend {
     pub async fn execute_handoff(
         &self,
         req: HandoffRequest,
-        cli_binary_override: Option<PathBuf>,
+        successor: Successor,
         dry_run: bool,
     ) -> Result<HandoffOutcome> {
         match self {
-            RuntimeBackend::Real(mgr) => {
-                mgr.execute_handoff(req, cli_binary_override, dry_run).await
-            }
+            RuntimeBackend::Real(mgr) => mgr.execute_handoff_as(req, successor, dry_run).await,
             #[cfg(test)]
-            RuntimeBackend::Mock(mock) => {
-                mock.execute_handoff(req, cli_binary_override, dry_run)
-                    .await
-            }
+            RuntimeBackend::Mock(mock) => mock.execute_handoff(req, successor).await,
         }
     }
 }
@@ -168,7 +266,7 @@ impl Drop for RunningGate<'_> {
 /// Shared daemon state owned by `rlyd` across HTTP, JSON-RPC, WebSocket, and background tasks.
 pub struct DaemonState {
     pub repo_root: PathBuf,
-    /// As in `.relay/daemon.json`: with the agent token.
+    /// As in `.relay/daemon.json`: with the shared token.
     pub lock_info: DaemonLockInfo,
     /// As in the operator file: with the operator token.
     pub operator_lock: DaemonLockInfo,
@@ -188,10 +286,11 @@ pub struct DaemonState {
     /// at the end of a turn, so that a new process would be measured by the default until then.
     pub reported_windows: std::sync::Mutex<BTreeMap<(String, String), u64>>,
     pub agent_policies: RwLock<BTreeMap<String, AgentPolicyRecord>>,
-    /// An unresolved approval without an action is being carried out right now.
-    pub approvals: RwLock<BTreeMap<String, (PendingApproval, Option<DeferredApprovalAction>)>>,
-    /// Agents that are being handed off. An agent is never handed off twice at the same time.
-    pub handoff_in_flight: RwLock<HashSet<String>>,
+    pub approvals: RwLock<BTreeMap<String, ApprovalEntry>>,
+    /// Agents that are being started or handed off. See `starting`.
+    pub in_start: RwLock<HashSet<String>>,
+    /// The agents' own tokens. Each is known while its agent is in `in_start` or running.
+    pub(crate) tokens: AgentTokens,
     pub soft_leases: Arc<SoftLeaseEngine>,
     pub lease_tracker: LeaseTracker,
     /// Requests an automatic Shadow Gate run (see `selfheal::spawn_gate_worker`).
@@ -199,6 +298,8 @@ pub struct DaemonState {
     /// Held for a whole gate run including its post-processing.
     pub gate_run_lock: Mutex<()>,
     gate_activity: std::sync::Mutex<GateActivity>,
+    /// Of the last gate run, if it ended in an error.
+    gate_error: std::sync::Mutex<Option<GateRunError>>,
     /// Closed-loop self-heal state keyed by workspace id. Change it through `selfheal` only, which
     /// also writes it to the store (same for `open_prompts`).
     pub self_heal: RwLock<BTreeMap<String, SelfHealStatus>>,
@@ -241,12 +342,14 @@ impl DaemonState {
             reported_windows: std::sync::Mutex::new(BTreeMap::new()),
             agent_policies: RwLock::new(BTreeMap::new()),
             approvals: RwLock::new(BTreeMap::new()),
-            handoff_in_flight: RwLock::new(HashSet::new()),
+            in_start: RwLock::new(HashSet::new()),
+            tokens: AgentTokens::default(),
             soft_leases,
             lease_tracker: LeaseTracker::default(),
             gate_trigger: Notify::new(),
             gate_run_lock: Mutex::new(()),
             gate_activity: std::sync::Mutex::new(GateActivity::default()),
+            gate_error: std::sync::Mutex::new(None),
             self_heal: RwLock::new(BTreeMap::new()),
             open_prompts: RwLock::new(BTreeMap::new()),
             checkpoint_lock: std::sync::Mutex::new(()),
@@ -282,15 +385,59 @@ impl DaemonState {
         *self.shutdown_tx.borrow()
     }
 
-    /// Whether a handoff or an approved action, which go on without their client, is running.
+    /// Whether a start, a handoff or an approved action, which go on without their client, is running.
     pub async fn is_starting_agents(&self) -> bool {
-        !self.handoff_in_flight.read().await.is_empty()
+        !self.in_start.read().await.is_empty()
             || self
                 .approvals
                 .read()
                 .await
                 .values()
-                .any(|(approval, action)| !approval.resolved && action.is_none())
+                .any(|entry| !entry.approval.resolved && entry.action.is_none())
+    }
+
+    /// See `DaemonHandle::agent_token`.
+    pub fn agent_token(&self, agent_id: &str) -> Option<String> {
+        let token = self.tokens.get(agent_id)?;
+        Some(token.expose().to_string())
+    }
+
+    /// The folder of the operator file, which agents are kept out of.
+    fn operator_dir(&self) -> Option<PathBuf> {
+        let file = self.lock_info.operator_lock.as_deref()?;
+        file.parent().map(Path::to_path_buf)
+    }
+
+    /// Run `work`, which gives `agent_id` a new process, as the only one that does so. `None` when
+    /// something else is at it. Call it in a task that is not dropped with a request.
+    async fn starting<T: Send + 'static>(
+        &self,
+        agent_id: &str,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Option<Result<T>> {
+        if !self.in_start.write().await.insert(agent_id.to_string()) {
+            return None;
+        }
+        // Checked after the insert: from then on, a shutdown waits for this.
+        let result = if self.is_shutting_down() {
+            Err(RlyError::Daemon("rlyd is shutting down".to_string()))
+        } else {
+            // A task of its own, so that this one can still tidy up after a panic in it.
+            detached("start", work).await
+        };
+        self.in_start.write().await.remove(agent_id);
+        self.forget_if_ended(agent_id).await;
+        Some(result)
+    }
+
+    /// Forget the token of an agent that has no process any more and is not getting one. A later
+    /// agent of that name gets a new one.
+    pub(crate) async fn forget_if_ended(&self, agent_id: &str) {
+        // Held to the end: a start that begins only then issues its token after this.
+        let in_start = self.in_start.read().await;
+        if !in_start.contains(agent_id) && !self.is_agent_running(agent_id).await {
+            self.tokens.forget(agent_id);
+        }
     }
 
     pub fn gate_activity(&self) -> GateActivity {
@@ -314,9 +461,74 @@ impl DaemonState {
         }
     }
 
+    /// A gate run ended in `err` instead of verdicts: whatever is queued stays so.
+    pub(crate) fn gate_run_failed(&self, err: &RlyError) {
+        // Not an error of the gate, and the next daemon starts with the queue.
+        if self.is_shutting_down() {
+            return;
+        }
+        let queue = self.store.list_ready_queue().unwrap_or_default();
+        let failed_at_ms = now_ms();
+        let mut last = lock(&self.gate_error);
+        let next = last.as_ref().and_then(|e| e.next_attempt_at_ms);
+        *last = Some(GateRunError {
+            error: err.to_string(),
+            state_ids: queue.into_iter().map(|node| node.id).collect(),
+            attempts: last.as_ref().map_or(0, |e| e.attempts) + 1,
+            failed_at_ms,
+            // For `rly gate run` between two automatic runs.
+            next_attempt_at_ms: next.filter(|at| *at > failed_at_ms),
+        });
+    }
+
+    /// The gate worker runs the gate again after `delay`.
+    pub(crate) fn gate_retries_in(&self, delay: Duration) {
+        if let Some(error) = lock(&self.gate_error).as_mut() {
+            error.next_attempt_at_ms = Some(now_ms() + delay.as_millis() as u64);
+        }
+    }
+
+    pub(crate) fn gate_run_worked(&self) {
+        *lock(&self.gate_error) = None;
+    }
+
+    pub(crate) fn last_gate_error(&self) -> Option<GateRunError> {
+        lock(&self.gate_error).clone()
+    }
+
+    /// Why states in `queued` have no verdict, if the last gate run ended in an error. Those that
+    /// have left the queue since (`rly gate run` without this daemon) are not in it.
+    pub(crate) fn gate_run_error(&self, queued: &[StateNode]) -> Option<GateRunError> {
+        let mut error = self.last_gate_error()?;
+        if !error.state_ids.is_empty() {
+            error
+                .state_ids
+                .retain(|id| queued.iter().any(|node| node.id == *id));
+            if error.state_ids.is_empty() {
+                return None;
+            }
+        }
+        Some(error)
+    }
+
     pub async fn status(&self) -> Result<DaemonStatusResponse> {
         let gate = self.gate_status().await?;
         Ok(self.status_with(gate).await)
+    }
+
+    /// `status` as `caller` may see it: an agent sees only the approvals it asked for itself.
+    pub async fn status_for(&self, caller: &Caller) -> Result<DaemonStatusResponse> {
+        let mut status = self.status().await?;
+        if *caller != Caller::Operator {
+            let approvals = self.approvals.read().await;
+            status.pending_approvals.retain(|approval| {
+                let asked_by = approvals
+                    .get(&approval.id)
+                    .and_then(|e| e.asked_by.as_ref());
+                asked_by.is_some_and(|agent_id| caller.is(agent_id))
+            });
+        }
+        Ok(status)
     }
 
     /// `status` around gate lists that have been read already.
@@ -329,8 +541,8 @@ impl DaemonState {
             .read()
             .await
             .values()
-            .filter(|(a, _)| !a.resolved)
-            .map(|(a, _)| a.clone())
+            .filter(|entry| !entry.approval.resolved)
+            .map(|entry| entry.approval.clone())
             .collect();
         let active_team = self.active_team.read().await.clone();
         let governance_mode = *self.governance_mode.read().await;
@@ -353,7 +565,13 @@ impl DaemonState {
         list_team_blueprints(&self.repo_root)
     }
 
-    pub async fn team_up(&self, req: TeamUpRequest) -> Result<TeamUpResponse> {
+    /// Detached from the caller: half a team must not be left when it goes away.
+    pub async fn team_up(self: &Arc<Self>, req: TeamUpRequest) -> Result<TeamUpResponse> {
+        let state = Arc::clone(self);
+        detached("team up", async move { state.team_up_now(req).await }).await
+    }
+
+    async fn team_up_now(self: &Arc<Self>, req: TeamUpRequest) -> Result<TeamUpResponse> {
         let blueprint = load_team_blueprint(&self.repo_root, &req.team_name)?;
         // Before anything changes: one wrong entry must not leave half a team running.
         let permission_args = blueprint
@@ -364,7 +582,6 @@ impl DaemonState {
         *self.active_team.write().await = Some(blueprint.team.name.clone());
         *self.governance_mode.write().await = blueprint.team.mode;
 
-        let pinned_decisions_prompt = self.render_pinned_decisions_prompt()?;
         let objective = req
             .initial_objective
             .clone()
@@ -386,42 +603,25 @@ impl DaemonState {
                 model: spec.default_model.clone(),
                 effort: spec.default_effort,
             };
-            let ws = self.ensure_workspace(&spec.name, &spec.name, spec.role, &compute)?;
             let cli_override = req.cli_binary_overrides.get(&spec.cli).cloned();
-
-            self.agent_policies.write().await.insert(
-                spec.name.clone(),
-                AgentPolicyRecord {
+            let start = AgentStart {
+                agent_id: spec.name.clone(),
+                workspace: spec.name.clone(),
+                role: spec.role,
+                compute,
+                mode: AdapterMode::StructuredStream,
+                prompt: req.initial_objective.clone(),
+                policy: AgentPolicyRecord {
                     context_policy: spec.context_policy.clone(),
                     pinned_objective: objective.clone(),
-                    cli_binary_override: cli_override.clone(),
-                    extra_args: extra_args.clone(),
+                    cli_binary_override: cli_override,
+                    extra_args,
+                    env: BTreeMap::new(),
+                    permission_mode: spec.permission_mode.clone(),
                     dry_run: req.dry_run,
                 },
-            );
-
-            let spawn_cfg = SpawnConfig {
-                agent_id: spec.name.clone(),
-                workspace_id: ws.id.clone(),
-                workspace_path: ws.path.clone(),
-                role: spec.role,
-                compute: compute.clone(),
-                mode: AdapterMode::StructuredStream,
-                initial_prompt: req.initial_objective.clone(),
-                append_system_prompt: pinned_decisions_prompt.clone(),
-                mcp_config_path: None,
-                settings_path: None,
-                json_schema: None,
-                resume_session_id: None,
-                agy_mode: None,
-                env: BTreeMap::new(),
-                cli_binary_override: cli_override,
-                extra_args,
             };
-
-            let info = self.runtime.spawn_agent(spawn_cfg, req.dry_run).await?;
-            self.register_telemetry_from_info(&info).await;
-            selfheal::deliver_missed(self, &info).await;
+            let (ws, info) = self.start_agent(start).await?;
             workspaces.push(ws);
             agents.push(info);
         }
@@ -433,7 +633,13 @@ impl DaemonState {
         })
     }
 
-    pub async fn spawn_agent(&self, req: SpawnAgentRequest) -> Result<RuntimeAgentInfo> {
+    /// Detached from the caller, whose request is dropped with its connection.
+    pub async fn spawn_agent(self: &Arc<Self>, req: SpawnAgentRequest) -> Result<RuntimeAgentInfo> {
+        let state = Arc::clone(self);
+        detached("spawn", async move { state.spawn_agent_now(req).await }).await
+    }
+
+    async fn spawn_agent_now(self: &Arc<Self>, req: SpawnAgentRequest) -> Result<RuntimeAgentInfo> {
         let agent_name = req.name.trim();
         if agent_name.is_empty() {
             return Err(RlyError::InvalidArgument(
@@ -446,52 +652,90 @@ impl DaemonState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(agent_name);
-
-        let role = req.role.unwrap_or(AgentRole::Worker);
-        let compute = approvals::spawn_compute(&req);
-
-        let ws = self.ensure_workspace(ws_name, agent_name, role, &compute)?;
-        let pinned_decisions_prompt = self.render_pinned_decisions_prompt()?;
         let objective = req
             .prompt
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("Task for agent {agent_name}"));
 
-        self.agent_policies.write().await.insert(
-            agent_name.to_string(),
-            AgentPolicyRecord {
+        let start = AgentStart {
+            agent_id: agent_name.to_string(),
+            workspace: ws_name.to_string(),
+            role: req.role.unwrap_or(AgentRole::Worker),
+            compute: approvals::spawn_compute(&req),
+            mode: req.mode,
+            prompt: req.prompt,
+            policy: AgentPolicyRecord {
                 context_policy: None,
                 pinned_objective: objective,
-                cli_binary_override: req.cli_binary_override.clone(),
-                extra_args: req.extra_args.clone(),
+                cli_binary_override: req.cli_binary_override,
+                extra_args: req.extra_args,
+                env: req.env,
+                permission_mode: None,
                 dry_run: req.dry_run,
             },
-        );
+        };
+        let (_, info) = self.start_agent(start).await?;
+        Ok(info)
+    }
 
-        let spawn_cfg = SpawnConfig {
-            agent_id: agent_name.to_string(),
+    /// Every agent is started here, and gets its own token here.
+    async fn start_agent(
+        self: &Arc<Self>,
+        start: AgentStart,
+    ) -> Result<(WorkspaceRecord, RuntimeAgentInfo)> {
+        let agent_id = start.agent_id.trim().to_string();
+        let state = Arc::clone(self);
+        let work = async move { state.start_agent_now(start).await };
+        self.starting(&agent_id, work).await.unwrap_or_else(|| {
+            Err(RlyError::InvalidArgument(format!(
+                "agent `{agent_id}` is being started or handed off already"
+            )))
+        })
+    }
+
+    async fn start_agent_now(
+        &self,
+        start: AgentStart,
+    ) -> Result<(WorkspaceRecord, RuntimeAgentInfo)> {
+        let AgentStart {
+            agent_id,
+            workspace,
+            role,
+            compute,
+            mode,
+            prompt,
+            policy,
+        } = start;
+        let ws = self.ensure_workspace(&workspace, &agent_id, role, &compute)?;
+        let config = SpawnConfig {
+            agent_id: agent_id.clone(),
             workspace_id: ws.id.clone(),
             workspace_path: ws.path.clone(),
             role,
             compute,
-            mode: req.mode,
-            initial_prompt: req.prompt.clone(),
-            append_system_prompt: pinned_decisions_prompt,
+            mode,
+            initial_prompt: prompt,
+            append_system_prompt: self.render_pinned_decisions_prompt()?,
             mcp_config_path: None,
             settings_path: None,
             json_schema: None,
             resume_session_id: None,
             agy_mode: None,
-            env: req.env.clone(),
-            cli_binary_override: req.cli_binary_override.clone(),
-            extra_args: req.extra_args.clone(),
+            env: policy.env.clone(),
+            cli_binary_override: policy.cli_binary_override.clone(),
+            extra_args: policy.extra_args.clone(),
+            // From here on, one that the name still has is that of a process to be replaced.
+            agent_token: Some(self.tokens.issue(agent_id.trim())),
+            operator_dir: self.operator_dir(),
         };
+        let dry_run = policy.dry_run;
+        self.agent_policies.write().await.insert(agent_id, policy);
 
-        let info = self.runtime.spawn_agent(spawn_cfg, req.dry_run).await?;
+        let info = self.runtime.spawn_agent(config, dry_run).await?;
         self.register_telemetry_from_info(&info).await;
         selfheal::deliver_missed(self, &info).await;
-        Ok(info)
+        Ok((ws, info))
     }
 
     pub async fn get_agent(&self, agent_id: &str) -> Result<RuntimeAgentInfo> {
@@ -521,7 +765,9 @@ impl DaemonState {
     }
 
     pub async fn stop_agent(&self, agent_id: &str) -> Result<()> {
-        self.runtime.stop_agent(agent_id).await?;
+        let stopped = self.runtime.stop_agent(agent_id).await;
+        self.forget_if_ended(agent_id).await;
+        stopped?;
         if let Some(tel) = self.telemetry.write().await.get_mut(agent_id) {
             tel.status = AgentStatus::Stopped;
             tel.pid = None;
@@ -537,10 +783,9 @@ impl DaemonState {
         self.runtime.send_prompt(agent_id, prompt).await
     }
 
-    /// `scope`: of the token it is asked with.
     pub async fn handoff_agent(
         self: &Arc<Self>,
-        scope: TokenScope,
+        caller: &Caller,
         agent_id: &str,
         req: ApiHandoffRequest,
     ) -> Result<HandoffOutcome> {
@@ -554,11 +799,16 @@ impl DaemonState {
             .unwrap_or_default();
 
         let trigger = req.trigger.unwrap_or(HandoffTrigger::UserRequested);
-        let reason = approvals::handoff_reason(scope, trigger, &req);
+        let mode = *self.governance_mode.read().await;
+        let mut reason = approvals::handoff_reason(mode, caller, trigger, &req);
+        let texts = req.pinned_objective.iter().chain(&req.summary);
+        let told = has_text(texts.chain(&req.next_actions).chain(&req.ruled_out_paths));
+        let note = self.foreign_text_note(mode, caller, agent_id, told).await?;
         let pinned_objective = req
             .pinned_objective
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| policy.pinned_objective.clone());
+        let respawn = policy.respawn();
 
         let handoff_req = HandoffRequest {
             agent_id: agent_id.to_string(),
@@ -571,30 +821,15 @@ impl DaemonState {
             target_compute: None,
         };
 
-        let mode = *self.governance_mode.read().await;
-        if mode == GovernanceMode::Supervised && !req.force {
-            let approval = self
-                .create_pending_approval(
-                    ApprovalKind::ContextHandoff,
-                    agent_id,
-                    reason,
-                    None,
-                    Some(trigger),
-                    DeferredApprovalAction::Handoff {
-                        request: handoff_req,
-                        cli_binary_override: policy.cli_binary_override,
-                        dry_run: policy.dry_run,
-                    },
-                )
-                .await;
-            return Err(RlyError::ApprovalRequired {
-                approval_id: approval.id,
-                reason: approval.reason,
-            });
+        let supervised = mode == GovernanceMode::Supervised && !req.force;
+        if supervised || note.is_some() {
+            reason.push_str(&note.unwrap_or_default());
+            let request = handoff_req;
+            let action = DeferredApprovalAction::Handoff { request, respawn };
+            return Err(self.approval_required(caller, reason, action).await);
         }
 
-        self.execute_handoff_now(handoff_req, policy.cli_binary_override, policy.dry_run)
-            .await
+        self.execute_handoff_now(handoff_req, respawn).await
     }
 
     pub async fn compute_switch_agent(
@@ -602,12 +837,14 @@ impl DaemonState {
         agent_id: &str,
         req: ApiComputeRequest,
     ) -> Result<HandoffOutcome> {
-        self.compute_switch(agent_id, req, None).await
+        self.compute_switch(&Caller::Operator, agent_id, req, None)
+            .await
     }
 
-    /// `lead`: the agent that asks for the switch, or `None` for an operator.
+    /// `lead`: the agent in whose name the switch is asked for, or `None` for an operator.
     async fn compute_switch(
         self: &Arc<Self>,
+        caller: &Caller,
         agent_id: &str,
         req: ApiComputeRequest,
         lead: Option<Lead<'_>>,
@@ -626,7 +863,22 @@ impl DaemonState {
             model: req.model.clone(),
             effort: req.effort.unwrap_or(EffortLevel::High),
         };
-        let cli_override = req.cli_binary_override.or(policy.cli_binary_override);
+        let running = self.runtime.get_agent(agent_id).await;
+        let from = match &running {
+            Some(agent) => Some(agent.compute.cli.clone()),
+            None => {
+                let workspace = self.store.get_workspace(&workspace_id)?;
+                workspace.map(|workspace| workspace.compute.cli)
+            }
+        };
+        let from = from.as_deref().unwrap_or(&target_compute.cli);
+        let extra_args =
+            policy.args_on(from, &target_compute.cli, req.permission_mode.as_deref())?;
+        let respawn = Respawn {
+            cli_binary_override: req.cli_binary_override.or(policy.cli_binary_override),
+            extra_args: Some(extra_args.clone()),
+            dry_run: policy.dry_run,
+        };
 
         let handoff_req = HandoffRequest {
             agent_id: agent_id.to_string(),
@@ -639,32 +891,83 @@ impl DaemonState {
             target_compute: Some(target_compute.clone()),
         };
 
+        // The new process gets the mode and the environment of the running one.
+        let adapter = running.map(|agent| agent.mode).unwrap_or_default();
         let mode = *self.governance_mode.read().await;
-        if mode == GovernanceMode::Supervised && !req.force {
-            let extra_args = &policy.extra_args;
-            let reason = approvals::compute_reason(lead, &handoff_req, &target_compute, extra_args);
-            let approval = self
-                .create_pending_approval(
-                    ApprovalKind::ComputeEscalation,
-                    agent_id,
-                    reason,
-                    Some(target_compute),
-                    Some(HandoffTrigger::ComputeEscalation),
-                    DeferredApprovalAction::Handoff {
-                        request: handoff_req,
-                        cli_binary_override: cli_override,
-                        dry_run: policy.dry_run,
-                    },
-                )
-                .await;
-            return Err(RlyError::ApprovalRequired {
-                approval_id: approval.id,
-                reason: approval.reason,
-            });
+        let supervised = mode == GovernanceMode::Supervised && !req.force;
+        let mut note = self
+            .confinement_note(mode, caller, &target_compute.cli, adapter, &policy.env)
+            .await?;
+        if note.is_none() {
+            let (summary, next) = (&handoff_req.summary, &handoff_req.next_actions);
+            let texts = summary.iter().chain(next);
+            let told = has_text(texts.chain(&handoff_req.ruled_out_paths));
+            note = self.foreign_text_note(mode, caller, agent_id, told).await?;
+        }
+        if supervised || note.is_some() {
+            let mut reason =
+                approvals::compute_reason(lead, &handoff_req, &target_compute, &extra_args);
+            reason.push_str(&note.unwrap_or_default());
+            let request = handoff_req;
+            let action = DeferredApprovalAction::Handoff { request, respawn };
+            return Err(self.approval_required(caller, reason, action).await);
         }
 
-        self.execute_handoff_now(handoff_req, cli_override, policy.dry_run)
-            .await
+        self.execute_handoff_now(handoff_req, respawn).await
+    }
+
+    /// Why the operator has to approve that agent `caller` starts a process on `cli`, although the
+    /// team, in `team_mode`, is autonomous: the process would be less confined than the agent, which
+    /// could do through it what it may not do itself. `None` if there is no such reason.
+    async fn confinement_note(
+        &self,
+        team_mode: GovernanceMode,
+        caller: &Caller,
+        cli: &str,
+        mode: AdapterMode,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Option<String>> {
+        let Some(caller) = caller.agent_id() else {
+            return Ok(None);
+        };
+        if team_mode != GovernanceMode::Autonomous {
+            return Ok(None);
+        }
+        let (own_cli, own) = self.agent_confinement(caller).await?;
+        let less = confinement_of(cli, mode, env) < own;
+        Ok(less.then(|| approvals::confinement_note(caller, &own_cli, cli)))
+    }
+
+    /// The same for a handoff of agent `agent_id`, which already is less confined than `caller`: it
+    /// would do what `caller` tells its new process, if the request tells it anything (`told`).
+    async fn foreign_text_note(
+        &self,
+        team_mode: GovernanceMode,
+        caller: &Caller,
+        agent_id: &str,
+        told: bool,
+    ) -> Result<Option<String>> {
+        let other = caller.agent_id().filter(|caller| *caller != agent_id);
+        let Some(caller) = other.filter(|_| told) else {
+            return Ok(None);
+        };
+        if team_mode != GovernanceMode::Autonomous {
+            return Ok(None);
+        }
+        let (own_cli, own) = self.agent_confinement(caller).await?;
+        let (cli, confinement) = self.agent_confinement(agent_id).await?;
+        let less = confinement < own;
+        Ok(less.then(|| approvals::foreign_text_note(caller, &own_cli, agent_id, &cli)))
+    }
+
+    /// The CLI that `agent_id` runs on, and how confined it is there.
+    async fn agent_confinement(&self, agent_id: &str) -> Result<(String, Confinement)> {
+        let agent = self.get_agent(agent_id).await?;
+        let policies = self.agent_policies.read().await;
+        let no_env = BTreeMap::new();
+        let env = policies.get(agent_id).map_or(&no_env, |policy| &policy.env);
+        let confinement = confinement_of(&agent.compute.cli, agent.mode, env);
+        Ok((agent.compute.cli, confinement))
     }
 
     /// Execute a `Checkpoint -> HandoffBrief -> Respawn` transition through `RuntimeBackend`,
@@ -672,77 +975,73 @@ impl DaemonState {
     pub async fn execute_handoff_now(
         self: &Arc<Self>,
         req: HandoffRequest,
-        cli_binary_override: Option<PathBuf>,
-        dry_run: bool,
+        respawn: Respawn,
     ) -> Result<HandoffOutcome> {
         let agent_id = req.agent_id.clone();
-        self.handoff_unless_running(req, cli_binary_override, dry_run)
+        self.handoff_unless_running(req, respawn)
             .await?
             .ok_or_else(|| {
                 RlyError::Handoff(format!("agent `{agent_id}` is already being handed off"))
             })
     }
 
-    /// `None` when the agent is being handed off already.
+    /// `None` when the agent is being started or handed off already.
     ///
     /// Detached from the caller, which may be the very agent (through its MCP bridge) that the
     /// handoff stops.
     pub(crate) async fn handoff_unless_running(
         self: &Arc<Self>,
         req: HandoffRequest,
-        cli_binary_override: Option<PathBuf>,
-        dry_run: bool,
+        respawn: Respawn,
     ) -> Result<Option<HandoffOutcome>> {
         let state = Arc::clone(self);
         detached("handoff", async move {
             let agent_id = req.agent_id.clone();
-            if !state
-                .handoff_in_flight
-                .write()
-                .await
-                .insert(agent_id.clone())
-            {
-                return Ok(None);
-            }
-            // Checked after the insert: from then on, a shutdown waits for this handoff.
-            let result = if state.is_shutting_down() {
-                Err(RlyError::Daemon("rlyd is shutting down".to_string()))
-            } else {
-                let status_before = state.telemetry.write().await.get_mut(&agent_id).map(|tel| {
+            let run = Arc::clone(&state);
+            let work = async move {
+                let agent_id = req.agent_id.clone();
+                let status_before = run.telemetry.write().await.get_mut(&agent_id).map(|tel| {
                     tel.updated_at_ms = now_ms();
                     std::mem::replace(&mut tel.status, AgentStatus::HandingOff)
                 });
-                // A task of its own, so that this one can still tidy up after a panic in it.
-                let run = Arc::clone(&state);
-                let result = detached("handoff", async move {
-                    run.run_handoff(req, cli_binary_override, dry_run).await
-                })
+                // As in `starting`: a panic must not leave the status as it is now.
+                let inner = Arc::clone(&run);
+                let result = detached(
+                    "handoff",
+                    async move { inner.run_handoff(req, respawn).await },
+                )
                 .await;
                 if result.is_err() {
-                    state.end_failed_handoff(&agent_id, status_before).await;
+                    run.end_failed_handoff(&agent_id, status_before).await;
                 }
                 result
             };
-            state.handoff_in_flight.write().await.remove(&agent_id);
-            result.map(Some)
+            state.starting(&agent_id, work).await.transpose()
         })
         .await
     }
 
-    async fn run_handoff(
-        &self,
-        req: HandoffRequest,
-        cli_binary_override: Option<PathBuf>,
-        dry_run: bool,
-    ) -> Result<HandoffOutcome> {
+    async fn run_handoff(&self, req: HandoffRequest, respawn: Respawn) -> Result<HandoffOutcome> {
         let agent_id = req.agent_id.clone();
         let workspace_id = req.workspace_id.clone();
         let trigger = req.trigger;
 
-        let outcome = self
+        let successor = Successor {
+            cli_binary_override: respawn.cli_binary_override,
+            extra_args: respawn.extra_args,
+            agent_token: Some(self.tokens.keep_or_issue(&agent_id)),
+            operator_dir: self.operator_dir(),
+        };
+        let handoff = self
             .runtime
-            .execute_handoff(req, cli_binary_override, dry_run)
-            .await?;
+            .execute_handoff(req, successor.clone(), respawn.dry_run);
+        let outcome = handoff.await?;
+        if let Some(extra_args) = successor.extra_args {
+            let mut policies = self.agent_policies.write().await;
+            let policy = policies.entry(agent_id.clone()).or_default();
+            policy.extra_args = extra_args;
+            policy.cli_binary_override = successor.cli_binary_override;
+        }
 
         let updated_tel = {
             let mut map = self.telemetry.write().await;
@@ -795,34 +1094,43 @@ impl DaemonState {
         });
     }
 
+    /// `asked_by`: the agent that asked for it, unless it was the operator or Relay itself.
     pub async fn create_pending_approval(
         &self,
-        kind: ApprovalKind,
-        agent_id: &str,
+        asked_by: Option<&str>,
         reason: String,
-        requested_compute: Option<ComputeProfile>,
-        trigger: Option<HandoffTrigger>,
         action: DeferredApprovalAction,
     ) -> PendingApproval {
-        let approval = PendingApproval {
-            id: new_ulid(),
-            kind,
-            agent_id: agent_id.to_string(),
-            reason,
-            requested_compute,
-            trigger,
-            created_at_ms: now_ms(),
-            resolved: false,
-            approved: None,
+        let approval = action.approval(reason);
+        let entry = ApprovalEntry {
+            approval: approval.clone(),
+            action: Some(action),
+            asked_by: asked_by.map(str::to_string),
         };
         self.approvals
             .write()
             .await
-            .insert(approval.id.clone(), (approval.clone(), Some(action)));
+            .insert(approval.id.clone(), entry);
         self.broadcast(DaemonEvent::ApprovalRequired {
             approval: approval.clone(),
         });
         approval
+    }
+
+    /// The answer to a request of `caller` that now waits for the operator.
+    async fn approval_required(
+        &self,
+        caller: &Caller,
+        reason: String,
+        action: DeferredApprovalAction,
+    ) -> RlyError {
+        let approval = self
+            .create_pending_approval(caller.agent_id(), reason, action)
+            .await;
+        RlyError::ApprovalRequired {
+            approval_id: approval.id,
+            reason: approval.reason,
+        }
     }
 
     /// Oldest first: they are kept by id, and `new_ulid` only counts up.
@@ -831,7 +1139,7 @@ impl DaemonState {
             .read()
             .await
             .values()
-            .map(|(a, _)| a.clone())
+            .map(|entry| entry.approval.clone())
             .collect()
     }
 
@@ -859,12 +1167,12 @@ impl DaemonState {
             let entry = guard.get_mut(approval_id).ok_or_else(|| {
                 RlyError::InvalidArgument(format!("approval `{approval_id}` not found"))
             })?;
-            if entry.0.resolved {
+            if entry.approval.resolved {
                 return Err(RlyError::InvalidArgument(format!(
                     "approval `{approval_id}` is already resolved"
                 )));
             }
-            entry.1.take().ok_or_else(|| {
+            entry.action.take().ok_or_else(|| {
                 RlyError::InvalidArgument(format!(
                     "approval `{approval_id}` is already being carried out"
                 ))
@@ -874,31 +1182,29 @@ impl DaemonState {
         let mut handoff = None;
         if approve {
             let done = match action.clone() {
-                // As in `handoff_unless_running`: a shutdown waits for what has got past this.
+                // As in `starting`: a shutdown waits for what has got past this.
                 _ if self.is_shutting_down() => {
                     Err(RlyError::Daemon("rlyd is shutting down".to_string()))
                 }
-                DeferredApprovalAction::Handoff {
-                    request,
-                    cli_binary_override,
-                    dry_run,
-                } => self
-                    .execute_handoff_now(request, cli_binary_override, dry_run)
-                    .await
-                    .map(Some),
-                // The text of the approval does not say that it would stop one.
-                DeferredApprovalAction::Spawn { request, scope }
-                    if scope != TokenScope::Operator
-                        && self.is_name_running(&request.name).await =>
-                {
-                    Err(RlyError::InvalidArgument(format!(
-                        "an agent `{}` is running by now",
-                        request.name.trim()
-                    )))
+                DeferredApprovalAction::Handoff { request, respawn } => {
+                    self.execute_handoff_now(request, respawn).await.map(Some)
                 }
+                // The text of the approval does not say that it would stop one, and no agent forks a
+                // workspace for another one (`auth::check_fork`).
+                DeferredApprovalAction::Spawn {
+                    request: SpawnAgentRequest { name, .. },
+                    by_agent: true,
+                }
+                | DeferredApprovalAction::Fork {
+                    request: ForkApiRequest { new_name: name, .. },
+                } if self.is_name_running(&name).await => Err(RlyError::InvalidArgument(format!(
+                    "an agent `{}` is running by now",
+                    name.trim()
+                ))),
                 DeferredApprovalAction::Spawn { request, .. } => {
-                    self.spawn_agent(request).await.map(|_| None)
+                    self.spawn_agent_now(request).await.map(|_| None)
                 }
+                DeferredApprovalAction::Fork { request } => self.fork(request).map(|_| None),
             };
             match done {
                 Ok(outcome) => handoff = outcome,
@@ -911,9 +1217,10 @@ impl DaemonState {
 
         let approval = {
             let mut guard = self.approvals.write().await;
-            let (approval, _) = guard
+            let entry = guard
                 .get_mut(approval_id)
                 .expect("approvals are never removed");
+            let approval = &mut entry.approval;
             approval.resolved = true;
             approval.approved = Some(approve);
             approval.clone()
@@ -933,16 +1240,17 @@ impl DaemonState {
     ) {
         warn!(approval_id, error = %err, "an approved action failed");
         let mut guard = self.approvals.write().await;
-        let Some((approval, pending)) = guard.get_mut(approval_id) else {
+        let Some(entry) = guard.get_mut(approval_id) else {
             return;
         };
+        let approval = &mut entry.approval;
         let note = approvals::failure_note(err);
         if !approval.reason.ends_with(&note) {
             approval.reason.push_str(&note);
         }
-        *pending = Some(action);
+        entry.action = Some(action);
         self.broadcast(DaemonEvent::ApprovalRequired {
-            approval: approval.clone(),
+            approval: entry.approval.clone(),
         });
     }
 
@@ -1066,16 +1374,40 @@ impl DaemonState {
         })
     }
 
-    pub fn fork(&self, req: ForkApiRequest) -> Result<WorkspaceRecord> {
-        validate_workspace_name(&req.new_name)?;
-        if self.store.get_workspace(&req.new_name)?.is_some() {
-            return Err(RlyError::WorkspaceAlreadyExists(req.new_name));
-        }
+    /// `fork`, or in an autonomous team an approval for it, if an agent wants the workspace for a CLI
+    /// that would be less confined than it is itself.
+    pub async fn fork_by(&self, caller: &Caller, req: ForkApiRequest) -> Result<WorkspaceRecord> {
+        let note = match &req.compute {
+            Some(compute) => {
+                let (team_mode, mode) = (
+                    *self.governance_mode.read().await,
+                    AdapterMode::StructuredStream,
+                );
+                self.confinement_note(team_mode, caller, &compute.cli, mode, &BTreeMap::new())
+                    .await?
+            }
+            None => None,
+        };
+        let (Some(note), Some(agent_id)) = (note, caller.agent_id()) else {
+            return self.fork(req);
+        };
+        // Not something that cannot be carried out.
+        self.fork_source(&req)?;
+        let reason = approvals::fork_reason(agent_id, &req) + &note;
+        let action = DeferredApprovalAction::Fork { request: req };
+        Err(self.approval_required(caller, reason, action).await)
+    }
 
-        let source = self
-            .store
+    /// The workspace that `req` forks, if the new one can be made.
+    fn fork_source(&self, req: &ForkApiRequest) -> Result<WorkspaceRecord> {
+        self.new_workspace_path(&req.new_name)?;
+        self.store
             .get_workspace(&req.workspace)?
-            .ok_or_else(|| RlyError::WorkspaceNotFound(req.workspace.clone()))?;
+            .ok_or_else(|| RlyError::WorkspaceNotFound(req.workspace.clone()))
+    }
+
+    pub fn fork(&self, req: ForkApiRequest) -> Result<WorkspaceRecord> {
+        let source = self.fork_source(&req)?;
 
         let tree_sha = match source.head_state_id.as_deref() {
             Some(head_id) => {
@@ -1093,7 +1425,7 @@ impl DaemonState {
             self.config.workspace.port_offset_base,
             self.config.workspace.port_offset_step,
         )?;
-        let new_path = workspaces_dir(&self.repo_root).join(&req.new_name);
+        let new_path = self.new_workspace_path(&req.new_name)?;
         driver.materialize(
             &self.repo_root,
             &new_path,
@@ -1170,17 +1502,19 @@ impl DaemonState {
 
     pub async fn gate_status(&self) -> Result<GateStatus> {
         let gate = Arc::clone(&self.gate);
-        tokio::task::spawn_blocking(move || gate.status())
+        let mut status = tokio::task::spawn_blocking(move || gate.status())
             .await
-            .map_err(|err| RlyError::Daemon(format!("gate status join error: {err}")))?
+            .map_err(|err| RlyError::Daemon(format!("gate status join error: {err}")))??;
+        status.run_error = self.gate_run_error(&status.queued_nodes);
+        Ok(status)
     }
 
-    /// `caller_role` is only what the caller says, so this must be safe for any agent: in autonomous
-    /// mode, a spawn or an escalation is carried out at once. See also `auth::check_team_control`.
-    /// `scope`: of the token it is asked with.
+    /// `req` has gone through `auth::own_team_control`: for an agent, its name and role are its own.
+    /// In autonomous mode, a spawn or an escalation is carried out at once, unless the new process
+    /// would be less confined than the agent that asks.
     pub async fn team_control(
         self: &Arc<Self>,
-        scope: TokenScope,
+        caller: &Caller,
         req: TeamControlRequest,
     ) -> Result<TeamControlResponse> {
         if req.caller_role != AgentRole::Lead {
@@ -1198,25 +1532,24 @@ impl DaemonState {
                     )
                 })?;
                 approvals::check_agent_cli(&spawn_req.cli)?;
-                let mode = *self.governance_mode.read().await;
-                if mode == GovernanceMode::Supervised {
-                    let worker_name = spawn_req.name.clone();
+                let team_mode = *self.governance_mode.read().await;
+                let (cli, mode) = (&spawn_req.cli, spawn_req.mode);
+                let note = self
+                    .confinement_note(team_mode, caller, cli, mode, &spawn_req.env)
+                    .await?;
+                if team_mode == GovernanceMode::Supervised || note.is_some() {
+                    let mut reason = approvals::spawn_reason(
+                        &req.caller_agent_id,
+                        req.reason.as_deref(),
+                        &spawn_req,
+                    );
+                    reason.push_str(&note.unwrap_or_default());
+                    let action = DeferredApprovalAction::Spawn {
+                        request: spawn_req,
+                        by_agent: *caller != Caller::Operator,
+                    };
                     let approval = self
-                        .create_pending_approval(
-                            ApprovalKind::WorkerSpawn,
-                            &worker_name,
-                            approvals::spawn_reason(
-                                &req.caller_agent_id,
-                                req.reason.as_deref(),
-                                &spawn_req,
-                            ),
-                            Some(approvals::spawn_compute(&spawn_req)),
-                            None,
-                            DeferredApprovalAction::Spawn {
-                                request: spawn_req,
-                                scope,
-                            },
-                        )
+                        .create_pending_approval(caller.agent_id(), reason, action)
                         .await;
                     return Ok(TeamControlResponse {
                         action: "spawn".to_string(),
@@ -1255,10 +1588,10 @@ impl DaemonState {
                 let lead = Lead {
                     agent_id: &req.caller_agent_id,
                     said: req.reason.as_deref(),
-                    scope,
+                    caller,
                 };
                 match self
-                    .compute_switch(&target_id, compute_req, Some(lead))
+                    .compute_switch(caller, &target_id, compute_req, Some(lead))
                     .await
                 {
                     Ok(outcome) => Ok(TeamControlResponse {
@@ -1274,7 +1607,7 @@ impl DaemonState {
                             .read()
                             .await
                             .get(&approval_id)
-                            .map(|(a, _)| a.clone());
+                            .map(|entry| entry.approval.clone());
                         Ok(TeamControlResponse {
                             action: "escalate".to_string(),
                             status: "approval_required".to_string(),
@@ -1379,6 +1712,24 @@ impl DaemonState {
         Err(RlyError::AgentNotFound(agent_id.to_string()))
     }
 
+    /// Where a new workspace `name` goes. Not into the folder of another one, which would lose the
+    /// work in it: Windows knows a folder by a short name (`WORKER~1`) too.
+    fn new_workspace_path(&self, name: &str) -> Result<PathBuf> {
+        validate_workspace_name(name)?;
+        if let Some(taken) = self.store.get_workspace(name)? {
+            return Err(RlyError::WorkspaceAlreadyExists(taken.name));
+        }
+        let path = workspaces_dir(&self.repo_root).join(name);
+        if let Ok(real) = path.canonicalize() {
+            let workspaces = self.store.list_workspaces()?;
+            let same = |ws: &WorkspaceRecord| ws.path.canonicalize().is_ok_and(|p| p == real);
+            if let Some(taken) = workspaces.into_iter().find(same) {
+                return Err(RlyError::WorkspaceAlreadyExists(taken.name));
+            }
+        }
+        Ok(path)
+    }
+
     fn ensure_workspace(
         &self,
         ws_name: &str,
@@ -1388,8 +1739,13 @@ impl DaemonState {
     ) -> Result<WorkspaceRecord> {
         validate_workspace_name(ws_name)?;
         if let Some(existing) = self.store.get_workspace(ws_name)? {
+            // Also found by a name that only is the same folder, such as in another case.
+            if existing.name != ws_name && existing.id != ws_name {
+                return Err(RlyError::WorkspaceAlreadyExists(existing.name));
+            }
             return Ok(existing);
         }
+        let ws_path = self.new_workspace_path(ws_name)?;
 
         let driver = default_workspace_driver(&self.repo_root);
         let port_offset = self.store.next_port_offset(
@@ -1397,7 +1753,6 @@ impl DaemonState {
             self.config.workspace.port_offset_step,
         )?;
         let base_tree_sha = self.git.head_tree_sha()?;
-        let ws_path = workspaces_dir(&self.repo_root).join(ws_name);
         driver.materialize(
             &self.repo_root,
             &ws_path,
@@ -1441,9 +1796,24 @@ impl DaemonState {
     }
 }
 
+/// What `start_agent` needs to know. The policy also says how the process is started.
+struct AgentStart {
+    agent_id: String,
+    workspace: String,
+    role: AgentRole,
+    compute: ComputeProfile,
+    mode: AdapterMode,
+    prompt: Option<String>,
+    policy: AgentPolicyRecord,
+}
+
 /// Whether `agent` is there to be stopped or handed off. `Failed` alone does not tell: an errored
 /// turn sets it too, and leaves the process waiting for the next prompt.
 fn is_running(agent: &RuntimeAgentInfo) -> bool {
+    // Nothing reads the output of a terminal, so its end is not in the record.
+    if let (AdapterMode::InteractivePty, Some(pid)) = (agent.mode, agent.pid) {
+        return is_pid_alive(pid);
+    }
     agent.pid.is_some() || !matches!(agent.status, AgentStatus::Stopped | AgentStatus::Failed)
 }
 
@@ -1455,6 +1825,24 @@ async fn detached<T: Send + 'static>(
     tokio::spawn(work)
         .await
         .map_err(|err| RlyError::Daemon(format!("{what} task failed: {err}")))?
+}
+
+/// Whether any of `texts` says something.
+fn has_text<'a>(mut texts: impl Iterator<Item = &'a String>) -> bool {
+    texts.any(|text| !text.trim().is_empty())
+}
+
+/// Removes every `option value` and `option=value` from `args`.
+fn remove_option(args: &mut Vec<String>, option: &str) {
+    let mut rest = std::mem::take(args).into_iter();
+    while let Some(arg) = rest.next() {
+        let after = arg.strip_prefix(option);
+        if after == Some("") {
+            rest.next();
+        } else if !after.is_some_and(|after| after.starts_with('=')) {
+            args.push(arg);
+        }
+    }
 }
 
 /// `extra_args` for the permission mode of a blueprint agent. A handoff or compute switch carries

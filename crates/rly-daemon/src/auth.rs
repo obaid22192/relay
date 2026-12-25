@@ -1,5 +1,6 @@
-//! Who may call what: the two tokens of `rly_core::auth`, checked per route, and the parts of a
-//! request that only the operator may set although the route is open to agents.
+//! Who may call what: the tokens of `rly_core::auth`, checked per route; the names and workspaces
+//! that an agent's own token stands for; and the parts of a request that only the operator may set
+//! although the route is open to agents.
 
 use std::sync::Arc;
 
@@ -9,9 +10,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rly_core::{
-    handoff_required_scope, required_scope, ws_bearer_from_protocols, AdapterMode, AgentRole,
-    ApiErrorBody, BusSendRequest, CheckpointApiRequest, ForkApiRequest, TeamControlRequest,
-    TokenScope, API_CODE_UNAUTHORIZED,
+    handoff_required_scope, needs_own_token, required_scope, ws_bearer_from_protocols, AdapterMode,
+    AgentRole, ApiErrorBody, BusSendRequest, Caller, CheckpointApiRequest, ForkApiRequest,
+    HookPreEditRequest, RlyError, TeamControlRequest, TokenScope, API_CODE_UNAUTHORIZED,
 };
 use rly_runtime::permission_mode_args;
 
@@ -56,46 +57,112 @@ pub fn extract_ws_protocol_token(headers: &HeaderMap) -> Option<&str> {
         .find_map(ws_bearer_from_protocols)
 }
 
-/// What `candidate` opens, or `None` for a token this daemon did not issue.
-pub fn token_scope(state: &DaemonState, candidate: Option<&str>) -> Option<TokenScope> {
+/// Whose token `candidate` is, or `None` for a token this daemon did not issue, or not to an agent
+/// that is still there.
+pub async fn caller(state: &DaemonState, candidate: Option<&str>) -> Option<Caller> {
     let candidate = candidate.filter(|token| !token.is_empty())?.as_bytes();
-    // Always both, so that the time taken does not tell which one was closer.
+    // Always all of them, so that the time taken does not tell which one was closer.
     let operator = constant_time_eq(state.operator_lock.token.as_bytes(), candidate);
-    let agent = constant_time_eq(state.lock_info.token.as_bytes(), candidate);
+    let shared = constant_time_eq(state.lock_info.token.as_bytes(), candidate);
+    let agent = state.tokens.holder(candidate);
     if operator {
-        Some(TokenScope::Operator)
-    } else if agent {
-        Some(TokenScope::Agent)
+        Some(Caller::Operator)
+    } else if let Some(agent_id) = agent {
+        // Its end may not have been told: a terminal reports none.
+        state.forget_if_ended(&agent_id).await;
+        let known = state.tokens.holder(candidate)? == agent_id;
+        known.then_some(Caller::Agent { agent_id })
+    } else if shared {
+        Some(Caller::Shared)
     } else {
         None
     }
 }
 
-/// `what` names the thing that was refused.
-pub fn check_scope(
-    scope: TokenScope,
+/// Whether the token of `caller` opens `what`, which needs the scope `required` and, if
+/// `own_token`, a token that says which agent is calling.
+pub fn check_caller(
+    caller: &Caller,
     required: TokenScope,
+    own_token: bool,
     what: impl Into<String>,
 ) -> Result<(), ApiError> {
-    if scope.allows(required) {
-        Ok(())
-    } else {
+    if !caller.scope().allows(required) {
         Err(ApiError::OperatorRequired(what.into()))
+    } else if own_token && *caller == Caller::Shared {
+        Err(ApiError::AgentTokenRequired(what.into()))
+    } else {
+        Ok(())
     }
 }
 
-/// An agent may ask for the handoff of an agent that is running. Of any other, the handoff would
-/// start a process in a workspace that has none, which is a spawn, on whatever CLI the workspace
-/// record names.
+/// Why `caller`, which is not the operator, may not do `what`. `why` names the other agent.
+fn other_agent(caller: &Caller, what: &str, why: &str) -> ApiError {
+    match caller.agent_id() {
+        Some(own) => ApiError::OtherAgent(format!("refused {what} by agent `{own}`: {why}")),
+        None => ApiError::AgentTokenRequired(what.to_string()),
+    }
+}
+
+/// An agent asks and speaks under its own name only.
+fn check_name(caller: &Caller, named: &str, what: &str) -> Result<(), ApiError> {
+    if caller.is(named) {
+        return Ok(());
+    }
+    let why = format!("the request is in the name of `{named}`");
+    Err(other_agent(caller, what, &why))
+}
+
+/// An agent changes only the workspace it works in, whoever made that.
+pub async fn check_workspace(
+    state: &DaemonState,
+    caller: &Caller,
+    workspace: &str,
+    what: &str,
+) -> Result<(), ApiError> {
+    if *caller == Caller::Operator {
+        return Ok(());
+    }
+    let found = state.store.get_workspace(workspace)?;
+    let found = found.ok_or_else(|| RlyError::WorkspaceNotFound(workspace.to_string()))?;
+    let own = match caller.agent_id() {
+        Some(agent_id) => state.runtime.get_agent(agent_id).await,
+        None => None,
+    };
+    if own.is_some_and(|agent| agent.workspace_id == found.id) {
+        return Ok(());
+    }
+    let why = format!(
+        "it works in another workspace than `{}`, which is that of `{}`",
+        found.name, found.agent_id
+    );
+    Err(other_agent(caller, what, &why))
+}
+
+/// The role that `caller` was started with. What a request says about it is only a claim.
+async fn recorded_role(state: &DaemonState, caller: &Caller) -> Option<AgentRole> {
+    let agent = state.runtime.get_agent(caller.agent_id()?).await;
+    agent.map(|agent| agent.role)
+}
+
+/// An agent may ask for a handoff of itself, and a Lead for that of any agent, as long as it is
+/// running. Of one that is not, the handoff would start a process in a workspace that has none,
+/// which is a spawn, on whatever CLI the workspace record names.
 pub async fn check_handoff(
     state: &DaemonState,
-    scope: TokenScope,
+    caller: &Caller,
     agent_id: &str,
     force: bool,
 ) -> Result<(), ApiError> {
-    check_scope(scope, handoff_required_scope(force), "a forced handoff")?;
+    let required = handoff_required_scope(force);
+    check_caller(caller, required, true, "a forced handoff")?;
+    if !caller.is(agent_id) && recorded_role(state, caller).await != Some(AgentRole::Lead) {
+        let what = format!("a handoff of `{agent_id}`");
+        let why = "only a Lead may do that to another agent";
+        return Err(other_agent(caller, &what, why));
+    }
     let running = state.is_agent_running(agent_id).await;
-    only_operator_if(scope, !running, || {
+    only_operator_if(caller, !running, || {
         format!("a handoff of `{agent_id}`, which is not running,")
     })
 }
@@ -103,29 +170,52 @@ pub async fn check_handoff(
 /// Permission modes an agent may start another one in. `auto` is left to people.
 const AGENT_PERMISSION_MODES: [&str; 2] = ["accept-edits", "plan"];
 
+/// `req` as `caller` may ask for it: in its own name, and in the role it was started with.
+///
 /// The CLI allowlist of team control looks at a name. Everything else that decides what runs under
 /// it, and how confined, is the operator's: an agent may ask for what `rly_team_control` offers.
-pub async fn check_team_control(
+pub async fn own_team_control(
     state: &DaemonState,
-    scope: TokenScope,
+    caller: &Caller,
+    mut req: TeamControlRequest,
+) -> Result<TeamControlRequest, ApiError> {
+    check_name(caller, &req.caller_agent_id, "team control")?;
+    if *caller != Caller::Operator {
+        // Not known only while its process is being started.
+        req.caller_role = recorded_role(state, caller)
+            .await
+            .unwrap_or(AgentRole::Worker);
+    }
+    check_team_control(state, caller, &req).await?;
+    Ok(req)
+}
+
+async fn check_team_control(
+    state: &DaemonState,
+    caller: &Caller,
     req: &TeamControlRequest,
 ) -> Result<(), ApiError> {
     let (spawn, compute) = (req.spawn.as_ref(), req.compute.as_ref());
     let own_program = spawn.is_some_and(|s| s.cli_binary_override.is_some())
         || compute.is_some_and(|c| c.cli_binary_override.is_some());
-    only_operator_if(scope, own_program, || "`cli_binary_override`".to_string())?;
+    only_operator_if(caller, own_program, || "`cli_binary_override`".to_string())?;
+    let mode = compute.and_then(|c| c.permission_mode.as_deref());
+    let own_mode = mode.is_some_and(|mode| !AGENT_PERMISSION_MODES.contains(&mode));
+    only_operator_if(caller, own_mode, || {
+        format!("the permission mode `{}`", mode.unwrap_or_default())
+    })?;
     // An escalation is a handoff to another compute.
     let escalate = req.action.trim().eq_ignore_ascii_case("escalate");
     if let Some(target) = req.target_agent_id.as_deref().filter(|_| escalate) {
         let running = state.is_agent_running(target).await;
-        only_operator_if(scope, !running, || {
+        only_operator_if(caller, !running, || {
             format!("an escalation of `{target}`, which is not running,")
         })?;
     }
     let Some(spawn) = spawn else {
         return Ok(());
     };
-    only_operator_if(scope, !spawn.env.is_empty(), || {
+    only_operator_if(caller, !spawn.env.is_empty(), || {
         "`env` of a new agent".to_string()
     })?;
     // Arguments can name programs too, such as those of an MCP server.
@@ -133,25 +223,25 @@ pub async fn check_team_control(
         || AGENT_PERMISSION_MODES.iter().any(|mode| {
             permission_mode_args(&spawn.cli, mode).is_ok_and(|args| args == spawn.extra_args)
         });
-    only_operator_if(scope, !known_args, || {
+    only_operator_if(caller, !known_args, || {
         format!(
             "`extra_args` of a new agent, other than for the permission modes {},",
             AGENT_PERMISSION_MODES.join(" and ")
         )
     })?;
     let terminal = spawn.mode == AdapterMode::InteractivePty;
-    only_operator_if(scope, terminal, || {
+    only_operator_if(caller, terminal, || {
         "a new agent in an interactive terminal".to_string()
     })?;
     let role = spawn.role.unwrap_or(AgentRole::Worker);
-    only_operator_if(scope, role != AgentRole::Worker, || {
+    only_operator_if(caller, role != AgentRole::Worker, || {
         format!("a new agent with the role `{role}`")
     })?;
-    only_operator_if(scope, spawn.dry_run, || {
+    only_operator_if(caller, spawn.dry_run, || {
         "`dry_run` of a new agent".to_string()
     })?;
     let taken = state.is_name_running(&spawn.name).await;
-    only_operator_if(scope, taken, || {
+    only_operator_if(caller, taken, || {
         format!(
             "a new agent in the place of `{}`, which is running,",
             spawn.name.trim()
@@ -159,21 +249,29 @@ pub async fn check_team_control(
     })
 }
 
-/// The gate prompts the agent of a checkpoint about it, and the commit of a promote names it. So an
-/// agent can only name one that works in that workspace; else it is the workspace's own. What it
-/// says about the compute is not taken either.
+/// `req` as `caller` may ask for it. The gate prompts the agent of a checkpoint about it, and the
+/// commit of a promote names it, so for an agent that is itself. What it says about the compute is
+/// not taken either.
 pub async fn own_checkpoint(
     state: &DaemonState,
-    scope: TokenScope,
+    caller: &Caller,
     mut req: CheckpointApiRequest,
-) -> CheckpointApiRequest {
-    if scope != TokenScope::Operator {
+) -> Result<CheckpointApiRequest, ApiError> {
+    let what = format!("a checkpoint of `{}`", req.workspace);
+    check_workspace(state, caller, &req.workspace, &what).await?;
+    if let Some(own) = caller.agent_id() {
+        check_name(caller, req.agent_id.as_deref().unwrap_or(own), &what)?;
+        req.agent_id = Some(own.to_string());
         req.compute = None;
-        if let Some(agent_id) = req.agent_id.take() {
-            let agent = state.runtime.get_agent(&agent_id).await;
-            let in_workspace = agent.is_some_and(|agent| agent.workspace_id == req.workspace);
-            req.agent_id = in_workspace.then_some(agent_id);
-        }
+    }
+    Ok(req)
+}
+
+/// The alerts of the pre-edit hook are recorded for the agent that edits. That is the caller, if it
+/// says so with its own token; no edit is held up over it.
+pub fn own_pre_edit(caller: &Caller, mut req: HookPreEditRequest) -> HookPreEditRequest {
+    if let Some(own) = caller.agent_id() {
+        req.agent_id = own.to_string();
     }
     req
 }
@@ -182,38 +280,39 @@ pub async fn own_checkpoint(
 /// gate prompts with what the check of its checkpoints prints.
 pub async fn check_fork(
     state: &DaemonState,
-    scope: TokenScope,
+    caller: &Caller,
     req: &ForkApiRequest,
 ) -> Result<(), ApiError> {
     let cli = req.compute.as_ref().map(|compute| compute.cli.as_str());
     let own_program = cli.is_some_and(|cli| check_agent_cli(cli).is_err());
-    only_operator_if(scope, own_program, || {
+    only_operator_if(caller, own_program, || {
         format!("a fork that runs `{}`", cli.unwrap_or_default())
     })?;
     let agent_id = req.agent_id.as_deref().unwrap_or(&req.new_name);
     let of_another = agent_id != req.new_name || state.runtime.get_agent(agent_id).await.is_some();
-    only_operator_if(scope, of_another, || {
+    only_operator_if(caller, of_another, || {
         format!("a fork for `{agent_id}`, which is not a new agent named like the fork,")
     })
 }
 
 /// On the bus, a message without a sender is the operator's. What an agent says there must not pass
-/// for the word of the operator or of Relay.
-pub fn check_bus_sender(scope: TokenScope, req: &BusSendRequest) -> Result<(), ApiError> {
+/// for the word of the operator, of Relay, or of another agent.
+pub fn check_bus_sender(caller: &Caller, req: &BusSendRequest) -> Result<(), ApiError> {
     let sender = req.from_agent.as_deref().unwrap_or_default();
-    only_operator_if(scope, !bus::is_agent_sender(sender), || {
+    only_operator_if(caller, !bus::is_agent_sender(sender), || {
         "a message whose `from_agent` is missing, a name that Relay or the operator uses, or not \
          plain text,"
             .to_string()
-    })
+    })?;
+    check_name(caller, sender, "a message on the bus")
 }
 
 fn only_operator_if(
-    scope: TokenScope,
+    caller: &Caller,
     condition: bool,
     what: impl FnOnce() -> String,
 ) -> Result<(), ApiError> {
-    if condition && scope != TokenScope::Operator {
+    if condition && *caller != Caller::Operator {
         return Err(ApiError::OperatorRequired(what()));
     }
     Ok(())
@@ -232,14 +331,14 @@ pub fn unauthorized_response() -> Response {
 }
 
 /// Axum middleware enforcing `Authorization: Bearer <token>` on `/api/v1/*` and `/rpc`: `401` for
-/// an unknown token, `403` for one that does not open the route. Handlers find the caller's
-/// [`TokenScope`] in the request extensions.
+/// an unknown token, `403` for one that does not open the route. Handlers find the [`Caller`] in
+/// the request extensions.
 pub async fn require_bearer_auth(
     State(state): State<Arc<DaemonState>>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(scope) = token_scope(&state, extract_bearer_header(request.headers())) else {
+    let Some(caller) = caller(&state, extract_bearer_header(request.headers())).await else {
         return unauthorized_response();
     };
     let method = request.method().as_str();
@@ -248,10 +347,10 @@ pub async fn require_bearer_auth(
         Some(route) => route.as_str(),
         None => request.uri().path(),
     };
-    let required = required_scope(method, path);
-    if let Err(refused) = check_scope(scope, required, format!("{method} {path}")) {
+    let (required, own_token) = (required_scope(method, path), needs_own_token(method, path));
+    if let Err(refused) = check_caller(&caller, required, own_token, format!("{method} {path}")) {
         return refused.into_response();
     }
-    request.extensions_mut().insert(scope);
+    request.extensions_mut().insert(caller);
     next.run(request).await
 }

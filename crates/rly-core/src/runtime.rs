@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::auth::AgentToken;
 use crate::error::Result;
 use crate::types::{AgentMessage, AgentRole, ComputeProfile, HandoffBrief, StateNode};
 
@@ -239,14 +240,58 @@ pub struct SpawnConfig {
     pub cli_binary_override: Option<PathBuf>,
     #[serde(default)]
     pub extra_args: Vec<String>,
+    /// The agent's own daemon token (see [`crate::auth`]). The adapter gives it to the agent's
+    /// process, and to the MCP bridge and the hooks it configures, as
+    /// [`ENV_AGENT_TOKEN`](crate::ENV_AGENT_TOKEN). `None` without a daemon.
+    #[serde(skip)]
+    pub agent_token: Option<AgentToken>,
+    /// The folder with the operator token, which the agent is kept out of. `None`:
+    /// [`operator_dir`](crate::operator_dir).
+    #[serde(default)]
+    pub operator_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// How much an agent's own tools are held to its workspace. Ordered: less confined is less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confinement {
+    /// The CLI runs as the user: `claude`, any CLI in a terminal, `agy` with confinement off.
+    Unconfined,
+    /// Relay confines the CLI's tools to the workspace (`agy`, `KNOWN-LIMITS.md` 6.1).
+    Confined,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+}
+
+/// `env` can hold the agent's own token ([`ENV_AGENT_TOKEN`](crate::ENV_AGENT_TOKEN)), which
+/// must not show in a log.
+impl fmt::Debug for CommandSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env: BTreeMap<&str, &str> = self
+            .env
+            .iter()
+            .map(|(name, value)| {
+                let shown = if name == crate::ENV_AGENT_TOKEN {
+                    ".."
+                } else {
+                    value.as_str()
+                };
+                (name.as_str(), shown)
+            })
+            .collect();
+        f.debug_struct("CommandSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env", &env)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +545,22 @@ pub fn format_handoff_system_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_spec_does_not_show_the_agent_token_in_debug_output() {
+        let spec = CommandSpec {
+            program: "claude".to_string(),
+            args: vec![],
+            cwd: PathBuf::from("."),
+            env: BTreeMap::from([
+                (crate::ENV_AGENT_TOKEN.to_string(), "abc123".to_string()),
+                ("RLY_AGENT_ID".to_string(), "worker-1".to_string()),
+            ]),
+        };
+        let shown = format!("{spec:?}");
+        assert!(!shown.contains("abc123"), "{shown}");
+        assert!(shown.contains("worker-1") && shown.contains(crate::ENV_AGENT_TOKEN));
+    }
     use crate::types::TelemetryConfig;
 
     #[test]

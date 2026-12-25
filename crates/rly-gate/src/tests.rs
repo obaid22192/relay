@@ -16,8 +16,8 @@ use rly_core::{
 use tempfile::TempDir;
 
 use crate::{
-    default_promote_branch, ShadowGateEngine, GATE_EVENTS_CHANNEL, PROMOTED_STATE_IDS_META_KEY,
-    SHADOW_INDEX_ID,
+    default_promote_branch, shadow_lock, ShadowGateEngine, GATE_EVENTS_CHANNEL,
+    PROMOTED_STATE_IDS_META_KEY, SHADOW_INDEX_ID,
 };
 
 // ---------------------------------------------------------------------------
@@ -38,7 +38,7 @@ struct MockStoreInner {
 }
 
 #[derive(Default)]
-struct MockStateStore {
+pub(crate) struct MockStateStore {
     inner: Mutex<MockStoreInner>,
 }
 
@@ -1396,6 +1396,93 @@ fn run_queue_enforces_max_parallel_verifiers_one_via_mutex() {
     assert_eq!(r1.processed.len() + r2.processed.len(), 2);
 }
 
+/// What a second `rly` process sees: an engine of its own, so nothing but the lock file keeps the
+/// two apart.
+#[test]
+fn run_promote_and_materialize_wait_for_another_holder_of_the_shadow_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
+    let mut engine = ShadowGateEngine::new(
+        &repo_root,
+        store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+    engine.lock_wait = shadow_lock::LockWait {
+        notice: Duration::from_millis(20),
+        limit: Duration::from_millis(200),
+    };
+
+    let held = shadow_lock::acquire(&repo_root, engine.lock_wait, || false)
+        .unwrap()
+        .unwrap();
+    let busy = |err: RlyError| assert!(err.to_string().contains("another rly process"), "{err}");
+    busy(engine.run_queue().unwrap_err());
+    busy(engine.ensure_shadow_workspace().unwrap_err());
+    busy(engine.promote(&PromoteRequest::default()).unwrap_err());
+    assert_eq!(git.resolve_ref(SHADOW_MAIN_REF).unwrap(), None);
+    // A shutdown does not sit out the wait.
+    let cancel = AtomicBool::new(true);
+    assert!(engine
+        .run_queue_with_cancel(&cancel)
+        .unwrap()
+        .processed
+        .is_empty());
+
+    drop(held);
+    engine.run_queue().unwrap();
+    engine.ensure_shadow_workspace().unwrap();
+    assert!(git.resolve_ref(SHADOW_MAIN_REF).unwrap().is_some());
+}
+
+#[test]
+fn two_engines_on_one_repository_do_not_verify_at_the_same_time() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().to_path_buf();
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
+    git.set_merge_delay_ms(40);
+    store
+        .insert_workspace(&make_workspace("ws-1", "ws-1", "tree_head_0"))
+        .unwrap();
+    for (id, tree, parents, at) in [
+        ("S1", "tree_1", vec![], 100),
+        ("S2", "tree_2", vec!["S1"], 200),
+    ] {
+        store
+            .insert_state_node(&make_node(
+                id,
+                "ws-1",
+                "agent-1",
+                "claude",
+                tree,
+                parents,
+                at,
+                true,
+                VerificationState::Unverified,
+            ))
+            .unwrap();
+    }
+
+    let runs: Vec<_> = (0..2)
+        .map(|_| {
+            let engine = ShadowGateEngine::new(
+                &repo_root,
+                store.clone(),
+                git.clone(),
+                RelayConfig::default(),
+            );
+            thread::spawn(move || engine.run_queue().unwrap().processed.len())
+        })
+        .collect();
+    let processed: usize = runs.into_iter().map(|run| run.join().unwrap()).sum();
+
+    assert_eq!(git.max_concurrent_merges.load(Ordering::SeqCst), 1);
+    assert_eq!(processed, 2);
+}
+
 // ---------------------------------------------------------------------------
 // Tests: Deliverable (3) PromoteCompiler::promote
 // ---------------------------------------------------------------------------
@@ -2042,6 +2129,14 @@ fn spawn_tree_sleeper_command(pid_file: &Path) -> String {
     )
 }
 
+/// A folder outside the shadow workspace that the verification command may write its markers
+/// to: it runs confined on Windows (`sandbox.rs`).
+fn open_to_the_command(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    #[cfg(windows)]
+    crate::sandbox::windows::label_tree(dir, crate::sandbox::windows::OPEN, &|| false).unwrap();
+}
+
 fn wait_for_pid_pair(pid_file: &Path, timeout: Duration) -> (u32, u32) {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
@@ -2068,7 +2163,8 @@ fn cancel_in_flight_verification_reaps_process_tree_and_leaves_candidate_queued(
 
     let tmp = TempDir::new().unwrap();
     let repo_root = tmp.path().to_path_buf();
-    let pid_file = repo_root.join("verifier-pids.txt");
+    open_to_the_command(&repo_root.join("markers"));
+    let pid_file = repo_root.join("markers").join("verifier-pids.txt");
 
     let store = Arc::new(MockStateStore::new());
     let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
@@ -2209,7 +2305,8 @@ fn run_queue_with_cancel_preserves_completed_candidates_and_leaves_remaining_que
 
     let tmp = TempDir::new().unwrap();
     let repo_root = tmp.path().to_path_buf();
-    let pid_file = repo_root.join("second-pids.txt");
+    open_to_the_command(&repo_root.join("markers"));
+    let pid_file = repo_root.join("markers").join("second-pids.txt");
 
     let store = Arc::new(MockStateStore::new());
     let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
@@ -2375,7 +2472,8 @@ fn timeout_verification_reaps_process_tree_and_marks_failed_124() {
 
     let tmp = TempDir::new().unwrap();
     let repo_root = tmp.path().to_path_buf();
-    let pid_file = repo_root.join("timeout-pids.txt");
+    open_to_the_command(&repo_root.join("markers"));
+    let pid_file = repo_root.join("markers").join("timeout-pids.txt");
 
     let store = Arc::new(MockStateStore::new());
     let git = Arc::new(MockGitPlumbing::new(repo_root.clone()));
@@ -3627,6 +3725,7 @@ fn reverification_for_a_target_without_the_promoted_work_leaves_shadow_main_alon
 #[test]
 fn cancelled_reverification_changes_nothing_and_stays_requested() {
     let flags = TempDir::new().unwrap();
+    open_to_the_command(flags.path());
     let go = flags.path().join("go");
     let started = flags.path().join("started");
     let (go_s, started_s) = (go.display(), started.display());

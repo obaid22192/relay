@@ -1,6 +1,7 @@
-//! Wave 6: the agent token opens what `rly_core::auth` lists and nothing else, checked against a
+//! Wave 6: the agent tokens open what `rly_core::auth` lists and nothing else, checked against a
 //! real `rlyd` for every route, every `/rpc` method and `/ws`; the operator token stays out of the
-//! repository.
+//! repository. Since Wave 7 there are two agent tokens: the shared one of `.relay/daemon.json`,
+//! which reads, and the one of each agent, which its own process is given.
 //! Owner of the code under test: `gate-semantic` (`rly-daemon`).
 
 mod common;
@@ -12,24 +13,29 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use common::agent::running_agent;
 use common::daemon::Daemon;
 use common::promote::{ready_and_gate, workspace_repo, ws_file};
-use common::{latest_state_for_workspace, run_git_ok, run_rly_ok, write_file_utf8, TestRepo};
+use common::{
+    latest_state_for_workspace, list_state_nodes, run_git_ok, run_rly_ok, write_file_utf8, TestRepo,
+};
 use futures_util::StreamExt;
 use reqwest::{Method, StatusCode};
 use rly_core::{
-    operator_lock_file_name, required_scope, rpc_required_scope, save_team_blueprint,
-    ws_protocols_for, AgentMessage, AgentRole, AgentStatus, ApiErrorBody, BusSendRequest,
-    CheckpointApiResponse, DaemonEvent, DaemonLockInfo, DaemonStatusResponse, EffortLevel,
-    GovernanceMode, JsonRpcRequest, JsonRpcResponse, PendingApproval, RuntimeAgentInfo,
-    TeamAgentSpec, TeamBlueprint, TeamControlResponse, TeamMeta, TeamUpResponse, TokenScope,
-    API_CODE_OPERATOR_REQUIRED, API_CODE_UNAUTHORIZED, ENV_OPERATOR_DIR, NODES_REF_PREFIX,
-    ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES,
-    ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK, ROUTE_GATE_HEAL,
-    ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_LEASES_RELEASE,
-    ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN, ROUTE_STATES,
-    ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WORKSPACES,
-    RPC_ERROR_OPERATOR_REQUIRED, WS_PROTOCOL,
+    needs_own_token, operator_lock_file_name, required_scope, rpc_needs_own_token,
+    rpc_required_scope, save_team_blueprint, ws_protocols_for, AgentMessage, AgentRole,
+    AgentStatus, ApiErrorBody, BusSendRequest, CheckpointApiResponse, DaemonEvent, DaemonLockInfo,
+    DaemonStatusResponse, EffortLevel, GovernanceMode, JsonRpcRequest, JsonRpcResponse,
+    PendingApproval, RuntimeAgentInfo, TeamAgentSpec, TeamBlueprint, TeamControlResponse, TeamMeta,
+    TeamUpResponse, TokenScope, API_CODE_AGENT_TOKEN_REQUIRED, API_CODE_OPERATOR_REQUIRED,
+    API_CODE_OTHER_AGENT, API_CODE_UNAUTHORIZED, ENV_OPERATOR_DIR, NODES_REF_PREFIX, ROUTE_AGENTS,
+    ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND,
+    ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK, ROUTE_GATE_HEAL, ROUTE_GATE_RUN,
+    ROUTE_GATE_STATUS, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH,
+    ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN, ROUTE_STATES, ROUTE_STATUS,
+    ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WORKSPACES,
+    RPC_ERROR_AGENT_TOKEN_REQUIRED, RPC_ERROR_OPERATOR_REQUIRED, RPC_ERROR_OTHER_AGENT,
+    WS_PROTOCOL,
 };
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -186,9 +192,22 @@ fn post(handler: &'static str, needs: TokenScope, path: impl Into<String>, body:
 const AGENT: TokenScope = TokenScope::Agent;
 const OPERATOR: TokenScope = TokenScope::Operator;
 
-/// One valid request for every protected route. `tag` keeps what one token creates apart from what
-/// another does. Shutdown is last: once it is accepted, nothing after it is answered.
-fn rows(tag: &str, state_id: &str) -> Vec<Row> {
+/// The routes on which the shared token is not enough, written out here too.
+const OWN_TOKEN_HANDLERS: [&str; 8] = [
+    "handoff_agent",
+    "bus_send",
+    "checkpoint",
+    "rewind",
+    "fork",
+    "touch_lease",
+    "release_leases",
+    "team_control",
+];
+
+/// One valid request for every protected route, in the name of `me`. `tag` keeps what one token
+/// creates apart from what another does. Shutdown is last: once it is accepted, nothing after it is
+/// answered.
+fn rows(tag: &str, state_id: &str, me: &str) -> Vec<Row> {
     let agent = format!("{ROUTE_AGENTS}/worker-1");
     vec![
         get("status", AGENT, ROUTE_STATUS),
@@ -226,7 +245,7 @@ fn rows(tag: &str, state_id: &str) -> Vec<Row> {
         post(
             "handoff_agent",
             AGENT,
-            format!("{agent}/handoff"),
+            format!("{ROUTE_AGENTS}/{me}/handoff"),
             json!({ "summary": "matrix", "force": false }),
         ),
         post(
@@ -252,7 +271,7 @@ fn rows(tag: &str, state_id: &str) -> Vec<Row> {
             "bus_send",
             AGENT,
             ROUTE_BUS_SEND,
-            json!({ "channel": "#qa", "body": tag, "from_agent": "worker-1" }),
+            json!({ "channel": "#qa", "body": tag, "from_agent": me }),
         ),
         get("bus_messages", AGENT, ROUTE_BUS_MESSAGES),
         post(
@@ -295,13 +314,13 @@ fn rows(tag: &str, state_id: &str) -> Vec<Row> {
             "hook_pre_edit",
             AGENT,
             ROUTE_HOOK_PRE_EDIT,
-            json!({ "agent_id": "worker-1" }),
+            json!({ "agent_id": me }),
         ),
         post(
             "team_control",
             AGENT,
             ROUTE_TEAM_CONTROL,
-            json!({ "caller_agent_id": "lead", "caller_role": AgentRole::Lead,
+            json!({ "caller_agent_id": me, "caller_role": AgentRole::Lead,
                     "action": "pause", "target_agent_id": "victim-pause" }),
         ),
         post(
@@ -340,7 +359,7 @@ async fn send(
     if let Some(body) = body {
         request = request.json(body);
     }
-    let response = request.send().await.map_err(|e| e.to_string())?;
+    let response = request.send().await.map_err(|e| format!("{e:?}"))?;
     let status = response.status();
     Ok((status, response.text().await.map_err(|e| e.to_string())?))
 }
@@ -373,18 +392,19 @@ fn the_matrix_has_a_row_for_every_protected_route() {
                 .next()
         })
         .collect();
-    let tested: BTreeSet<&str> = rows("x", "x").iter().map(|row| row.handler).collect();
+    let tested: BTreeSet<&str> = rows("x", "x", "x").iter().map(|row| row.handler).collect();
     assert!(!served.is_empty());
     assert_eq!(served, tested, "left: server.rs, right: the matrix");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_route_answers_each_token_as_the_contract_says() {
+    let mocks = tempfile::tempdir().expect("mock dir");
     let (_repo, daemon, state_id) = seeded().await;
     let mut wrong = Vec::new();
 
     for (label, token) in [("no token", None), ("wrong token", Some(WRONG_TOKEN))] {
-        for row in rows("nobody", &state_id) {
+        for row in rows("nobody", &state_id, "worker-1") {
             let answer = send(&daemon, token, row.method, &row.path, row.body.as_ref()).await;
             match answer {
                 Ok((status, body))
@@ -395,38 +415,75 @@ async fn every_route_answers_each_token_as_the_contract_says() {
         }
     }
 
-    for row in rows("agent", &state_id) {
-        let token = Some(daemon.agent.token.as_str());
-        let answer = send(&daemon, token, row.method, &row.path, row.body.as_ref()).await;
-        let right = match &answer {
-            Ok((status, body)) => match row.needs {
-                TokenScope::Operator => {
-                    *status == StatusCode::FORBIDDEN
-                        && code_of(body).as_deref() == Some(API_CODE_OPERATOR_REQUIRED)
+    // An agent of its own, a Lead that works in `ws-a`, which every row's request is good for.
+    let own = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "worker-a",
+        AgentRole::Lead,
+        Some("ws-a"),
+    )
+    .await;
+
+    // The shared token first: what it is refused changes nothing.
+    let shared = daemon.agent.token.clone();
+    for (label, token, me) in [("shared", &shared, "worker-a"), ("own", &own, "worker-a")] {
+        for row in rows(label, &state_id, me) {
+            let answer = send(
+                &daemon,
+                Some(token),
+                row.method,
+                &row.path,
+                row.body.as_ref(),
+            )
+            .await;
+            let needs_own = OWN_TOKEN_HANDLERS.contains(&row.handler);
+            let refused_with = |wanted: &str| match &answer {
+                Ok((status, body)) => {
+                    *status == StatusCode::FORBIDDEN && code_of(body).as_deref() == Some(wanted)
                 }
-                TokenScope::Agent => !refused_for_scope(*status, body) && !unreadable_body(*status),
-            },
-            Err(_) => false,
-        };
-        if !right {
-            wrong.push(format!("agent {} {}: {answer:?}", row.method, row.path));
-        }
-        let listed = required_scope(row.method, &row.path);
-        if listed != row.needs {
-            wrong.push(format!(
-                "`required_scope` says {listed:?} for {} {}",
-                row.method, row.path
-            ));
+                Err(_) => false,
+            };
+            let right = match row.needs {
+                TokenScope::Operator => refused_with(API_CODE_OPERATOR_REQUIRED),
+                TokenScope::Agent if label == "shared" && needs_own => {
+                    refused_with(API_CODE_AGENT_TOKEN_REQUIRED)
+                }
+                TokenScope::Agent => matches!(
+                    &answer,
+                    Ok((status, body))
+                        if !refused_for_scope(*status, body) && !unreadable_body(*status)
+                ),
+            };
+            if !right {
+                wrong.push(format!("{label} {} {}: {answer:?}", row.method, row.path));
+            }
+            let listed = required_scope(row.method, &row.path);
+            if listed != row.needs {
+                wrong.push(format!(
+                    "`required_scope` says {listed:?} for {} {}",
+                    row.method, row.path
+                ));
+            }
+            if needs_own_token(row.method, &row.path) != needs_own {
+                wrong.push(format!(
+                    "`needs_own_token` disagrees about {} {}",
+                    row.method, row.path
+                ));
+            }
         }
     }
 
     // What the agent was refused did not happen.
     let agents: Vec<RuntimeAgentInfo> = daemon.get_json(ROUTE_AGENTS).await;
-    if agents.iter().any(|a| a.agent_id == "new-agent") {
-        wrong.push("the agent token spawned an agent".to_string());
+    if agents
+        .iter()
+        .any(|a| a.agent_id == "new-shared" || a.agent_id == "new-own")
+    {
+        wrong.push("an agent token spawned an agent".to_string());
     }
 
-    for row in rows("operator", &state_id) {
+    for row in rows("operator", &state_id, "worker-1") {
         let token = Some(daemon.operator.token.as_str());
         let answer = send(&daemon, token, row.method, &row.path, row.body.as_ref()).await;
         match &answer {
@@ -440,12 +497,12 @@ async fn every_route_answers_each_token_as_the_contract_says() {
 }
 
 /// Every method of the dispatcher, with params it accepts.
-fn rpc_rows(tag: &str, state_id: &str) -> Vec<(&'static str, Value)> {
+fn rpc_rows(tag: &str, state_id: &str, me: &str) -> Vec<(&'static str, Value)> {
     vec![
         ("status", json!({})),
         (
             "bus.send",
-            json!({ "channel": "#qa", "body": tag, "from_agent": "worker-1" }),
+            json!({ "channel": "#qa", "body": tag, "from_agent": me }),
         ),
         ("bus.messages", json!({})),
         ("checkpoint", json!({ "workspace": "ws-a", "summary": tag })),
@@ -462,14 +519,14 @@ fn rpc_rows(tag: &str, state_id: &str) -> Vec<(&'static str, Value)> {
         ("agents.list", json!({})),
         (
             "agents.handoff",
-            json!({ "agent_id": "worker-1", "summary": "rpc", "force": false }),
+            json!({ "agent_id": me, "summary": "rpc", "force": false }),
         ),
         (
             "agents.compute",
             json!({ "agent_id": "worker-1", "cli": "claude", "model": "opus" }),
         ),
         ("team.up", json!({ "team_name": "squad", "dry_run": true })),
-        ("hook.pre_edit", json!({ "agent_id": "worker-1" })),
+        ("hook.pre_edit", json!({ "agent_id": me })),
         ("dashboard", json!({})),
         ("states.list", json!({})),
         ("leases.list", json!({})),
@@ -498,6 +555,14 @@ const AGENT_METHODS: [&str; 11] = [
     "leases.release",
     "alerts.list",
     "gate.heal",
+];
+
+/// The ones among them for which the shared token is not enough.
+const OWN_TOKEN_METHODS: [&str; 4] = [
+    "bus.send",
+    "agents.handoff",
+    "leases.touch",
+    "leases.release",
 ];
 
 /// The names of the dispatcher's match arms in `routes.rs`, as literals or `RPC_*` constants.
@@ -542,7 +607,7 @@ fn the_rpc_matrix_has_every_method_of_the_dispatcher() {
                 }
             })
             .collect();
-    let mut tested: BTreeSet<&str> = rpc_rows("x", "x").iter().map(|(m, _)| *m).collect();
+    let mut tested: BTreeSet<&str> = rpc_rows("x", "x", "x").iter().map(|(m, _)| *m).collect();
     tested.remove("no.such.method");
     assert!(!served.is_empty());
     assert_eq!(served, tested, "left: routes.rs, right: the matrix");
@@ -583,10 +648,11 @@ async fn every_rpc_method_answers_each_token_as_the_contract_says() {
     const METHOD_NOT_FOUND: i32 = -32601;
     const INVALID_PARAMS: i32 = -32602;
 
+    let mocks = tempfile::tempdir().expect("mock dir");
     let (_repo, daemon, state_id) = seeded().await;
     let mut wrong = Vec::new();
 
-    for (method, params) in rpc_rows("nobody", &state_id) {
+    for (method, params) in rpc_rows("nobody", &state_id, "worker-1") {
         match rpc(&daemon, WRONG_TOKEN, method, params).await {
             Ok((status, body))
                 if status == StatusCode::UNAUTHORIZED
@@ -595,29 +661,47 @@ async fn every_rpc_method_answers_each_token_as_the_contract_says() {
         }
     }
 
-    for (label, token) in [
-        ("agent", daemon.agent.token.clone()),
-        ("operator", daemon.operator.token.clone()),
+    let own = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "worker-a",
+        AgentRole::Worker,
+        Some("ws-a"),
+    )
+    .await;
+    for (label, token, me) in [
+        ("shared", daemon.agent.token.clone(), "worker-a"),
+        ("own", own, "worker-a"),
+        ("operator", daemon.operator.token.clone(), "worker-1"),
     ] {
-        for (method, params) in rpc_rows(label, &state_id) {
+        for (method, params) in rpc_rows(label, &state_id, me) {
             let answer = rpc(&daemon, &token, method, params).await;
             let for_agents = AGENT_METHODS.contains(&method);
+            let needs_own = OWN_TOKEN_METHODS.contains(&method);
             if for_agents != (rpc_required_scope(method) == TokenScope::Agent) {
                 wrong.push(format!("`rpc_required_scope` disagrees about {method}"));
             }
-            let allowed = label == "operator" || for_agents;
+            if needs_own != rpc_needs_own_token(method) {
+                wrong.push(format!("`rpc_needs_own_token` disagrees about {method}"));
+            }
+            let refused_with = |number: i32, code: &str| Some((number, Some(code.to_string())));
             let right = match rpc_error(&answer) {
                 Err(_) => false,
-                Ok(error) if !allowed => {
+                Ok(error) if label != "operator" && !for_agents => {
+                    error == refused_with(RPC_ERROR_OPERATOR_REQUIRED, API_CODE_OPERATOR_REQUIRED)
+                }
+                Ok(error) if label == "shared" && needs_own => {
                     error
-                        == Some((
-                            RPC_ERROR_OPERATOR_REQUIRED,
-                            Some(API_CODE_OPERATOR_REQUIRED.to_string()),
-                        ))
+                        == refused_with(
+                            RPC_ERROR_AGENT_TOKEN_REQUIRED,
+                            API_CODE_AGENT_TOKEN_REQUIRED,
+                        )
                 }
                 Ok(Some((number, _))) if method == "no.such.method" => number == METHOD_NOT_FOUND,
                 Ok(Some((number, _))) => ![
                     RPC_ERROR_OPERATOR_REQUIRED,
+                    RPC_ERROR_AGENT_TOKEN_REQUIRED,
+                    RPC_ERROR_OTHER_AGENT,
                     METHOD_NOT_FOUND,
                     INVALID_PARAMS,
                 ]
@@ -646,8 +730,9 @@ async fn handoffs_of(daemon: &Daemon, agent: &str) -> u32 {
 /// `force` skips the approval of a supervised team, so only the operator may ask for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forced_handoff_is_the_operators() {
+    let mocks = tempfile::tempdir().expect("mock dir");
     let repo = workspace_repo();
-    blueprint(&repo, "watched", GovernanceMode::Supervised, "worker-1");
+    blueprint(&repo, "watched", GovernanceMode::Supervised, "squad-mate");
     let daemon = Daemon::start(&repo.root).await;
     let _: TeamUpResponse = daemon
         .post_json(
@@ -655,7 +740,14 @@ async fn a_forced_handoff_is_the_operators() {
             &json!({ "team_name": "watched", "dry_run": true }),
         )
         .await;
-    let agent = daemon.agent.token.clone();
+    let agent = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "worker-1",
+        AgentRole::Worker,
+        None,
+    )
+    .await;
     let path = format!("{ROUTE_AGENTS}/worker-1/handoff");
 
     let forced = json!({ "summary": "skip the queue", "force": true });
@@ -737,21 +829,22 @@ async fn subscribes(daemon: &Daemon, name: header::HeaderName, value: String) ->
         daemon.post(ROUTE_BUS_SEND, &message).await.status(),
         StatusCode::OK
     );
-    let text = tokio::time::timeout(Duration::from_secs(10), async {
+    // A running agent has events of its own, which may come first.
+    tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(frame) = socket.next().await {
-            if let Message::Text(text) = frame.expect("ws frame") {
-                return text;
+            let Message::Text(text) = frame.expect("ws frame") else {
+                continue;
+            };
+            let event: DaemonEvent = serde_json::from_str(&text).expect("a daemon event");
+            if let DaemonEvent::BusMessage { message } = &event {
+                assert_eq!(message.body, "ping", "{event:?}");
+                return;
             }
         }
         panic!("`/ws` closed\n{}", daemon.log());
     })
     .await
-    .unwrap_or_else(|_| panic!("`/ws` lost the first event\n{}", daemon.log()));
-    let event: DaemonEvent = serde_json::from_str(&text).expect("a daemon event");
-    assert!(
-        matches!(&event, DaemonEvent::BusMessage { message } if message.body == "ping"),
-        "{event:?}"
-    );
+    .unwrap_or_else(|_| panic!("`/ws` lost the first message\n{}", daemon.log()));
     selected
 }
 
@@ -780,10 +873,19 @@ async fn refusal(daemon: &Daemon, query: &str, headers: &[(&str, String)]) -> (S
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ws_takes_the_operator_token_from_a_header_or_a_subprotocol_only() {
+    let mocks = tempfile::tempdir().expect("mock dir");
     let repo = workspace_repo();
     let daemon = Daemon::start(&repo.root).await;
     let operator = daemon.operator.token.clone();
     let agent = daemon.agent.token.clone();
+    let own = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "worker-1",
+        AgentRole::Lead,
+        None,
+    )
+    .await;
 
     let by_header = format!("Bearer {operator}");
     let selected = subscribes(&daemon, header::AUTHORIZATION, by_header).await;
@@ -800,6 +902,8 @@ async fn ws_takes_the_operator_token_from_a_header_or_a_subprotocol_only() {
     for (what, header, token) in [
         ("agent header", "Authorization", &agent),
         ("agent subprotocol", "Sec-WebSocket-Protocol", &agent),
+        ("own header", "Authorization", &own),
+        ("own subprotocol", "Sec-WebSocket-Protocol", &own),
         ("wrong header", "Authorization", &WRONG_TOKEN.to_string()),
         (
             "wrong subprotocol",
@@ -813,7 +917,7 @@ async fn ws_takes_the_operator_token_from_a_header_or_a_subprotocol_only() {
             ws_protocols_for(token)
         };
         let (status, body) = refusal(&daemon, "", &[(header, value)]).await;
-        let expected = if *token == agent {
+        let expected = if *token == agent || *token == own {
             (StatusCode::FORBIDDEN, API_CODE_OPERATOR_REQUIRED)
         } else {
             (StatusCode::UNAUTHORIZED, API_CODE_UNAUTHORIZED)
@@ -826,7 +930,7 @@ async fn ws_takes_the_operator_token_from_a_header_or_a_subprotocol_only() {
         );
     }
 
-    for (what, token) in [("operator", &operator), ("agent", &agent)] {
+    for (what, token) in [("operator", &operator), ("agent", &agent), ("own", &own)] {
         let (status, body) = refusal(&daemon, &format!("?token={token}"), &[]).await;
         assert_eq!(
             status,
@@ -1040,8 +1144,8 @@ fn assert_not_refused(what: &str, (status, body): &(StatusCode, String)) {
     );
 }
 
-async fn assert_rpc_operator_only(daemon: &Daemon, method: &str, params: Value) {
-    let answer = rpc(daemon, &daemon.agent.token, method, params).await;
+async fn assert_rpc_operator_only(daemon: &Daemon, token: &str, method: &str, params: Value) {
+    let answer = rpc(daemon, token, method, params).await;
     assert_eq!(
         rpc_error(&answer),
         Ok(Some((
@@ -1069,9 +1173,18 @@ async fn team_up(daemon: &Daemon, team: &str) {
 /// A message with no sender is stored as the operator's, so an agent has to name itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_cannot_post_as_the_operator() {
+    let mocks = tempfile::tempdir().expect("mock dir");
     let repo = workspace_repo();
     let daemon = Daemon::start(&repo.root).await;
-    let (agent, operator) = (daemon.agent.token.clone(), daemon.operator.token.clone());
+    let agent = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "worker-1",
+        AgentRole::Worker,
+        None,
+    )
+    .await;
+    let operator = daemon.operator.token.clone();
 
     for from in [
         None,
@@ -1093,7 +1206,7 @@ async fn an_agent_cannot_post_as_the_operator() {
         };
         let refused = post_as(&daemon, &agent, ROUTE_BUS_SEND, &message("forged")).await;
         assert_operator_only(&format!("bus/send from {from:?}"), &refused);
-        assert_rpc_operator_only(&daemon, "bus.send", message("forged over rpc")).await;
+        assert_rpc_operator_only(&daemon, &agent, "bus.send", message("forged over rpc")).await;
 
         let (status, body) = post_as(&daemon, &operator, ROUTE_BUS_SEND, &message("real")).await;
         assert_eq!(status, StatusCode::OK, "operator from {from:?}: {body}");
@@ -1113,12 +1226,23 @@ async fn an_agent_cannot_post_as_the_operator() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_cannot_choose_the_program_that_team_control_runs() {
     // The stub `claude` is for a daemon that lets one of these through.
+    let mocks = tempfile::tempdir().expect("mock dir");
     let stub = StubCli::new();
     let (repo, daemon, _) = seeded_with_env(&[("PATH", stub.path.as_os_str())]).await;
     let stopped = daemon
         .post(&format!("{ROUTE_AGENTS}/victim-stop/stop"), &json!({}))
         .await;
     assert_eq!(stopped.status(), StatusCode::OK);
+
+    // The Lead that asks.
+    let lead = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "lead",
+        AgentRole::Lead,
+        None,
+    )
+    .await;
 
     let program = repo.root.join("no-such-cli").display().to_string();
     let spawn = |name: &str, extra: Value| {
@@ -1239,7 +1363,7 @@ async fn an_agent_cannot_choose_the_program_that_team_control_runs() {
     ];
 
     for (what, reason, body) in &cases {
-        let answer = post_as(&daemon, &daemon.agent.token, ROUTE_TEAM_CONTROL, body).await;
+        let answer = post_as(&daemon, &lead, ROUTE_TEAM_CONTROL, body).await;
         assert_operator_only(what, &answer);
         assert!(answer.1.contains(reason), "{what}: {}", answer.1);
     }
@@ -1262,21 +1386,24 @@ async fn an_agent_cannot_choose_the_program_that_team_control_runs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_cannot_fork_onto_a_cli_off_the_allowlist() {
+    let mocks = tempfile::tempdir().expect("mock dir");
     let repo = workspace_repo();
     run_rly_ok(&repo.root, &["checkpoint", "ws-a", "-m", "seed"]);
     let daemon = Daemon::start(&repo.root).await;
+    let own = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "worker-a",
+        AgentRole::Worker,
+        Some("ws-a"),
+    )
+    .await;
     let fork = |name: &str| {
         json!({ "workspace": "ws-a", "new_name": name,
                 "compute": { "cli": "not-an-agent-cli", "model": "x", "effort": "low" } })
     };
 
-    let answer = post_as(
-        &daemon,
-        &daemon.agent.token,
-        ROUTE_FORK,
-        &fork("agent-fork"),
-    )
-    .await;
+    let answer = post_as(&daemon, &own, ROUTE_FORK, &fork("agent-fork")).await;
     assert_operator_only("fork onto another CLI", &answer);
     assert!(!repo.root.join(".relay/workspaces/agent-fork").exists());
 
@@ -1284,17 +1411,11 @@ async fn an_agent_cannot_fork_onto_a_cli_off_the_allowlist() {
     spawn_dry_run(&daemon, "worker-1").await;
     let for_another =
         |name: &str| json!({ "workspace": "ws-a", "new_name": name, "agent_id": "worker-1" });
-    let answer = post_as(
-        &daemon,
-        &daemon.agent.token,
-        ROUTE_FORK,
-        &for_another("agent-fork-2"),
-    )
-    .await;
+    let answer = post_as(&daemon, &own, ROUTE_FORK, &for_another("agent-fork-2")).await;
     assert_operator_only("fork for another agent", &answer);
     assert!(!repo.root.join(".relay/workspaces/agent-fork-2").exists());
     let named_like_it = json!({ "workspace": "ws-a", "new_name": "worker-1" });
-    let answer = post_as(&daemon, &daemon.agent.token, ROUTE_FORK, &named_like_it).await;
+    let answer = post_as(&daemon, &own, ROUTE_FORK, &named_like_it).await;
     assert_operator_only("fork named like an agent", &answer);
     let answer = post_as(
         &daemon,
@@ -1319,8 +1440,18 @@ async fn an_agent_cannot_fork_onto_a_cli_off_the_allowlist() {
 /// A handoff of an agent that is not running starts a program for it: a spawn without approval.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agents_handoff_does_not_start_a_program() {
+    let mocks = tempfile::tempdir().expect("mock dir");
     let (repo, daemon, _) = seeded().await;
-    let (agent, operator) = (daemon.agent.token.clone(), daemon.operator.token.clone());
+    // A Lead, which may ask for the handoff of others, so that only "not running" refuses it.
+    let agent = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "lead",
+        AgentRole::Lead,
+        None,
+    )
+    .await;
+    let operator = daemon.operator.token.clone();
     let body = json!({ "summary": "wake up", "force": false });
 
     // A stopped agent. It was a dry run, so is whatever a handoff would start.
@@ -1332,7 +1463,7 @@ async fn an_agents_handoff_does_not_start_a_program() {
     let answer = post_as(&daemon, &agent, &path, &body).await;
     assert_operator_only("handoff of a stopped agent", &answer);
     let params = json!({ "agent_id": "victim-stop", "summary": "wake up", "force": false });
-    assert_rpc_operator_only(&daemon, "agents.handoff", params).await;
+    assert_rpc_operator_only(&daemon, &agent, "agents.handoff", params).await;
     assert_eq!(handoffs_of(&daemon, "victim-stop").await, 0);
     let info: RuntimeAgentInfo = daemon
         .get_json(&format!("{ROUTE_AGENTS}/victim-stop"))
@@ -1346,7 +1477,7 @@ async fn an_agents_handoff_does_not_start_a_program() {
     let answer = post_as(&daemon, &agent, &unknown, &body).await;
     assert_operator_only("handoff of an unknown name", &answer);
     let params = json!({ "agent_id": "nobody-here", "summary": "wake up", "force": false });
-    assert_rpc_operator_only(&daemon, "agents.handoff", params).await;
+    assert_rpc_operator_only(&daemon, &agent, "agents.handoff", params).await;
     let answer = post_as(&daemon, &operator, &unknown, &body).await;
     assert_eq!(answer.0, StatusCode::NOT_FOUND, "{answer:?}");
 
@@ -1363,7 +1494,7 @@ async fn an_agents_handoff_does_not_start_a_program() {
     let answer = post_as(&daemon, &agent, &path, &body).await;
     assert_operator_only("handoff of a name with no agent", &answer);
     let params = json!({ "agent_id": "worker-a", "summary": "wake up", "force": false });
-    assert_rpc_operator_only(&daemon, "agents.handoff", params).await;
+    assert_rpc_operator_only(&daemon, &agent, "agents.handoff", params).await;
     let pending: Vec<PendingApproval> = daemon.get_json(ROUTE_APPROVALS).await;
     assert!(pending.is_empty(), "{pending:?}");
     assert!(!agent_ids(&daemon).await.contains(&"worker-a".to_string()));
@@ -1376,9 +1507,17 @@ async fn an_agents_handoff_does_not_start_a_program() {
 /// cannot be a dry run, so where no approval is asked for it starts a program: the stub.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agents_team_control_needs_approval_only_under_supervision() {
+    let mocks = tempfile::tempdir().expect("mock dir");
     let stub = StubCli::new();
     let (repo, daemon, _) = seeded_with_env(&[("PATH", stub.path.as_os_str())]).await;
-    let agent = daemon.agent.token.clone();
+    let agent = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "lead",
+        AgentRole::Lead,
+        None,
+    )
+    .await;
     // With the arguments of a permission mode, which an agent may ask for.
     let spawn = |name: &str| {
         json!({ "caller_agent_id": "lead", "caller_role": AgentRole::Lead, "action": "spawn",
@@ -1429,21 +1568,58 @@ async fn an_agents_team_control_needs_approval_only_under_supervision() {
 /// The gate prompts the agent of a checkpoint and a promote's commit names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agents_checkpoint_cannot_name_another_agent() {
+    let mocks = tempfile::tempdir().expect("mock dir");
     let repo = workspace_repo();
     let daemon = Daemon::start(&repo.root).await;
-    spawn_dry_run(&daemon, "worker-1").await;
-    let checkpoint = |workspace: &str| json!({ "workspace": workspace, "summary": "named", "agent_id": "worker-1" });
+    let own = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "worker-1",
+        AgentRole::Worker,
+        None,
+    )
+    .await;
+    let checkpoint = |workspace: &str, name: Option<&str>| {
+        let mut body = json!({ "workspace": workspace, "summary": "named" });
+        if let Some(name) = name {
+            body["agent_id"] = json!(name);
+        }
+        body
+    };
 
-    for (what, token, workspace, expected) in [
-        ("another's", &daemon.agent.token, "ws-a", "worker-a"),
-        ("its own", &daemon.agent.token, "worker-1", "worker-1"),
-        ("the operator's", &daemon.operator.token, "ws-a", "worker-1"),
+    let before = list_state_nodes(&repo.root).len();
+    for (what, workspace, name) in [
+        ("another's workspace", "ws-a", Some("worker-1")),
+        ("another's workspace and name", "ws-a", Some("worker-a")),
+        ("another's name", "worker-1", Some("worker-a")),
     ] {
-        let (status, body) =
-            post_as(&daemon, token, ROUTE_CHECKPOINTS, &checkpoint(workspace)).await;
-        assert_eq!(status, StatusCode::OK, "{what}: {body}");
-        let answer: CheckpointApiResponse = serde_json::from_str(&body).expect("checkpoint");
-        assert_eq!(answer.node.agent_id, expected, "{what}: {body}");
+        let body = checkpoint(workspace, name);
+        let (status, text) = post_as(&daemon, &own, ROUTE_CHECKPOINTS, &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {text}");
+        assert_eq!(
+            code_of(&text).as_deref(),
+            Some(API_CODE_OTHER_AGENT),
+            "{what}: {text}"
+        );
+    }
+    assert_eq!(list_state_nodes(&repo.root).len(), before);
+
+    for (what, token, workspace, name, expected) in [
+        ("its own", &own, "worker-1", Some("worker-1"), "worker-1"),
+        ("its own, unnamed", &own, "worker-1", None, "worker-1"),
+        (
+            "the operator's",
+            &daemon.operator.token,
+            "ws-a",
+            Some("worker-1"),
+            "worker-1",
+        ),
+    ] {
+        let body = checkpoint(workspace, name);
+        let (status, text) = post_as(&daemon, token, ROUTE_CHECKPOINTS, &body).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {text}");
+        let answer: CheckpointApiResponse = serde_json::from_str(&text).expect("checkpoint");
+        assert_eq!(answer.node.agent_id, expected, "{what}: {text}");
     }
     daemon.stop();
 }

@@ -204,7 +204,7 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
     let invariant = "DECISION-01: All auth tokens must use constant-time comparison";
     let bus_resp = client
         .post(format!("{base}{ROUTE_BUS_SEND}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&BusSendRequest {
             channel: CHANNEL_TEAM_DECISIONS.to_string(),
             body: invariant.to_string(),
@@ -310,6 +310,7 @@ async fn slice2_exit_criteria_autonomous_handoff_and_cross_vendor_escalation() {
             ],
             cli_binary_override: Some(mock_agy.clone()),
             force: true,
+            permission_mode: None,
         })
         .send()
         .await

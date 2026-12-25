@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use rly_core::{
     format_handoff_system_prompt, new_ulid, now_ms, AdapterMode, AgentAdapter, AgentMessage,
-    AgentStatus, ComputeEvent, GitPlumbing, HandoffOutcome, HandoffRequest, Result, RlyError,
-    RuntimeAgentInfo, SpawnConfig, StateNode, StateStore, StreamEvent, VerificationState,
+    AgentStatus, AgentToken, ComputeEvent, GitPlumbing, HandoffOutcome, HandoffRequest, Result,
+    RlyError, RuntimeAgentInfo, SpawnConfig, StateNode, StateStore, StreamEvent, VerificationState,
     CHANNEL_HANDOFFS,
 };
 use tokio::sync::{broadcast, Mutex, RwLock};
@@ -19,6 +19,17 @@ use crate::adapters::{
 };
 use crate::handoff::{compile_handoff_brief, validate_handoff_brief};
 use crate::process::{ChildStdinWriter, ManagedChild};
+
+/// What the caller of a handoff decides about the process it starts.
+/// `None`: as in the configuration of the tracked agent.
+#[derive(Debug, Clone, Default)]
+pub struct Successor {
+    pub cli_binary_override: Option<PathBuf>,
+    /// For the new CLI, final: not translated again.
+    pub extra_args: Option<Vec<String>>,
+    pub agent_token: Option<AgentToken>,
+    pub operator_dir: Option<PathBuf>,
+}
 
 struct ManagedAgent {
     info: RuntimeAgentInfo,
@@ -515,6 +526,22 @@ impl RuntimeManager {
         cli_binary_override: Option<PathBuf>,
         dry_run: bool,
     ) -> Result<HandoffOutcome> {
+        let successor = Successor {
+            cli_binary_override,
+            ..Successor::default()
+        };
+        self.execute_handoff_as(req, successor, dry_run).await
+    }
+
+    /// [`Self::execute_handoff`] with what `successor` says about the new process. It is how a
+    /// token reaches the successor of an agent that is not tracked here (after an `rlyd` restart)
+    /// or whose token has changed since it was stopped.
+    pub async fn execute_handoff_as(
+        &self,
+        req: HandoffRequest,
+        successor: Successor,
+        dry_run: bool,
+    ) -> Result<HandoffOutcome> {
         // Resolve existing agent snapshot and mark as HandingOff if tracked.
         let existing_snapshot = {
             let mut guard = self.agents.write().await;
@@ -644,8 +671,8 @@ impl RuntimeManager {
 
         // 6. Respawn target CLI/model/effort in the same workspace at S_k with HandoffBrief seeded.
         let system_prompt = format_handoff_system_prompt(&brief, &pinned_decision_msgs);
-        let carried_override = if cli_binary_override.is_some() {
-            cli_binary_override
+        let carried_override = if successor.cli_binary_override.is_some() {
+            successor.cli_binary_override
         } else if new_compute.cli.eq_ignore_ascii_case(&previous_compute.cli) {
             prev_spawn_config
                 .as_ref()
@@ -679,12 +706,25 @@ impl RuntimeManager {
                 .map(|c| c.env.clone())
                 .unwrap_or_default(),
             cli_binary_override: carried_override,
-            extra_args: prev_spawn_config
-                .as_ref()
-                .map(|c| {
-                    carry_extra_args(&c.extra_args, &previous_compute.cli, &new_compute.cli)
-                })
-                .unwrap_or_default(),
+            extra_args: successor.extra_args.unwrap_or_else(|| {
+                prev_spawn_config
+                    .as_ref()
+                    .map(|c| {
+                        carry_extra_args(&c.extra_args, &previous_compute.cli, &new_compute.cli)
+                    })
+                    .unwrap_or_default()
+            }),
+            // The token stands for the agent's name, which the successor keeps.
+            agent_token: successor.agent_token.or_else(|| {
+                prev_spawn_config
+                    .as_ref()
+                    .and_then(|c| c.agent_token.clone())
+            }),
+            operator_dir: successor.operator_dir.or_else(|| {
+                prev_spawn_config
+                    .as_ref()
+                    .and_then(|c| c.operator_dir.clone())
+            }),
         };
 
         let respawned_info = self
@@ -871,6 +911,8 @@ mod tests {
             env: BTreeMap::new(),
             cli_binary_override: None,
             extra_args: Vec::new(),
+            agent_token: None,
+            operator_dir: None,
         };
 
         let info = mgr.spawn_agent(cfg, true).await.expect("dry-run spawn");
@@ -998,6 +1040,8 @@ mod tests {
                         &stdin_log,
                     )),
                     extra_args: Vec::new(),
+                    agent_token: None,
+                    operator_dir: None,
                 },
                 false,
             )
@@ -1037,6 +1081,63 @@ mod tests {
             assert!(first.ends_with("\n\n---\n\nfirst"), "{first}");
             assert_eq!(second, "second");
         }
+    }
+
+    #[tokio::test]
+    async fn a_handoff_gives_the_successor_what_the_caller_says() {
+        let dir = tempdir().expect("tempdir");
+        let (store, git, ws) = init_test_repo(dir.path());
+        let mgr = RuntimeManager::new(dir.path(), store, git);
+        let request = |cli: &str| HandoffRequest {
+            agent_id: "worker-backend".to_string(),
+            workspace_id: ws.id.clone(),
+            trigger: HandoffTrigger::ComputeEscalation,
+            pinned_objective: "Finish".to_string(),
+            summary: None,
+            ruled_out_paths: Vec::new(),
+            next_actions: Vec::new(),
+            target_compute: Some(ComputeProfile {
+                cli: cli.to_string(),
+                ..ws.compute.clone()
+            }),
+        };
+        let successor = |token: &str| Successor {
+            cli_binary_override: Some("mock-cli".into()),
+            extra_args: Some(vec!["--permission-mode".into(), "plan".into()]),
+            agent_token: Some(AgentToken::new(token)),
+            operator_dir: Some(dir.path().join("operator")),
+        };
+        let tracked = || async {
+            mgr.agents.read().await["worker-backend"]
+                .spawn_config
+                .clone()
+        };
+
+        // Not tracked, as after an `rlyd` restart. The arguments are not translated.
+        mgr.execute_handoff_as(request("agy"), successor("first"), true)
+            .await
+            .expect("handoff of an untracked agent");
+        let config = tracked().await;
+        assert_eq!(config.agent_token, Some(AgentToken::new("first")));
+        assert_eq!(config.operator_dir, Some(dir.path().join("operator")));
+        assert_eq!(config.cli_binary_override, Some("mock-cli".into()));
+        assert_eq!(config.extra_args, ["--permission-mode", "plan"]);
+
+        // Stopped, and given a new token.
+        mgr.stop_agent("worker-backend").await.expect("stop");
+        mgr.execute_handoff_as(request("claude"), successor("second"), true)
+            .await
+            .expect("handoff of a stopped agent");
+        assert_eq!(tracked().await.agent_token, Some(AgentToken::new("second")));
+
+        // Nothing said: as in the tracked configuration.
+        mgr.execute_handoff_as(request("claude"), Successor::default(), true)
+            .await
+            .expect("handoff");
+        let config = tracked().await;
+        assert_eq!(config.agent_token, Some(AgentToken::new("second")));
+        assert_eq!(config.cli_binary_override, Some("mock-cli".into()));
+        assert_eq!(config.extra_args, ["--permission-mode", "plan"]);
     }
 
     #[tokio::test]
@@ -1093,6 +1194,8 @@ mod tests {
 
         let claude_mock =
             write_mock_stream_script(scripts_dir.path(), "mock-claude", "sess_claude_1", None);
+        let token = AgentToken::new("worker-backend-token");
+        let operator = scripts_dir.path().join("operator");
         let prompt_dump = scripts_dir.path().join("respawned_prompt.txt");
         let agy_mock = write_mock_stream_script(
             scripts_dir.path(),
@@ -1127,6 +1230,8 @@ mod tests {
                     env: BTreeMap::new(),
                     cli_binary_override: Some(claude_mock),
                     extra_args: vec!["--permission-mode".into(), "acceptEdits".into()],
+                    agent_token: Some(token.clone()),
+                    operator_dir: Some(operator.clone()),
                 },
                 false,
             )
@@ -1238,6 +1343,19 @@ mod tests {
                 .extra_args,
             ["--mode", "accept-edits"]
         );
+        // The successor runs under the same name, with the same token and operator folder.
+        {
+            let agents = mgr.agents.read().await;
+            let successor = &agents["worker-backend"].spawn_config;
+            assert_eq!(successor.agent_token.as_ref(), Some(&token));
+            assert_eq!(successor.operator_dir.as_ref(), Some(&operator));
+        }
+        let bridge = fs::read_to_string(
+            dir.path()
+                .join(".relay/runtime/worker-backend/.agents/plugins/relay/mcp_config.json"),
+        )
+        .expect("successor's MCP config");
+        assert!(bridge.contains(token.expose()), "{bridge}");
         assert_eq!(updated_ws.compute, target_compute);
 
         // 3. HandoffBrief persisted, bounded, and posted to #handoffs + ComputeEvent logged.

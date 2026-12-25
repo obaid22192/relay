@@ -91,6 +91,7 @@ fn escalate_by_lead(target: &str, cli: &str, binary: PathBuf) -> TeamControlRequ
             next_actions: Vec::new(),
             cli_binary_override: Some(binary),
             force: false,
+            permission_mode: None,
         }),
         reason: Some("need more".to_string()),
     }

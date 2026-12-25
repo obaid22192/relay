@@ -9,7 +9,7 @@ use rly_core::{
 };
 
 use crate::promote::{self, PromotePlan};
-use crate::{ancestry, ShadowGateEngine, SHADOW_INDEX_ID};
+use crate::{ancestry, ShadowGateEngine};
 
 /// Store metadata key: `[target_branch, workspace_id | null]`, empty when nothing is asked for.
 const REQUEST_META_KEY: &str = "reverify_request";
@@ -155,8 +155,7 @@ impl ShadowGateEngine {
                 store.set_meta(promote::SHADOW_BASE_META_KEY, &plan.target_tree)?;
             }
         }
-        self.git
-            .materialize_tree(SHADOW_INDEX_ID, shadow_path, shadow_main)?;
+        self.materialize_shadow(shadow_path, shadow_main)?;
         self.post_gate_event(&latest.id, summary)?;
         clear(store)?;
 

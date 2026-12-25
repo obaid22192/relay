@@ -472,6 +472,9 @@ async fn handle_stream_event(state: &Arc<DaemonState>, observed: Observed) {
         return;
     }
     let (agent_id, pid, event) = (observed.agent_id.as_str(), observed.pid, observed.event);
+    if matches!(event, StreamEvent::Exited { .. }) {
+        state.forget_if_ended(agent_id).await;
+    }
 
     let updated_telemetry = {
         if !state.telemetry.read().await.contains_key(agent_id) {
@@ -797,6 +800,7 @@ async fn evaluate_policy_and_act(
         return Ok((None, None));
     };
 
+    let respawn = policy_record.respawn();
     let handoff_req = HandoffRequest {
         agent_id: agent_id.to_string(),
         workspace_id: tel.workspace_id,
@@ -813,13 +817,7 @@ async fn evaluate_policy_and_act(
         governance_mode == GovernanceMode::Autonomous && strategy == "auto_handoff_respawn";
 
     if should_auto_execute {
-        let outcome = state
-            .handoff_unless_running(
-                handoff_req,
-                policy_record.cli_binary_override,
-                policy_record.dry_run,
-            )
-            .await?;
+        let outcome = state.handoff_unless_running(handoff_req, respawn).await?;
         return Ok((outcome, None));
     }
 
@@ -830,25 +828,20 @@ async fn evaluate_policy_and_act(
         .read()
         .await
         .values()
-        .find(|(a, _)| {
-            !a.resolved && a.agent_id == agent_id && a.kind == ApprovalKind::ContextHandoff
-        })
-        .map(|(a, _)| a.clone())
+        .map(|entry| &entry.approval)
+        .find(|a| !a.resolved && a.agent_id == agent_id && a.kind == ApprovalKind::ContextHandoff)
+        .cloned()
     {
         return Ok((None, Some(existing)));
     }
 
     let approval = state
         .create_pending_approval(
-            ApprovalKind::ContextHandoff,
-            agent_id,
-            trigger_reason,
             None,
-            Some(trigger_kind),
+            trigger_reason,
             DeferredApprovalAction::Handoff {
                 request: handoff_req,
-                cli_binary_override: policy_record.cli_binary_override,
-                dry_run: policy_record.dry_run,
+                respawn,
             },
         )
         .await;

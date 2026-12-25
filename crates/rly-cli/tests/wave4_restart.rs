@@ -257,6 +257,7 @@ async fn restart_continues_self_heal_attempts_and_persists_exhausted_and_healed_
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: true,
@@ -680,6 +681,7 @@ async fn restart_preserves_open_prompt_and_auto_checkpoints_when_turn_finishes()
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: true,
@@ -1164,6 +1166,7 @@ async fn startup_runs_leftover_ready_queue_once_when_auto_run_enabled() {
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: false,
@@ -1278,6 +1281,7 @@ async fn startup_runs_leftover_ready_queue_once_when_auto_run_enabled() {
 async fn daemon_stop_during_slow_verification_returns_promptly_reaps_tree_and_leaves_candidate_queued(
 ) {
     let marker_dir = TempDir::new().expect("marker dir");
+    common::open_to_the_gate(marker_dir.path());
     let pid_file = marker_dir.path().join("verifier_pids.txt");
 
     #[cfg(windows)]
@@ -1298,6 +1302,7 @@ async fn daemon_stop_during_slow_verification_returns_promptly_reaps_tree_and_le
             command: slow_cmd,
             timeout_secs: 120,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: false,
@@ -1414,6 +1419,7 @@ async fn daemon_stop_during_slow_verification_returns_promptly_reaps_tree_and_le
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: false,
@@ -1469,6 +1475,7 @@ async fn restart_persists_self_heal_independently_for_one_agent_with_two_failing
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: false,

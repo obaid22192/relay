@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 use axum::response::IntoResponse;
 use reqwest::StatusCode;
 use rly_core::{
-    new_ulid, write_default_config, AgentRole, ApiErrorBody, ApiHandoffRequest, ContextPolicy,
-    GitCliPlumbing, GitPlumbing, GovernanceMode, HandoffTrigger, HookPreEditResponse,
-    LeaseReleaseRequest, LeaseReleaseResponse, PromoteApiRequest, PromoteResult, RelayConfig,
-    RlyError, SelfHealPhase, StreamEvent, TelemetryConfig, TelemetryIngestRequest,
-    TelemetryIngestResponse, TokenScope, TokenUsage, VerificationState, WorkspaceStatus,
-    CHANNEL_GATE_EVENTS, CHANNEL_HANDOFFS, DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_RELEASED_FILES,
-    DAEMON_NS_SELF_HEAL, RELAY_CONFIG_FILE, ROUTE_GATE_RUN, ROUTE_LEASES_RELEASE, ROUTE_PROMOTE,
-    RPC_PROMOTE, SEMANTIC_ALERT_PREFIX,
+    new_ulid, write_default_config, AgentRole, ApiErrorBody, ApiHandoffRequest, Caller,
+    ContextPolicy, GitCliPlumbing, GitPlumbing, GovernanceMode, HandoffTrigger,
+    HookPreEditResponse, LeaseReleaseRequest, LeaseReleaseResponse, PromoteApiRequest,
+    PromoteResult, RelayConfig, RlyError, SelfHealPhase, StreamEvent, TelemetryConfig,
+    TelemetryIngestRequest, TelemetryIngestResponse, TokenUsage, VerificationState,
+    WorkspaceStatus, CHANNEL_GATE_EVENTS, CHANNEL_HANDOFFS, DAEMON_NS_OPEN_PROMPTS,
+    DAEMON_NS_RELEASED_FILES, DAEMON_NS_SELF_HEAL, RELAY_CONFIG_FILE, ROUTE_GATE_RUN,
+    ROUTE_LEASES_RELEASE, ROUTE_PROMOTE, RPC_PROMOTE, SEMANTIC_ALERT_PREFIX,
 };
 use rly_runtime::is_pid_alive;
 use serde_json::json;
@@ -25,8 +25,8 @@ use tempfile::TempDir;
 use crate::routes::ApiError;
 use crate::selfheal::SELF_HEAL_TAG;
 use crate::slice3_tests::{
-    eventually, gate_config, lease_config, no_watcher, small_usage, Fixture, CHECKOUT,
-    CHECKOUT_TS_EDITED, SESSION, SESSION_TS_EDITED,
+    eventually, gate_config, lease_config, no_watcher, open_to_the_gate, small_usage, Fixture,
+    CHECKOUT, CHECKOUT_TS_EDITED, SESSION, SESSION_TS_EDITED,
 };
 use crate::telemetry::CONTEXT_POLICY_AGENT;
 use crate::tests::run_git;
@@ -456,7 +456,7 @@ impl Fixture {
             force: false,
         };
         self.state
-            .handoff_agent(TokenScope::Operator, "worker-1", request)
+            .handoff_agent(&Caller::Operator, "worker-1", request)
             .await
             .expect("handoff");
     }
@@ -936,6 +936,7 @@ async fn leftover_queue_is_run_once_on_start() {
 
 /// Writes its pid to `pid_file`, then takes a minute.
 pub(crate) fn slow_check(pid_file: &Path) -> String {
+    open_to_the_gate(pid_file.parent().expect("parent"));
     let file = pid_file.display();
     if cfg!(windows) {
         format!(

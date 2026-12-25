@@ -92,6 +92,8 @@ impl AgentAdapter for ClaudeAdapter {
             }
         }
 
+        super::add_agent_token(&mut env, config);
+
         Ok(CommandSpec {
             program,
             args,

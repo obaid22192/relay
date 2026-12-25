@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use rly_core::{
-    load_config, AdapterMode, AgentAdapter, CommandSpec, Result, SpawnConfig, StreamEvent,
+    load_config, AdapterMode, AgentAdapter, CommandSpec, Confinement, Result, SpawnConfig,
+    StreamEvent,
 };
 use serde_json::{json, Value};
 use tracing::warn;
@@ -26,6 +27,23 @@ pub struct AntigravityAdapter;
 /// have no network, and some build tools fail in it (`link.exe` on Windows), so the project's
 /// verification command alone may leave it.
 pub(crate) fn is_confined(env: &BTreeMap<String, String>) -> bool {
+    confinement_env_on(env)
+}
+
+/// How confined an agent on `cli` in `mode` is, started with `env` (a `SpawnConfig::env`; the
+/// daemon's own environment is read too). Only a headless `agy` is confined: a CLI in a
+/// terminal gets none of Relay's settings (`KNOWN-LIMITS.md` 6.1 b).
+pub fn confinement_of(cli: &str, mode: AdapterMode, env: &BTreeMap<String, String>) -> Confinement {
+    // The names under which `AntigravityAdapter`, and so its confinement, is picked.
+    let agy = super::adapter_for_cli(cli).cli_name() == "agy";
+    if agy && mode == AdapterMode::StructuredStream && confinement_env_on(env) {
+        Confinement::Confined
+    } else {
+        Confinement::Unconfined
+    }
+}
+
+fn confinement_env_on(env: &BTreeMap<String, String>) -> bool {
     let value = env
         .get(AGY_CONFINE_ENV)
         .cloned()
@@ -95,14 +113,33 @@ pub(crate) fn agy_system_prompt(repo_root: &Path, config: &SpawnConfig) -> Optio
     Some(parts.join("\n\n")).filter(|text| !text.is_empty())
 }
 
-/// Drop the options with which `agy` would approve by itself what confinement refuses.
+/// Drop the options with which `agy` would undo confinement: approve by itself what it refuses,
+/// or turn the sandbox off.
 fn without_self_approval(args: &[String]) -> Vec<String> {
     let mut kept = Vec::with_capacity(args.len());
     let mut rest = args.iter().peekable();
     while let Some(arg) = rest.next() {
-        let dropped = match arg.as_str() {
-            "--mode=auto" | "--dangerously-skip-permissions" => true,
-            "--mode" => rest.next_if(|value| value.as_str() == "auto").is_some(),
+        // `-x`, `--x` and `--x=value` are one option.
+        let (name, value) = match arg.strip_prefix('-') {
+            Some(option) => {
+                let option = option.strip_prefix('-').unwrap_or(option);
+                match option.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (option, None),
+                }
+            }
+            None => ("", None),
+        };
+        let off = value.is_some_and(|value| {
+            matches!(value.to_ascii_lowercase().as_str(), "false" | "f" | "0")
+        });
+        let dropped = match name {
+            "dangerously-skip-permissions" => !off,
+            "sandbox" => off,
+            "mode" => match value {
+                Some(value) => value == "auto",
+                None => rest.next_if(|value| value.as_str() == "auto").is_some(),
+            },
             _ => false,
         };
         if dropped {
@@ -209,6 +246,8 @@ impl AgentAdapter for AntigravityAdapter {
                     .or_insert_with(|| sys_prompt.clone());
             }
         }
+
+        super::add_agent_token(&mut env, config);
 
         Ok(CommandSpec {
             program,
@@ -629,4 +668,119 @@ fn parse_acp_envelope(val: &Value) -> Option<StreamEvent> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use rly_core::{AgentRole, ComputeProfile, EffortLevel};
+
+    use super::super::adapter_for_cli;
+    use super::*;
+
+    fn config(cli: &str, mode: AdapterMode, confine: &str) -> SpawnConfig {
+        SpawnConfig {
+            agent_id: "w1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            workspace_path: "/repo/.relay/workspaces/w1".into(),
+            role: AgentRole::Worker,
+            compute: ComputeProfile {
+                cli: cli.to_string(),
+                model: "default".to_string(),
+                effort: EffortLevel::Medium,
+            },
+            mode,
+            initial_prompt: None,
+            append_system_prompt: None,
+            mcp_config_path: None,
+            settings_path: None,
+            json_schema: None,
+            resume_session_id: None,
+            agy_mode: None,
+            env: BTreeMap::from([(AGY_CONFINE_ENV.to_string(), confine.to_string())]),
+            cli_binary_override: None,
+            extra_args: Vec::new(),
+            agent_token: None,
+            operator_dir: None,
+        }
+    }
+
+    #[test]
+    fn only_a_headless_agy_with_confinement_on_is_confined() {
+        use AdapterMode::{InteractivePty, StructuredStream};
+
+        for cli in [
+            "agy",
+            "AGY",
+            " Antigravity ",
+            "claude",
+            "claude-code",
+            "pty",
+            "bash",
+        ] {
+            for mode in [StructuredStream, InteractivePty] {
+                for confine in ["on", "off", " OFF ", "0", "false"] {
+                    let config = config(cli, mode, confine);
+                    // As `RuntimeManager` picks the adapter; only a confined command has the
+                    // sandbox.
+                    let sandboxed = mode == StructuredStream
+                        && adapter_for_cli(cli)
+                            .build_command(&config)
+                            .unwrap()
+                            .args
+                            .iter()
+                            .any(|arg| arg == "--sandbox");
+                    let expected = if sandboxed {
+                        Confinement::Confined
+                    } else {
+                        Confinement::Unconfined
+                    };
+                    assert_eq!(
+                        confinement_of(cli, mode, &config.env),
+                        expected,
+                        "{cli} {mode:?} {confine}"
+                    );
+                    let agy = ["agy", "AGY", " Antigravity "].contains(&cli);
+                    assert_eq!(
+                        sandboxed,
+                        agy && mode == StructuredStream && confine == "on"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_spelling_of_an_option_undoes_confinement() {
+        let mut config = config("agy", AdapterMode::StructuredStream, "on");
+        let undoing = [
+            "--mode=auto",
+            "-mode=auto",
+            "-mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "-dangerously-skip-permissions",
+            "--dangerously-skip-permissions=true",
+            "--sandbox=false",
+            "-sandbox=0",
+        ];
+        let harmless = [
+            "--mode",
+            "plan",
+            "--mode=accept-edits",
+            "--dangerously-skip-permissions=false",
+            "--sandbox=true",
+            "auto",
+        ];
+        config.extra_args = undoing
+            .iter()
+            .chain(&harmless)
+            .map(|a| a.to_string())
+            .collect();
+        let args = AntigravityAdapter.build_command(&config).unwrap().args;
+        let kept = &args[args.len() - harmless.len()..];
+        assert_eq!(kept, harmless);
+        for option in undoing.iter().filter(|option| **option != "auto") {
+            assert!(!args.iter().any(|arg| arg == option), "{option}: {args:?}");
+        }
+    }
 }

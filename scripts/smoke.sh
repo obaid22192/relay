@@ -240,8 +240,12 @@ cat >"$ws_checkout/src/checkout.ts" <<'EOF'
 import { UserSession, verifySession } from './auth/session'
 export function checkout(s: UserSession): number { return verifySession(s, BROKEN) ? 1 : 0 }
 EOF
+# No agent runs in this script, so there is no own token and rlyd takes no lease from this hook:
+# it has to stay quiet. The script records the edit as the operator instead, so that the lease
+# holder's warning below does not race the watcher.
 "$RLY" hook post-edit --agent worker-checkout --workspace ws-checkout \
     --file src/checkout.ts >/dev/null
+"$RLY" leases touch ws-checkout src/checkout.ts >/dev/null
 o=$("$RLY" hook pre-edit --agent worker-checkout --workspace ws-checkout --file src/util.ts 2>&1)
 hook_status=$?
 [ "$hook_status" -eq 0 ] && ! warned "$o"

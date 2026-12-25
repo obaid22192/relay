@@ -322,6 +322,11 @@ where
     fs::create_dir_all(to_fs_path(workspace_path))?;
     // Ensure `.relay/` runtime dirs inside `repo_root` never pollute canonical `git status`.
     let _ = crate::config::ensure_repo_git_excludes(repo_root);
+    let index_id = workspace_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace");
 
     let can_clone_from_repo = git.head_tree_sha().ok().as_deref() == Some(tree_sha)
         && git.is_working_tree_clean().unwrap_or(false);
@@ -353,15 +358,10 @@ where
                 let dst = workspace_path.join(rel);
                 copy_file(&src, &dst)
             })?;
-            return Ok(());
+            return git.load_index(index_id, workspace_path, tree_sha);
         }
     }
 
-    let index_id = workspace_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("workspace");
     git.materialize_tree(index_id, workspace_path, tree_sha)
 }
 
@@ -595,6 +595,40 @@ mod tests {
             driver.copy_ignored_files(&repo, &ws, &["../escape".to_string()]),
             Err(RlyError::InvalidArgument(_))
         ));
+    }
+
+    /// `KNOWN-LIMITS.md` 1.3: a file committed with CRLF, and a user with `core.autocrlf=true`.
+    #[test]
+    fn a_checkpoint_without_edits_keeps_crlf_blobs_under_autocrlf() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        let git_ok = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git_ok(&["-c", "init.defaultBranch=main", "init"]);
+        git_ok(&["config", "core.autocrlf", "false"]);
+        fs::write(repo.join("crlf.txt"), "one\r\ntwo\r\n").unwrap();
+        fs::write(repo.join("lf.txt"), "one\ntwo\n").unwrap();
+        git_ok(&["add", "-A"]);
+        git_ok(&["commit", "-m", "init"]);
+        git_ok(&["config", "core.autocrlf", "true"]);
+
+        let git = GitCliPlumbing::new(repo).unwrap();
+        let head_tree = git.head_tree_sha().unwrap();
+        assert!(git.is_working_tree_clean().unwrap());
+        let ws_path = repo.join(".relay/workspaces/ws-crlf");
+        default_workspace_driver(repo)
+            .materialize(repo, &ws_path, &head_tree, &git, &RelayConfig::default())
+            .unwrap();
+
+        let untouched = git.checkpoint_tree("ws-crlf", &ws_path, "S_CRLF").unwrap();
+        assert_eq!(untouched, head_tree);
     }
 
     #[test]

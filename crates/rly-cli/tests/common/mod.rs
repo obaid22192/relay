@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod agent;
 pub mod daemon;
 pub mod exe;
 pub mod operator;
@@ -181,6 +182,7 @@ pub fn default_rust_fixture_config(verification_cmd: &str) -> RelayConfig {
             command: verification_cmd.to_string(),
             timeout_secs: 120,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         workspace: WorkspaceConfig::default(),
         git: GitConfig::default(),
@@ -485,6 +487,20 @@ pub fn extract_ws_env_vars(val: &Value) -> (String, String) {
 /// and emits real compiler diagnostics (e.g. `error[E0061]`) without Cargo lock contention.
 pub fn fast_rust_verify_cmd() -> &'static str {
     "rustc --crate-type lib --edition 2021 --emit=metadata -o .relay_check.rmeta src/lib.rs"
+}
+
+/// Let a verification command write into `dir`, a folder of a test outside the repository. On
+/// Windows the gate runs the command at low integrity, which writes only where a folder is
+/// labelled for it.
+pub fn open_to_the_gate(dir: &Path) {
+    if cfg!(windows) {
+        let done = Command::new("icacls")
+            .arg(dir)
+            .args(["/setintegritylevel", "(OI)(CI)L"])
+            .output()
+            .expect("run icacls");
+        assert!(done.status.success(), "icacls {}: {done:?}", dir.display());
+    }
 }
 
 pub fn run_rly_with_stdin_and_env(
@@ -1288,6 +1304,7 @@ pub fn create_mock_cli_with_turn_control(
         };
         let ps1 = format!(
             "$stdinLog = '{stdin_escaped}'\r\n\
+             [System.IO.File]::WriteAllText($stdinLog + '.token', \"$env:RLY_AGENT_TOKEN\")\r\n\
              [Console]::Out.WriteLine('{init_line}')\r\n\
              [Console]::Out.WriteLine('{ready_call1}')\r\n\
              [Console]::Out.WriteLine('{ready_step}')\r\n\
@@ -1348,6 +1365,7 @@ pub fn create_mock_cli_with_turn_control(
         let sh = format!(
             "#!/usr/bin/env sh\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{args_str}\"; done\n\
+             printf '%s' \"$RLY_AGENT_TOKEN\" > \"{stdin_str}.token\"\n\
              printf '%s\\n' '{init_line}'\n\
              printf '%s\\n' '{ready_call1}'\n\
              printf '%s\\n' '{ready_step}'\n\

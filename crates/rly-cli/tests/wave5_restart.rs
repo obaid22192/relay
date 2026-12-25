@@ -392,6 +392,7 @@ async fn a_daemon_killed_after_a_rejection_still_tells_the_worker_exactly_once()
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         gate: GateAutomationConfig {
             auto_run: true,

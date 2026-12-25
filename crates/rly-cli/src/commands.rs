@@ -12,13 +12,14 @@ use rly_core::{
     relay_db_path, relay_dir, save_team_blueprint, workspaces_dir, write_default_config,
     AdapterMode, AgentMessage, AgentRole, AlertsQuery, ApiComputeRequest, ApiHandoffRequest,
     BusMessagesQuery, BusSendRequest, CheckpointApiRequest, ComputeProfile, ContextPolicy,
-    DaemonLockInfo, EffortLevel, GateRunOutcome, GateStatus, GitCliPlumbing, GitPlumbing,
-    GovernanceMode, HandoffTrigger, HookPreEditRequest, HookPreEditResponse, LeaseReleaseRequest,
-    LeaseTouchRequest, LeasesQuery, PromoteApiRequest, PromoteCompiler, PromoteRequest,
-    PromoteResult, RelayConfig, Result, RlyError, ShadowGate, SpawnAgentRequest, SqliteStateStore,
-    StateNode, StateStore, TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest,
-    VerificationState, WorkspaceDriver, WorkspaceEnv, WorkspaceRecord, WorkspaceStatus,
-    CHANNEL_TEAM_DECISIONS, DEFAULT_DAEMON_HOST, RELAY_CONFIG_FILE, ROUTE_UI, SHADOW_MAIN_REF,
+    DaemonLockInfo, EffortLevel, ForkApiRequest, GateRunOutcome, GateStatus, GitCliPlumbing,
+    GitPlumbing, GovernanceMode, HandoffTrigger, HookPreEditRequest, HookPreEditResponse,
+    LeaseReleaseRequest, LeaseTouchRequest, LeasesQuery, PromoteApiRequest, PromoteCompiler,
+    PromoteRequest, PromoteResult, RelayConfig, Result, RewindApiRequest, RlyError, ShadowGate,
+    SpawnAgentRequest, SqliteStateStore, StateNode, StateStore, TeamAgentSpec, TeamBlueprint,
+    TeamMeta, TeamUpRequest, VerificationState, WorkspaceDriver, WorkspaceEnv, WorkspaceRecord,
+    WorkspaceStatus, CHANNEL_TEAM_DECISIONS, DEFAULT_DAEMON_HOST, ENV_AGENT_TOKEN,
+    RELAY_CONFIG_FILE, ROUTE_UI, SHADOW_MAIN_REF,
 };
 use rly_daemon::DaemonConfig;
 use rly_gate::ShadowGateEngine;
@@ -107,7 +108,7 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
             require_initialized(&repo_root)?;
             let store = SqliteStateStore::open(&relay_db_path(&repo_root))?;
             // A live daemon owns checkpoints: it gates ready ones and self-heals failures.
-            let node = match DaemonHttpClient::operator_connect_if_live(&repo_root).await? {
+            let node = match DaemonHttpClient::caller_connect_if_live(&repo_root).await? {
                 Some(client) => {
                     client
                         .checkpoint(&checkpoint_request(&args, &store)?)
@@ -125,8 +126,11 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
         Commands::Rewind(args) => {
             require_initialized(&repo_root)?;
             let store = SqliteStateStore::open(&relay_db_path(&repo_root))?;
-            let git = GitCliPlumbing::new(&repo_root)?;
-            let out = rewind_with(&args, &store, &git)?;
+            // A live daemon knows whose workspace it is, and tells its clients about the change.
+            let out = match DaemonHttpClient::caller_connect_if_live(&repo_root).await? {
+                Some(client) => rewind_by_daemon(&args, &store, &client).await?,
+                None => rewind_with(&args, &store, &GitCliPlumbing::new(&repo_root)?)?,
+            };
             if json {
                 to_pretty_json(&out)
             } else {
@@ -136,11 +140,16 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
         Commands::Fork(args) => {
             require_initialized(&repo_root)?;
             let store = SqliteStateStore::open(&relay_db_path(&repo_root))?;
-            let git = GitCliPlumbing::new(&repo_root)?;
-            let config = load_config(&repo_root)?;
-            let driver = default_workspace_driver(&repo_root);
             let (ws, source_name) =
-                fork_with(&repo_root, &args, &store, &git, driver.as_ref(), &config)?;
+                match DaemonHttpClient::caller_connect_if_live(&repo_root).await? {
+                    Some(client) => fork_by_daemon(&args, &store, &client).await?,
+                    None => {
+                        let git = GitCliPlumbing::new(&repo_root)?;
+                        let config = load_config(&repo_root)?;
+                        let driver = default_workspace_driver(&repo_root);
+                        fork_with(&repo_root, &args, &store, &git, driver.as_ref(), &config)?
+                    }
+                };
             if json {
                 to_pretty_json(&ws)
             } else {
@@ -153,12 +162,16 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
         Commands::Gate(gate_args) => {
             require_initialized(&repo_root)?;
             // A live daemon owns `.relay/shadow`; a second engine would compete for it.
-            if let Some(client) = DaemonHttpClient::operator_connect_if_live(&repo_root).await? {
-                return if matches!(gate_args.command, GateCommand::Run) {
-                    render_gate_run(&client.gate_run().await?, json)
-                } else {
-                    render_gate_status(&client.gate_status().await?, json)
-                };
+            if matches!(gate_args.command, GateCommand::Run) {
+                let live = DaemonHttpClient::operator_connect_if_live(&repo_root).await?;
+                if let Some(client) = live {
+                    return render_gate_run(&client.gate_run().await?, json);
+                }
+            } else {
+                let live = DaemonHttpClient::caller_connect_if_live(&repo_root).await?;
+                if let Some(client) = live {
+                    return render_gate_status(&client.gate_status().await?, json);
+                }
             }
             let store: Arc<dyn StateStore> =
                 Arc::new(SqliteStateStore::open(&relay_db_path(&repo_root))?);
@@ -484,11 +497,11 @@ pub fn checkpoint_with(
     Ok(node)
 }
 
-pub fn rewind_with(
+/// The workspace that `args` name and the state it goes back to.
+fn rewind_target(
     args: &RewindArgs,
     store: &dyn StateStore,
-    git: &dyn GitPlumbing,
-) -> Result<RewindOutput> {
+) -> Result<(WorkspaceRecord, StateNode)> {
     let ws = store
         .get_workspace(&args.ws)?
         .ok_or_else(|| RlyError::WorkspaceNotFound(args.ws.clone()))?;
@@ -496,18 +509,91 @@ pub fn rewind_with(
     let node = store
         .get_state_node(&args.state_id)?
         .ok_or_else(|| RlyError::StateNodeNotFound(args.state_id.clone()))?;
+    Ok((ws, node))
+}
 
-    git.rewind_tree(&ws.id, &ws.path, &node.git_tree_sha)?;
-    store.update_workspace_head(&ws.id, Some(&node.id))?;
-
-    Ok(RewindOutput {
+fn rewind_output(ws: WorkspaceRecord, node: StateNode) -> RewindOutput {
+    RewindOutput {
         workspace_id: ws.id,
         workspace_name: ws.name,
         previous_head_state_id: ws.head_state_id,
         state_id: node.id,
         git_tree_sha: node.git_tree_sha,
         intent: node.intent,
-    })
+    }
+}
+
+pub fn rewind_with(
+    args: &RewindArgs,
+    store: &dyn StateStore,
+    git: &dyn GitPlumbing,
+) -> Result<RewindOutput> {
+    let (ws, node) = rewind_target(args, store)?;
+    git.rewind_tree(&ws.id, &ws.path, &node.git_tree_sha)?;
+    store.update_workspace_head(&ws.id, Some(&node.id))?;
+    Ok(rewind_output(ws, node))
+}
+
+/// [`rewind_with`] through a running daemon. The store only fills in what its answer leaves out.
+async fn rewind_by_daemon(
+    args: &RewindArgs,
+    store: &dyn StateStore,
+    client: &DaemonHttpClient,
+) -> Result<RewindOutput> {
+    let (ws, node) = rewind_target(args, store)?;
+    client
+        .rewind(&RewindApiRequest {
+            workspace: ws.id.clone(),
+            state_id: node.id.clone(),
+        })
+        .await?;
+    Ok(rewind_output(ws, node))
+}
+
+/// The workspace that `args` fork, if the new name can be used.
+fn fork_source(args: &ForkArgs, store: &dyn StateStore) -> Result<WorkspaceRecord> {
+    validate_workspace_name(&args.new_name)?;
+
+    if store.get_workspace(&args.new_name)?.is_some() {
+        return Err(RlyError::WorkspaceAlreadyExists(args.new_name.clone()));
+    }
+
+    store
+        .get_workspace(&args.ws)?
+        .ok_or_else(|| RlyError::WorkspaceNotFound(args.ws.clone()))
+}
+
+fn fork_compute(args: &ForkArgs, source: &WorkspaceRecord) -> ComputeProfile {
+    let of_source = &source.compute;
+    ComputeProfile {
+        cli: args.cli.clone().unwrap_or_else(|| of_source.cli.clone()),
+        model: args
+            .model
+            .clone()
+            .unwrap_or_else(|| of_source.model.clone()),
+        effort: args.effort.unwrap_or(of_source.effort),
+    }
+}
+
+/// [`fork_with`] through a running daemon.
+async fn fork_by_daemon(
+    args: &ForkArgs,
+    store: &dyn StateStore,
+    client: &DaemonHttpClient,
+) -> Result<(WorkspaceRecord, String)> {
+    let source = fork_source(args, store)?;
+    // Only a compute that was asked for is sent: an agent may need an approval for one.
+    let other_compute = args.cli.is_some() || args.model.is_some() || args.effort.is_some();
+    let forked = client
+        .fork(&ForkApiRequest {
+            workspace: source.id.clone(),
+            new_name: args.new_name.clone(),
+            agent_id: args.agent.clone(),
+            role: args.role,
+            compute: other_compute.then(|| fork_compute(args, &source)),
+        })
+        .await?;
+    Ok((forked, source.name))
 }
 
 pub fn fork_with(
@@ -518,15 +604,7 @@ pub fn fork_with(
     driver: &dyn WorkspaceDriver,
     config: &RelayConfig,
 ) -> Result<(WorkspaceRecord, String)> {
-    validate_workspace_name(&args.new_name)?;
-
-    if store.get_workspace(&args.new_name)?.is_some() {
-        return Err(RlyError::WorkspaceAlreadyExists(args.new_name.clone()));
-    }
-
-    let source = store
-        .get_workspace(&args.ws)?
-        .ok_or_else(|| RlyError::WorkspaceNotFound(args.ws.clone()))?;
+    let source = fork_source(args, store)?;
 
     let tree_sha = match source.head_state_id.as_deref() {
         Some(head_id) => {
@@ -552,17 +630,7 @@ pub fn fork_with(
         path: new_path,
         agent_id: args.agent.clone().unwrap_or_else(|| args.new_name.clone()),
         role: args.role.unwrap_or(source.role),
-        compute: ComputeProfile {
-            cli: args
-                .cli
-                .clone()
-                .unwrap_or_else(|| source.compute.cli.clone()),
-            model: args
-                .model
-                .clone()
-                .unwrap_or_else(|| source.compute.model.clone()),
-            effort: args.effort.unwrap_or(source.compute.effort),
-        },
+        compute: fork_compute(args, &source),
         base_tree_sha: tree_sha,
         head_state_id: source.head_state_id.clone(),
         port_offset,
@@ -639,12 +707,22 @@ pub fn promote_with(
 async fn operator_client(repo_root: &Path) -> Result<DaemonHttpClient> {
     DaemonHttpClient::operator_connect_if_live(repo_root)
         .await?
-        .ok_or_else(|| {
-            RlyError::Daemon(format!(
-                "no rlyd is running for {}; start it with `rly daemon serve` or `rly up`",
-                repo_root.display()
-            ))
-        })
+        .ok_or_else(|| no_daemon(repo_root))
+}
+
+/// Like [`operator_client`], for commands that an agent may use too: in an agent's session it
+/// holds that agent's own token.
+async fn caller_client(repo_root: &Path) -> Result<DaemonHttpClient> {
+    DaemonHttpClient::caller_connect_if_live(repo_root)
+        .await?
+        .ok_or_else(|| no_daemon(repo_root))
+}
+
+fn no_daemon(repo_root: &Path) -> RlyError {
+    RlyError::Daemon(format!(
+        "no rlyd is running for {}; start it with `rly daemon serve` or `rly up`",
+        repo_root.display()
+    ))
 }
 
 async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<String> {
@@ -658,7 +736,7 @@ async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<St
         }
         Some(LeasesCommand::List(filter)) => filter,
         Some(LeasesCommand::Touch(touch)) => {
-            let client = operator_client(repo_root).await?;
+            let client = caller_client(repo_root).await?;
             let resp = client
                 .lease_touch(&LeaseTouchRequest {
                     workspace: touch.workspace,
@@ -672,7 +750,7 @@ async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<St
             };
         }
         Some(LeasesCommand::Release(release)) => {
-            let client = operator_client(repo_root).await?;
+            let client = caller_client(repo_root).await?;
             let resp = client
                 .lease_release(&LeaseReleaseRequest {
                     workspace: release.workspace.clone(),
@@ -687,7 +765,7 @@ async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<St
         }
     };
 
-    let resp = operator_client(repo_root)
+    let resp = caller_client(repo_root)
         .await?
         .leases(&LeasesQuery {
             workspace: filter.workspace,
@@ -703,7 +781,7 @@ async fn cmd_leases(repo_root: &Path, args: LeasesArgs, json: bool) -> Result<St
 }
 
 async fn cmd_alerts(repo_root: &Path, args: &AlertsArgs, json: bool) -> Result<String> {
-    let alerts = operator_client(repo_root)
+    let alerts = caller_client(repo_root)
         .await?
         .alerts(&AlertsQuery {
             agent_id: args.agent.clone(),
@@ -718,7 +796,7 @@ async fn cmd_alerts(repo_root: &Path, args: &AlertsArgs, json: bool) -> Result<S
 }
 
 async fn cmd_gate_heal(repo_root: &Path, json: bool) -> Result<String> {
-    let heal = operator_client(repo_root).await?.gate_heal().await?;
+    let heal = caller_client(repo_root).await?.gate_heal().await?;
     if json {
         to_pretty_json(&heal)
     } else {
@@ -789,7 +867,9 @@ async fn spawn_background_daemon_and_wait(repo_root: &Path, port: u16) -> Result
         c
     };
 
-    cmd.stdin(std::process::Stdio::null())
+    // It serves every agent, so it must not pass on the token of the one that started it.
+    cmd.env_remove(ENV_AGENT_TOKEN)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
@@ -817,7 +897,7 @@ async fn spawn_background_daemon_and_wait(repo_root: &Path, port: u16) -> Result
 async fn cmd_daemon(repo_root: &Path, command: DaemonCommand, json: bool) -> Result<String> {
     match command {
         DaemonCommand::Status => {
-            if let Some(client) = DaemonHttpClient::operator_connect_if_live(repo_root).await? {
+            if let Some(client) = DaemonHttpClient::caller_connect_if_live(repo_root).await? {
                 let status = client.status().await?;
                 if json {
                     to_pretty_json(&status)
@@ -1118,6 +1198,8 @@ async fn cmd_attach(repo_root: &Path, args: &AttachArgs, json: bool) -> Result<S
         .current_dir(&agent.workspace_path)
         .env("RLY_AGENT_ID", &agent.agent_id)
         .env("RLY_WORKSPACE_ID", &agent.workspace_id)
+        // The token of the agent that ran this command, if one did, is not this agent's.
+        .env_remove(ENV_AGENT_TOKEN)
         .status()
         .map_err(|e| {
             RlyError::Runtime(format!(
@@ -1235,7 +1317,12 @@ async fn cmd_tui(repo_root: &Path, args: &TuiArgs, json: bool) -> Result<String>
 }
 
 async fn cmd_handoff(repo_root: &Path, args: &HandoffArgs, json: bool) -> Result<String> {
-    let client = operator_client(repo_root).await?;
+    let client = caller_client(repo_root).await?;
+    let trigger = if client.is_own_agent() {
+        HandoffTrigger::AgentRequested
+    } else {
+        HandoffTrigger::UserRequested
+    };
     let outcome = client
         .handoff_agent(
             &args.agent_id,
@@ -1244,7 +1331,7 @@ async fn cmd_handoff(repo_root: &Path, args: &HandoffArgs, json: bool) -> Result
                 summary: args.summary.clone(),
                 ruled_out_paths: args.ruled_out.clone(),
                 next_actions: args.next.clone(),
-                trigger: Some(HandoffTrigger::UserRequested),
+                trigger: Some(trigger),
                 force: args.force,
             },
         )
@@ -1258,6 +1345,9 @@ async fn cmd_handoff(repo_root: &Path, args: &HandoffArgs, json: bool) -> Result
 }
 
 async fn cmd_compute(repo_root: &Path, args: &ComputeArgs, json: bool) -> Result<String> {
+    if let Some(mode) = &args.permission_mode {
+        permission_mode_args(&args.cli, mode)?;
+    }
     let client = operator_client(repo_root).await?;
     let outcome = client
         .compute_agent(
@@ -1271,6 +1361,7 @@ async fn cmd_compute(repo_root: &Path, args: &ComputeArgs, json: bool) -> Result
                 next_actions: Vec::new(),
                 cli_binary_override: None,
                 force: args.force,
+                permission_mode: args.permission_mode.clone(),
             },
         )
         .await?;
@@ -1284,12 +1375,17 @@ async fn cmd_compute(repo_root: &Path, args: &ComputeArgs, json: bool) -> Result
 
 async fn cmd_bus_send(repo_root: &Path, args: &BusSendArgs, json: bool) -> Result<String> {
     let pinned = args.pin || args.channel == CHANNEL_TEAM_DECISIONS;
-    let msg = if let Some(client) = DaemonHttpClient::operator_connect_if_live(repo_root).await? {
+    let msg = if let Some(client) = DaemonHttpClient::caller_connect_if_live(repo_root).await? {
+        // The daemon refuses an agent's message without a sender: it would pass for the operator's.
+        let from_agent = match &args.from {
+            None if client.is_own_agent() => non_empty_env("RLY_AGENT_ID"),
+            from => from.clone(),
+        };
         client
             .bus_send(&BusSendRequest {
                 channel: args.channel.clone(),
                 body: args.message.clone(),
-                from_agent: args.from.clone(),
+                from_agent,
                 state_node_id: None,
                 pinned,
             })
@@ -1323,19 +1419,19 @@ pub fn bus_send_local(args: &BusSendArgs, store: &dyn StateStore) -> Result<Agen
 }
 
 async fn cmd_bus_read(repo_root: &Path, args: &BusReadArgs, json: bool) -> Result<String> {
-    let messages =
-        if let Some(client) = DaemonHttpClient::operator_connect_if_live(repo_root).await? {
-            client
-                .bus_messages(&BusMessagesQuery {
-                    channel: args.channel.clone(),
-                    since_id: args.since.clone(),
-                })
-                .await?
-        } else {
-            require_initialized(repo_root)?;
-            let store = SqliteStateStore::open(&relay_db_path(repo_root))?;
-            bus_read_local(args, &store)?
-        };
+    let messages = if let Some(client) = DaemonHttpClient::caller_connect_if_live(repo_root).await?
+    {
+        client
+            .bus_messages(&BusMessagesQuery {
+                channel: args.channel.clone(),
+                since_id: args.since.clone(),
+            })
+            .await?
+    } else {
+        require_initialized(repo_root)?;
+        let store = SqliteStateStore::open(&relay_db_path(repo_root))?;
+        bus_read_local(args, &store)?
+    };
 
     if json {
         to_pretty_json(&messages)
@@ -1941,6 +2037,7 @@ mod tests {
                 integrated_nodes: Vec::new(),
                 failed_nodes: Vec::new(),
                 conflict_nodes: Vec::new(),
+                run_error: None,
             })
         }
 
@@ -2319,6 +2416,117 @@ mod tests {
             assert!(page.contains(&format!("const {name} = \"{value}\";")));
         }
         assert!(!page.contains("?token="));
+    }
+
+    /// A daemon that gives one answer and yields the request it got.
+    async fn one_answer(
+        status: &'static str,
+        body: String,
+    ) -> (DaemonHttpClient, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = DaemonHttpClient::from_lock(DaemonLockInfo {
+            pid: 1,
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port(),
+            token: "tok".to_string(),
+            repo_root: PathBuf::from("/repo"),
+            started_at_ms: 0,
+            version: "0".to_string(),
+            operator_lock: None,
+        });
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 8192];
+            let n = socket.read(&mut request).await.unwrap();
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request[..n]).to_string()
+        });
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn rewind_and_fork_through_a_daemon_look_the_same_and_leave_the_store_to_it() {
+        use clap::Parser;
+        let parse = |line: &str| Cli::parse_from(line.split(' ')).command;
+        let repo = PathBuf::from("/repo");
+        let store = MockStore::default();
+        let git = MockGit::new(repo.clone(), "base000011112222333344445555666677778888");
+        let driver = MockDriver::default();
+        let config = RelayConfig::default();
+        let Commands::Ws(create) = parse("rly ws create ws-a --cli agy --model m1 --effort low")
+        else {
+            panic!("not a ws command");
+        };
+        let WsCommand::Create(create) = create.command else {
+            panic!("not a create");
+        };
+        ws_create_with(&repo, &create, &store, &git, &driver, &config).unwrap();
+        let mut states = Vec::new();
+        for message in ["one", "two"] {
+            let Commands::Checkpoint(args) = parse(&format!("rly checkpoint ws-a -m {message}"))
+            else {
+                panic!("not a checkpoint");
+            };
+            states.push(checkpoint_with(&args, &store, &git).unwrap().id);
+        }
+        let head = || store.get_workspace("ws-a").unwrap().unwrap().head_state_id;
+
+        let Commands::Rewind(rewind) = parse(&format!("rly rewind ws-a {}", states[0])) else {
+            panic!("not a rewind");
+        };
+        let refusal = r#"{"error":"why","code":"other_agent"}"#.to_string();
+        let (client, _server) = one_answer("403 Forbidden", refusal.clone()).await;
+        let err = rewind_by_daemon(&rewind, &store, &client)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("only under its own name"), "{err}");
+
+        let done = format!(
+            r#"{{"workspace_id":"ws-a","workspace_name":"ws-a","target_state_id":"{}","target_tree_sha":"t"}}"#,
+            states[0]
+        );
+        let (client, server) = one_answer("200 OK", done).await;
+        let by_daemon = rewind_by_daemon(&rewind, &store, &client).await.unwrap();
+        let sent = server.await.unwrap();
+        assert!(sent.starts_with("POST /api/v1/rewind "), "{sent}");
+        let body = format!(r#"{{"workspace":"ws-a","state_id":"{}"}}"#, states[0]);
+        assert!(sent.ends_with(&body), "{sent}");
+        assert_eq!(head().as_ref(), Some(&states[1]));
+        assert_eq!(by_daemon, rewind_with(&rewind, &store, &git).unwrap());
+        assert_eq!(head().as_ref(), Some(&states[0]));
+
+        let source = store.get_workspace("ws-a").unwrap().unwrap();
+        for (options, expected) in [
+            ("", r#""agent_id":null,"role":null,"compute":null}"#),
+            (
+                " --agent x --role verifier --model m2",
+                r#""agent_id":"x","role":"verifier","compute":{"cli":"agy","model":"m2","effort":"low"}}"#,
+            ),
+        ] {
+            let Commands::Fork(fork) = parse(&format!("rly fork ws-a ws-b{options}")) else {
+                panic!("not a fork");
+            };
+            let answer = serde_json::to_string(&source).unwrap();
+            let (client, server) = one_answer("200 OK", answer).await;
+            let forked = fork_by_daemon(&fork, &store, &client).await.unwrap();
+            assert_eq!(forked, (source.clone(), "ws-a".to_string()));
+            let sent = server.await.unwrap();
+            assert!(sent.starts_with("POST /api/v1/fork "), "{sent}");
+            let names = r#"{"workspace":"ws-a","new_name":"ws-b","#;
+            assert!(sent.ends_with(&format!("{names}{expected}")), "{sent}");
+            assert!(store.get_workspace("ws-b").unwrap().is_none());
+        }
+        let Commands::Fork(taken) = parse("rly fork ws-a ws-a") else {
+            panic!("not a fork");
+        };
+        let (client, _server) = one_answer("403 Forbidden", refusal).await;
+        let err = fork_by_daemon(&taken, &store, &client).await.unwrap_err();
+        assert!(matches!(err, RlyError::WorkspaceAlreadyExists(_)), "{err}");
     }
 
     #[test]

@@ -8,7 +8,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use rly_core::{
-    ApprovalKind, GovernanceMode, PendingApproval, SelfHealPhase, StateNode, VerificationState,
+    ApprovalKind, GateRunError, GovernanceMode, PendingApproval, SelfHealPhase, StateNode,
+    VerificationState,
 };
 
 use super::graph;
@@ -571,6 +572,48 @@ fn status_label(state: &VerificationState, full: bool) -> &'static str {
 
 // --- Shadow Gate ---------------------------------------------------------------------------
 
+/// The setting an error of a confined verification command names (`rly-gate`, `sandbox.rs`).
+const SANDBOX_OFF: &str = "sandbox = \"off\"";
+
+/// When `rlyd` runs the gate again after an error.
+fn gate_retry(model: &Model, failed: &GateRunError) -> String {
+    match failed.next_attempt_at_ms {
+        Some(at) if at > model.now_ms => format!("retry in {}", age(at, model.now_ms)),
+        Some(_) => "retry due".to_string(),
+        None => "no retry planned".to_string(),
+    }
+}
+
+/// Why the queue has no verdicts: a line, and the way out of a confined run if the line lost it.
+/// The detail of a queued state has the whole error.
+fn gate_error_lines(
+    model: &Model,
+    theme: Theme,
+    failed: &GateRunError,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let style = theme.fg(Color::Yellow);
+    let error = one_line(&failed.error);
+    let text = format!(
+        "No verdict, gate error x{}, {}: {error}",
+        failed.attempts,
+        gate_retry(model, failed)
+    );
+    let shown = theme.fit(&text, width);
+    let hint_lost = error.contains(SANDBOX_OFF) && !shown.contains(SANDBOX_OFF);
+    let mut lines = vec![Line::styled(shown, style)];
+    if hint_lost {
+        // One line: a small panel has room for four, and one of them is the queue's.
+        let setting = format!("[verification] {SANDBOX_OFF}");
+        let hint = [format!("relay.toml: {setting}"), setting]
+            .into_iter()
+            .find(|hint| text_width(hint) <= width)
+            .unwrap_or_else(|| SANDBOX_OFF.to_string());
+        lines.push(Line::styled(hint, style));
+    }
+    lines
+}
+
 fn draw_gate(model: &Model, theme: Theme, frame: &mut Frame, area: Rect) {
     let focused = model.focus == Panel::Gate;
     let gate = &model.snapshot.status.gate;
@@ -595,6 +638,11 @@ fn draw_gate(model: &Model, theme: Theme, frame: &mut Frame, area: Rect) {
         Line::styled("Idle", theme.dim())
     };
 
+    let mut above = vec![running];
+    if let Some(failed) = &gate.run_error {
+        above.extend(gate_error_lines(model, theme, failed, width));
+    }
+
     let rows = model.gate_rows();
     let mut lines = Vec::new();
     if rows.is_empty() {
@@ -603,7 +651,7 @@ fn draw_gate(model: &Model, theme: Theme, frame: &mut Frame, area: Rect) {
         lines.extend(plain_lines(text, width, theme.dim()));
     } else {
         let selected = model.gate_index();
-        let visible = usize::from(content.height).saturating_sub(1);
+        let visible = usize::from(content.height).saturating_sub(above.len());
         for at in window(rows.len(), visible, selected) {
             let node = rows[at];
             let (symbol, style) = theme.verification(&node.verification);
@@ -638,8 +686,8 @@ fn draw_gate(model: &Model, theme: Theme, frame: &mut Frame, area: Rect) {
             lines.push(row_line(spans, at == selected, focused));
         }
     }
-    lines.insert(0, running);
-    draw_panel(theme, frame, area, &title, focused, lines);
+    above.extend(lines);
+    draw_panel(theme, frame, area, &title, focused, above);
 }
 
 // --- Detail --------------------------------------------------------------------------------
@@ -718,6 +766,22 @@ fn state_detail(model: &Model, theme: Theme, node: &StateNode, width: usize) -> 
     let mut facts = Facts::new(theme, width);
     let (_, style) = theme.verification(&node.verification);
     facts.styled("status", node.verification.status_label(), style);
+    if let Some(failed) = &model.snapshot.status.gate.run_error {
+        // Without ids the run did not get as far as the queue.
+        let concerned = failed.state_ids.is_empty() || failed.state_ids.contains(&node.id);
+        if concerned && node.verification == VerificationState::Queued {
+            facts.add(
+                "no verdict",
+                format!(
+                    "the last gate run ended in an error, which says nothing about the code \
+                     ({} in a row, {})",
+                    failed.attempts,
+                    gate_retry(model, failed)
+                ),
+            );
+            facts.styled("gate error", failed.error.trim(), theme.fg(Color::Yellow));
+        }
+    }
     let report = node.verification.report();
     if let Some(report) = report {
         if let Some(blamed) = &report.blamed_workspace_id {
@@ -1486,6 +1550,71 @@ mod tests {
         }
         let buffer = render_buffer(&model, UNICODE, (120, 40));
         assert!(buffer.content.iter().any(|cell| cell.fg == Color::Red));
+    }
+
+    #[test]
+    fn a_gate_run_that_ended_in_an_error_is_shown_at_the_queue() {
+        let mut model = busy_model();
+        model.focus = Panel::Gate;
+        model.snapshot.gate_activity = Default::default();
+        let queued = model.gate_rows()[0].id.clone();
+        model.snapshot.status.gate.run_error = Some(GateRunError {
+            error: "Git error: shadow lock\ntimed out".to_string(),
+            state_ids: vec![queued],
+            attempts: 2,
+            failed_at_ms: NOW_MS - 1_000,
+            next_attempt_at_ms: Some(NOW_MS + 30_000),
+        });
+        let text = render(&model, UNICODE, (120, 40));
+        assert_shows(
+            &text,
+            &[
+                "Idle",
+                "No verdict, gate error x2, retry in 30s: Git ",
+                "1. ◌ 01JSTATEAAA3 QUEUED",
+                // Detail of the queued state
+                "no verdict: the last gate run ended",
+                "gate error: Git error: shadow lock",
+                "timed out",
+            ],
+        );
+        assert!(!text.contains("relay.toml"), "{text}");
+
+        // The hint is at the end of a long error and must not be cut off with it.
+        let failed = model.snapshot.status.gate.run_error.as_mut().unwrap();
+        failed.error = format!(
+            "Relay: this command ran confined. {}Set `[verification] sandbox = \"off\"` in \
+             relay.toml.",
+            "It can write only here. ".repeat(20)
+        );
+        let setting = "[verification] sandbox = \"off\"";
+        for (size, hint) in [
+            ((120, 40), "relay.toml: [verification] sandbox = \"off\""),
+            ((80, 24), setting),
+            ((60, 16), "sandbox = \"off\""),
+            ((40, 10), setting),
+        ] {
+            for theme in [UNICODE, ASCII] {
+                let text = render(&model, theme, size);
+                assert_shows(&text, &["No verdict", hint, "> 1. "]);
+            }
+        }
+        for size in SIZES {
+            render(&model, UNICODE, size);
+        }
+
+        let failed = model.snapshot.status.gate.run_error.as_mut().unwrap();
+        failed.next_attempt_at_ms = None;
+        assert_shows(
+            &render(&model, UNICODE, (120, 40)),
+            &["gate error x2, no retry planned"],
+        );
+
+        // A state with a verdict does not get the error of the run after it.
+        model.move_selection(1);
+        let text = render(&model, UNICODE, (120, 40));
+        assert_shows(&text, &["State 01JSTATEBBB1"]);
+        assert!(!text.contains("gate error: "), "{text}");
     }
 
     #[test]

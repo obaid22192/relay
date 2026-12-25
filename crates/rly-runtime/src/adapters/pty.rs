@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use portable_pty::{native_pty_system, Child as PtyChild, CommandBuilder, MasterPty, PtySize};
 use rly_core::{
     AdapterMode, AgentAdapter, CommandSpec, Result, RlyError, SpawnConfig, StreamEvent,
+    ENV_AGENT_TOKEN,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -53,6 +54,8 @@ impl AgentAdapter for GenericPtyAdapter {
             .or_insert_with(|| config.workspace_id.clone());
         env.entry("RLY_AGENT_ROLE".to_string())
             .or_insert_with(|| config.role.to_string());
+
+        super::add_agent_token(&mut env, config);
 
         Ok(CommandSpec {
             program,
@@ -127,6 +130,8 @@ impl PtySession {
         if !spec.cwd.as_os_str().is_empty() {
             cmd.cwd(&spec.cwd);
         }
+        // A daemon started from an agent's shell has that agent's token: not for its children.
+        cmd.env_remove(ENV_AGENT_TOKEN);
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }

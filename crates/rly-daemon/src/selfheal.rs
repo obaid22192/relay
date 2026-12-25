@@ -6,7 +6,7 @@
 //!
 //! The loop's state is written through to the store, so that it continues after a restart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use rly_core::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::bus;
@@ -40,9 +41,12 @@ const JOURNAL_KEY: &str = "unrouted";
 
 /// An agent that stopped reading stdin must not stall the gate.
 const PROMPT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
-/// Automatic retries when the gate itself errors (e.g. a transiently locked shadow workspace).
-const MAX_AUTO_RUN_RETRIES: u32 = 3;
+/// Quick retries when the gate itself errors (e.g. a transiently locked shadow workspace). After
+/// them the error is reported, and the runs go on at [`AUTO_RUN_SLOW_RETRY_DELAY`].
+const MAX_QUICK_AUTO_RUN_RETRIES: u32 = 3;
 const AUTO_RUN_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// What stops the gate (a full disk, a file held open) may go away without a new checkpoint.
+pub(crate) const AUTO_RUN_SLOW_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
 
 /// A self-heal prompt handed to a live agent whose fix has not been checkpointed yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,48 +61,76 @@ pub struct OpenPrompt {
 /// Background worker running the Shadow Queue whenever `DaemonState::checkpoint` signals
 /// `gate_trigger`. `Notify` holds at most one permit, so any number of requests arriving during
 /// a run collapse into exactly one follow-up run.
+///
+/// A run that ends in an error has judged nothing, so no agent hears of it: it is logged, shown in
+/// the gate status, reported once on `#gate-events`, and tried again until a run gets through.
 pub fn spawn_gate_worker(state: Arc<DaemonState>) -> JoinHandle<()> {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     tokio::spawn(async move {
-        let mut retries = 0;
+        let mut failures = 0;
+        let mut retry_at = None;
+        // The states that a report on the bus has covered, once there was one.
+        let mut reported: Option<HashSet<String>> = None;
         while !state.is_shutting_down() {
+            let retry = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now));
             tokio::select! {
                 _ = shutdown_rx.changed() => continue,
                 _ = state.gate_trigger.notified() => {}
+                _ = retry, if retry_at.is_some() => {}
             }
 
             let Err(err) = run_gate(&state).await else {
-                retries = 0;
+                (failures, retry_at, reported) = (0, None, None);
                 continue;
             };
             if state.is_shutting_down() {
                 break;
             }
-            warn!(error = %err, retries, "automatic Shadow Gate run failed");
-            if retries < MAX_AUTO_RUN_RETRIES {
-                retries += 1;
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {}
-                    _ = tokio::time::sleep(AUTO_RUN_RETRY_DELAY * retries) => {
-                        state.gate_trigger.notify_one();
-                    }
+            failures += 1;
+            let delay = retry_delay(failures);
+            retry_at = Some(Instant::now() + delay);
+            state.gate_retries_in(delay);
+            warn!(
+                error = %err,
+                attempts = failures,
+                retry_in_secs = delay.as_secs(),
+                "automatic Shadow Gate run ended in an error; its checkpoints stay queued"
+            );
+            if failures > MAX_QUICK_AUTO_RUN_RETRIES {
+                let queued = state.last_gate_error().map_or(Vec::new(), |e| e.state_ids);
+                let count = queued.len();
+                let mut news = reported.is_none();
+                let known = reported.get_or_insert_with(HashSet::new);
+                for id in queued {
+                    news |= known.insert(id);
                 }
-            } else {
-                retries = 0;
-                post(
-                    &state,
-                    CHANNEL_GATE_EVENTS,
-                    None,
-                    format!(
-                        "{SELF_HEAL_TAG} automatic Shadow Gate run could not complete: {err}. \
-                         Queued checkpoints stay queued until the next ready checkpoint or \
-                         `rly gate run`."
-                    ),
-                );
+                if news {
+                    post(
+                        &state,
+                        CHANNEL_GATE_EVENTS,
+                        None,
+                        format!(
+                            "{SELF_HEAL_TAG} automatic Shadow Gate run could not complete: {err}. \
+                             This is no verdict on anyone's code. {count} checkpoint(s) stay \
+                             queued; Relay tries again every {} minutes and at the next ready \
+                             checkpoint. See `rly gate status`.",
+                            delay.as_secs() / 60
+                        ),
+                    );
+                }
             }
         }
         debug!("gate worker shut down");
     })
+}
+
+/// How long to wait after the `failures`th automatic run in a row that ended in an error.
+fn retry_delay(failures: u32) -> Duration {
+    if failures <= MAX_QUICK_AUTO_RUN_RETRIES {
+        AUTO_RUN_RETRY_DELAY * failures
+    } else {
+        AUTO_RUN_SLOW_RETRY_DELAY
+    }
 }
 
 /// Run the Shadow Queue once (runs are serialized) and post-process its outcome.
@@ -120,13 +152,15 @@ pub async fn run_gate(state: &Arc<DaemonState>) -> Result<GateRunOutcome> {
                     .run_queue()
                     .inspect_err(|_| write_journal(state, &[]))
             })
-            .await?;
+            .await
+            .inspect_err(|err| state.gate_run_failed(err))?;
         if outcome.processed.is_empty() && state.is_shutting_down() {
             return Err(RlyError::Daemon(
                 "rlyd is shutting down; queued checkpoints stay queued for its next start"
                     .to_string(),
             ));
         }
+        state.gate_run_worked();
 
         state.broadcast(DaemonEvent::GateUpdate {
             outcome: outcome.clone(),

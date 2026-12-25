@@ -45,6 +45,7 @@ fn promote_onto_a_moved_checked_out_branch_goes_through_after_a_gate_run() {
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         ..Default::default()
     };
@@ -116,6 +117,7 @@ async fn promote_to_non_checked_out_branch_preserves_shadow_main_for_subsequent_
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: false,

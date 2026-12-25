@@ -25,9 +25,10 @@
 //! against `agy` 1.6.3 on Windows 11). Its permission rules cannot say "outside the workspace",
 //! because `deny` beats `allow` and the workspace is inside the repository, so confinement is made
 //! of settings: `accept-edits` approves edits in the workspace only, the terminal sandbox holds
-//! commands to it, and headless sessions refuse whatever would need approval. The user's
-//! `command`, `write_file` and `unsandboxed` allow rules are not repeated then, as they would
-//! open it again. One `command` rule with the exact verification command lets that command, and
+//! commands to it, and headless sessions refuse whatever would need approval. Of the user's
+//! `allow` rules only those are repeated then that cannot open it again (see `keeps_confined`):
+//! `read_url`, `mcp` rules that name their server, and `read_file` inside the workspace. The
+//! others are left out with a warning. One `command` rule with the exact verification command lets that command, and
 //! nothing appended to it, run outside the sandbox (on Windows; elsewhere `agy` matches by
 //! prefix).
 //!
@@ -41,18 +42,27 @@
 //! servers from one. Not guarded: a `.claude/skills` folder further down the workspace, which
 //! `claude` loads once it works with files beside it.
 //!
+//! The agent's own daemon token (`SpawnConfig::agent_token`) reaches the MCP bridge and the hooks
+//! through the CLI's environment, which the adapters set. It is repeated in the `env` blocks of
+//! the files a CLI reads them from, as a CLI may be set to hand on less than its own environment:
+//! `claude`'s `mcp-config.json` and `settings.json`, and the plugin's `mcp_config.json` for `agy`.
+//! Those files are in the runtime folder, outside every workspace and never checkpointed, and are
+//! readable by the user only.
+//!
 //! No agent may reach `rly_core::operator_dir`, where the daemon keeps the operator token. For
 //! `agy`, `read_file` and `write_file` `deny` rules on it hold for the file tools and, in a
 //! confined session, for the terminal sandbox too. Its default (checked against `agy` 1.6.4 on
 //! Windows 11) already hides user files outside the workspace, but not the temporary folder, and
-//! the user's `read_file` allow rules, which Relay repeats, would open both; `deny` beats them.
+//! the user's `read_file` allow rules, which Relay repeats for an unconfined agent, would open
+//! both; `deny` beats them.
 //! `claude` has no such sandbox here: its rules are best effort, see `claude_deny_rules`.
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rly_core::{runtime_dir, Result, SpawnConfig};
+use rly_core::{runtime_dir, AdapterMode, Result, SpawnConfig, ENV_AGENT_TOKEN};
 use serde_json::{json, Value};
 use tracing::warn;
 
@@ -76,8 +86,6 @@ pub(super) const GUARDED_FOLDERS: [&str; 6] = [
 ];
 /// Claude Code's project MCP servers, a file at the workspace root.
 pub(super) const MCP_JSON: &str = ".mcp.json";
-/// `agy` permission actions whose `allow` rules would let a confined agent out.
-const AGY_ESCAPING_ACTIONS: [&str; 3] = ["command(", "write_file(", "unsandboxed("];
 /// Seconds before the CLI abandons a hook; `rly hook` itself gives up on the daemon after ~2s.
 const HOOK_TIMEOUT_SECS: u64 = 10;
 
@@ -103,11 +111,18 @@ fn sanitize_agent_segment(agent_id: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim_matches('.');
-    if trimmed.is_empty() {
-        "agent".to_string()
-    } else {
-        trimmed.to_string()
+    let name = if trimmed.is_empty() { "agent" } else { trimmed };
+    if name == agent_id {
+        return name.to_string();
     }
+    // Two names that differ only in what was replaced (`a b`, `a_b`) must not share a folder:
+    // the later one's files, and its token, would replace the earlier one's. The hash is the
+    // one `rly-core` gives an index name.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in agent_id.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{name}-{hash:016x}")
 }
 
 /// Write ephemeral per-agent `mcp-config.json`, `settings.json` and (Antigravity only)
@@ -117,7 +132,11 @@ pub fn materialize_ephemeral_configs(
     repo_root: &Path,
     config: &SpawnConfig,
 ) -> Result<EphemeralConfigFiles> {
-    materialize(repo_root, config, rly_core::operator_dir())
+    let operator_dir = config
+        .operator_dir
+        .clone()
+        .map_or_else(rly_core::operator_dir, Ok);
+    materialize(repo_root, config, operator_dir)
 }
 
 /// [`materialize_ephemeral_configs`], with the folder the operator token is kept in given.
@@ -135,7 +154,13 @@ fn materialize(
     let settings_path = dir.join("settings.json");
 
     let rly = resolve_rly_binary();
-    let mcp_json = json!({
+    // A CLI in a terminal is given none of these files.
+    let token = config
+        .agent_token
+        .as_ref()
+        .filter(|_| config.mode == AdapterMode::StructuredStream);
+    let claude_token = token.filter(|_| is_claude(&config.compute.cli));
+    let mut mcp_json = json!({
         "mcpServers": {
             "relay": {
                 // Spawned directly, without a shell: a plain native path, never quoted.
@@ -160,6 +185,10 @@ fn materialize(
         }
     });
 
+    if let Some(token) = claude_token {
+        mcp_json["mcpServers"]["relay"]["env"][ENV_AGENT_TOKEN] = json!(token.expose());
+    }
+
     let settings_json = if is_antigravity(&config.compute.cli) {
         let agents_dir = dir.join(".agents");
         let plugin_dir = agents_dir.join("plugins").join(RELAY_PLUGIN);
@@ -179,12 +208,19 @@ fn materialize(
             plugin_dir.join("plugin.json"),
             serde_json::to_string_pretty(&manifest)?,
         )?;
-        fs::write(
-            plugin_dir.join("mcp_config.json"),
-            serde_json::to_string_pretty(&mcp_json)?,
+        // `agy` reads the plugin's copy, not `mcp-config.json`, so only this one has the token.
+        let mut plugin_mcp = mcp_json.clone();
+        if let Some(token) = token {
+            plugin_mcp["mcpServers"]["relay"]["env"][ENV_AGENT_TOKEN] = json!(token.expose());
+        }
+        write_config(
+            &plugin_dir.join("mcp_config.json"),
+            &plugin_mcp,
+            token.is_some(),
         )?;
         let confinement = if is_confined(&config.env) {
             Some(AgyConfinement {
+                workspace: config.workspace_path.clone(),
                 verification_command: verification_command(repo_root),
                 read_only: protect_config_paths(&dir, &config.workspace_path)?,
             })
@@ -197,20 +233,58 @@ fn materialize(
             &operator_dirs,
         )
     } else {
-        claude_settings_json(&rly, repo_root, config, &operator_dirs)
+        let mut settings = claude_settings_json(&rly, repo_root, config, &operator_dirs);
+        if let Some(token) = claude_token {
+            settings["env"][ENV_AGENT_TOKEN] = json!(token.expose());
+        }
+        settings
     };
 
-    fs::write(&mcp_config_path, serde_json::to_string_pretty(&mcp_json)?)?;
-    fs::write(
-        &settings_path,
-        serde_json::to_string_pretty(&settings_json)?,
-    )?;
+    write_config(&mcp_config_path, &mcp_json, claude_token.is_some())?;
+    write_config(&settings_path, &settings_json, claude_token.is_some())?;
 
     Ok(EphemeralConfigFiles {
         dir,
         mcp_config_path,
         settings_path,
     })
+}
+
+/// Write `value` to `path`. A `secret` file is readable by the user only before it has any
+/// content, as `.relay/daemon.json` is.
+fn write_config(path: &Path, value: &Value, secret: bool) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    if !secret {
+        fs::write(path, text)?;
+        return Ok(());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    #[cfg(windows)]
+    restrict_to_user(path);
+    file.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// Leave `path` to the current user alone. Best effort, as for `.relay/daemon.json`. Full control,
+/// so that the next spawn can delete the file wherever the repository is.
+#[cfg(windows)]
+fn restrict_to_user(path: &Path) {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let restricted = !user.trim().is_empty()
+        && std::process::Command::new("icacls")
+            .arg(plain_path(path))
+            .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+    if !restricted {
+        warn!(path = %path.display(), "cannot restrict a file with an agent token to the user");
+    }
 }
 
 /// Make `dir` an empty directory, dropping whatever an earlier session left in it. Links are
@@ -284,6 +358,13 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
+fn is_claude(cli: &str) -> bool {
+    matches!(
+        cli.trim().to_ascii_lowercase().as_str(),
+        "claude" | "claude-code"
+    )
+}
+
 fn is_antigravity(cli: &str) -> bool {
     matches!(
         cli.trim().to_ascii_lowercase().as_str(),
@@ -300,6 +381,8 @@ fn read_agy_user_settings() -> Option<String> {
 
 /// How the session settings keep an `agy` agent in its workspace.
 struct AgyConfinement {
+    /// The folder it is confined to.
+    workspace: PathBuf,
     /// The one command it may run outside the terminal sandbox.
     verification_command: Option<String>,
     /// Paths it may not write, so it cannot configure what a later session runs.
@@ -334,15 +417,18 @@ fn agy_settings_json(
     if let Some(command) = confinement.and_then(|c| c.verification_command.as_ref()) {
         allow.push(json!(format!("command({command})")));
     }
-    let kept = |rule: &Value| {
-        confinement.is_none()
-            || !rule.as_str().is_some_and(|rule| {
-                AGY_ESCAPING_ACTIONS
-                    .iter()
-                    .any(|action| rule.trim_start().starts_with(action))
-            })
-    };
-    allow.extend(users_rules("allow").into_iter().filter(|rule| kept(rule)));
+    let (kept, left_out): (Vec<Value>, Vec<Value>) =
+        users_rules("allow").into_iter().partition(|rule| {
+            confinement.is_none_or(|confined| keeps_confined(rule, &confined.workspace))
+        });
+    allow.extend(kept);
+    if !left_out.is_empty() {
+        let rules: Vec<String> = left_out.iter().map(Value::to_string).collect();
+        warn!(
+            rules = %rules.join(", "),
+            "allow rules of your agy settings that could reach outside the workspace are not given to this confined agent"
+        );
+    }
 
     let mut settings = json!({ "permissions": { "allow": allow } });
     let rule = |action: &str, path: &Path| json!(format!("{action}({})", rule_path(path)));
@@ -366,6 +452,59 @@ fn agy_settings_json(
         settings["toolPermission"] = json!("proceed-in-sandbox");
     }
     settings
+}
+
+/// Whether a confined agent may be given this `allow` rule of the user: only what is known not
+/// to reach a file outside `workspace`. A rule of any other kind or shape is left out, among them
+/// `command`, `write_file` and `unsandboxed`.
+fn keeps_confined(rule: &Value, workspace: &Path) -> bool {
+    let parts = rule
+        .as_str()
+        .and_then(|rule| rule.trim().strip_suffix(')')?.split_once('('));
+    let Some((action, target)) = parts else {
+        return false;
+    };
+    let target = target.trim();
+    match action.trim_end() {
+        "read_url" => !target.to_ascii_lowercase().starts_with("file:"),
+        // A server the user names is their choice (`KNOWN-LIMITS.md` 6.1 c); all servers at once
+        // may well include one that reads and writes files.
+        "mcp" => {
+            let server = target.split('/').next().unwrap_or_default();
+            !server.is_empty() && !server.contains(['*', '?']) && !server.starts_with("regex:")
+        }
+        "read_file" => is_inside(target, workspace),
+        _ => false,
+    }
+}
+
+/// Whether the path or pattern `target` can only name `workspace` or what is below it. A relative
+/// one is not taken, as Relay does not know what `agy` would resolve it against.
+fn is_inside(target: &str, workspace: &Path) -> bool {
+    let normal = |path: &str| {
+        let path = rule_path(Path::new(path));
+        let path = path.trim_end_matches('/');
+        if cfg!(windows) {
+            path.to_lowercase()
+        } else {
+            path.to_string()
+        }
+    };
+    if !workspace.has_root() || workspace.parent().is_none() {
+        return false;
+    }
+    let workspace = normal(&workspace.to_string_lossy());
+    let target = normal(target);
+    let Some(below) = target.strip_prefix(&workspace) else {
+        return false;
+    };
+    below.is_empty()
+        || (below.starts_with('/')
+            && !below.contains('{')
+            // Windows drops trailing dots and spaces, so `.. ` climbs as `..` does.
+            && below
+                .split('/')
+                .all(|part| !(part.starts_with("..") && part.trim_end_matches(['.', ' ']).is_empty())))
 }
 
 /// A path as `agy`'s file rules take it, with forward slashes.
@@ -678,7 +817,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use rly_core::{
-        AdapterMode, AgentRole, ComputeProfile, EffortLevel, GitCliPlumbing, GitPlumbing,
+        AdapterMode, AgentRole, AgentToken, ComputeProfile, EffortLevel, GitCliPlumbing,
+        GitPlumbing,
     };
     use tempfile::tempdir;
 
@@ -707,6 +847,8 @@ mod tests {
             env: BTreeMap::new(),
             cli_binary_override: None,
             extra_args: Vec::new(),
+            agent_token: None,
+            operator_dir: None,
         }
     }
 
@@ -813,6 +955,7 @@ mod tests {
             "deny":["command(rm)"]},
             "toolPermission":"always-proceed","allowNonWorkspaceAccess":true}"#;
         let confinement = AgyConfinement {
+            workspace: PathBuf::from("/repo/.relay/workspaces/w1"),
             verification_command: Some("cargo check".to_string()),
             read_only: vec![PathBuf::from("/repo/.relay/runtime/w1")],
         };
@@ -828,6 +971,93 @@ mod tests {
                     "deny": ["write_file(/repo/.relay/runtime/w1)", "command(rm)"],
                 },
             })
+        );
+    }
+
+    #[test]
+    fn confined_agy_keeps_only_the_allow_rules_that_stay_in_the_workspace() {
+        let workspace = if cfg!(windows) {
+            Path::new(r"C:\repo\.relay\workspaces\w1")
+        } else {
+            Path::new("/repo/.relay/workspaces/w1")
+        };
+        let inside = rule_path(workspace);
+        let mut stay = vec![
+            "read_url(docs.rs)".to_string(),
+            "read_url(*)".to_string(),
+            "mcp(github/*)".to_string(),
+            "mcp(github/create_issue)".to_string(),
+            format!("read_file({inside})"),
+            format!("read_file({inside}/src/**)"),
+            format!(" read_file({inside}/..notes) "),
+        ];
+        if cfg!(windows) {
+            stay.push(r"read_file(c:\Repo\.relay\workspaces\W1\src)".to_string());
+        }
+        let go = [
+            "read_file(*)".to_string(),
+            "read_file(**)".to_string(),
+            "read_file(/)".to_string(),
+            "read_file(C:/)".to_string(),
+            "read_file(~/.ssh)".to_string(),
+            "read_file(src/**)".to_string(),
+            "read_file(regex:.*)".to_string(),
+            "read_file".to_string(),
+            "*".to_string(),
+            "read_file(/repo)".to_string(),
+            format!("read_file({inside}-other/a)"),
+            format!("read_file({inside}/../w2)"),
+            format!("read_file({inside}/.. /w2)"),
+            format!("read_file({inside}/{{..,src}}/a)"),
+            format!("write_file({inside}/a)"),
+            "command(ls)".to_string(),
+            "unsandboxed(*)".to_string(),
+            "read_url(file:///etc/passwd)".to_string(),
+            "execute_url(*)".to_string(),
+            "mcp(*)".to_string(),
+            "mcp(*/*)".to_string(),
+            "some_new_action(x)".to_string(),
+        ];
+        for rule in &stay {
+            assert!(
+                keeps_confined(&json!(rule), workspace),
+                "{rule} was left out"
+            );
+        }
+        for rule in &go {
+            assert!(!keeps_confined(&json!(rule), workspace), "{rule} was kept");
+        }
+        assert!(!keeps_confined(&json!({ "read_file": "*" }), workspace));
+        // Without a folder to compare with, nothing is inside.
+        for nowhere in ["", "workspaces/w1", "/"] {
+            assert!(
+                !keeps_confined(&json!("read_file(/etc)"), Path::new(nowhere)),
+                "{nowhere}"
+            );
+        }
+
+        // In the session settings: what stays is repeated for a confined agent, all of it for an
+        // unconfined one.
+        let rules: Vec<&String> = stay.iter().chain(&go).collect();
+        let user = json!({ "permissions": { "allow": rules } }).to_string();
+        let confinement = AgyConfinement {
+            workspace: workspace.to_path_buf(),
+            verification_command: None,
+            read_only: Vec::new(),
+        };
+        let allow = |confinement: Option<&AgyConfinement>| {
+            agy_settings_json(Some(&user), confinement, &[])["permissions"]["allow"].clone()
+        };
+        let relay = AGY_RELAY_TOOLS.to_string();
+        assert_eq!(
+            allow(Some(&confinement)),
+            json!(std::iter::once(&relay).chain(&stay).collect::<Vec<_>>())
+        );
+        assert_eq!(
+            allow(None),
+            json!(std::iter::once(&relay)
+                .chain(rules.iter().copied())
+                .collect::<Vec<_>>())
         );
     }
 
@@ -1025,6 +1255,145 @@ mod tests {
                 "deny": claude_deny_rules(&guarded_operator_dirs(Ok(operator))),
             })
         );
+    }
+
+    /// The files under the runtime folder of the agent that hold `token`, relative to it.
+    fn holders(files: &EphemeralConfigFiles, token: &str) -> Vec<String> {
+        let mut holders: Vec<String> = files_under(&files.dir)
+            .into_iter()
+            .filter(|path| fs::read_to_string(path).unwrap().contains(token))
+            .map(|path| {
+                let path = path.strip_prefix(&files.dir).unwrap();
+                path.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        holders.sort();
+        holders
+    }
+
+    #[test]
+    fn the_agent_token_goes_where_a_cli_reads_it_from_and_nowhere_else() {
+        let repo = tempdir().unwrap();
+        let token = "agent-token-51c2e8";
+        for (cli, expected) in [
+            ("claude", &["mcp-config.json", "settings.json"][..]),
+            ("agy", &[".agents/plugins/relay/mcp_config.json"][..]),
+        ] {
+            let workspace = repo.path().join(".relay").join("workspaces").join(cli);
+            fs::create_dir_all(&workspace).unwrap();
+            let mut config = spawn_config(cli, cli);
+            config.workspace_path = workspace.clone();
+
+            let files = materialize_ephemeral_configs(repo.path(), &config).unwrap();
+            for path in files_under(&files.dir) {
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(!text.contains(ENV_AGENT_TOKEN), "{}", path.display());
+            }
+
+            config.agent_token = Some(AgentToken::new(token));
+            // Twice: the next spawn has to be able to replace the restricted files.
+            materialize_ephemeral_configs(repo.path(), &config).unwrap();
+            let files = materialize_ephemeral_configs(repo.path(), &config).unwrap();
+
+            assert_eq!(holders(&files, token), expected, "{cli}");
+            for name in expected {
+                let path = files.dir.join(name);
+                let value = read_json(&path);
+                let env = if name.ends_with("settings.json") {
+                    &value["env"]
+                } else {
+                    &value["mcpServers"]["relay"]["env"]
+                };
+                assert_eq!(env[ENV_AGENT_TOKEN], token, "{cli} {name}");
+                assert_eq!(env["RLY_AGENT_ID"], cli, "{cli} {name}");
+                assert_user_only(&path);
+            }
+            assert!(!files.dir.starts_with(&workspace));
+            assert!(files_under(&workspace).is_empty());
+
+            // A CLI in a terminal is given none of the files.
+            config.mode = AdapterMode::InteractivePty;
+            let files = materialize_ephemeral_configs(repo.path(), &config).unwrap();
+            assert_eq!(holders(&files, token), Vec::<String>::new(), "{cli}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn assert_user_only(path: &Path) {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&output.stdout).into_owned();
+        // One line per entry, the first of them after the path, then a blank line and a summary.
+        let entries = listed
+            .lines()
+            .take_while(|line| !line.trim().is_empty())
+            .filter(|line| line.contains(":("))
+            .count();
+        let user = std::env::var("USERNAME").unwrap();
+        assert_eq!(entries, 1, "{listed}");
+        assert!(listed.contains(&format!("{user}:(F)")), "{listed}");
+    }
+
+    #[cfg(unix)]
+    fn assert_user_only(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+    }
+
+    #[test]
+    fn names_that_differ_only_in_replaced_characters_have_folders_of_their_own() {
+        let repo = tempdir().unwrap();
+        let spawn = |agent: &str, token: &str| {
+            let mut config = spawn_config("claude", agent);
+            config.agent_token = Some(AgentToken::new(token));
+            materialize_ephemeral_configs(repo.path(), &config).unwrap()
+        };
+        // A name that needs no change keeps it.
+        let plain = spawn("a_b", "token-of-plain");
+        assert_eq!(plain.dir.file_name().unwrap(), "a_b");
+
+        let mut dirs = vec![plain.dir.clone()];
+        for (agent, token) in [("a b", "token-of-space"), ("a/b", "token-of-slash")] {
+            let files = spawn(agent, token);
+            assert_eq!(files.dir.parent(), plain.dir.parent(), "{agent}");
+            assert!(
+                !dirs.contains(&files.dir),
+                "{agent}: {}",
+                files.dir.display()
+            );
+            dirs.push(files.dir);
+        }
+        assert_eq!(
+            holders(&plain, "token-of-plain"),
+            ["mcp-config.json", "settings.json"]
+        );
+        // The same name, the same folder.
+        assert_eq!(spawn("a b", "again").dir, dirs[1]);
+        for odd in [".", "..", "../x", ""] {
+            let segment = sanitize_agent_segment(odd);
+            assert!(
+                !segment.starts_with('.') && !segment.contains(['/', '\\']),
+                "{odd:?} -> {segment}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_operator_folder_of_the_spawn_config_is_the_one_guarded() {
+        let repo = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let operator = home.path().join("elsewhere").join("op");
+        for cli in ["claude", "agy"] {
+            let mut config = spawn_config(cli, cli);
+            config.operator_dir = Some(operator.clone());
+            let files = materialize_ephemeral_configs(repo.path(), &config).unwrap();
+            let deny = read_json(&files.settings_path)["permissions"]["deny"].to_string();
+            assert!(deny.contains("elsewhere/op"), "{cli}: {deny}");
+            assert!(!deny.contains("relay/operator"), "{cli}: {deny}");
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use common::agent::token_of;
 use common::daemon::{Daemon, Events};
 use common::exe::{build_exe, take_any_argument};
 use common::{
@@ -48,7 +49,7 @@ async fn agent(daemon: &Daemon) -> RuntimeAgentInfo {
 
 /// Send a handoff request, wait until the daemon is working on it, then drop the connection
 /// without reading a response.
-async fn post_and_hang_up(daemon: &Daemon, path: &str, body: &str) {
+async fn post_and_hang_up(daemon: &Daemon, token: &str, path: &str, body: &str) {
     let address = (daemon.agent.host.as_str(), daemon.agent.port);
     let mut stream = TcpStream::connect(address).await.expect("connect");
     let request = format!(
@@ -56,7 +57,7 @@ async fn post_and_hang_up(daemon: &Daemon, path: &str, body: &str) {
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         daemon.agent.host,
         daemon.agent.port,
-        daemon.agent.token,
+        token,
         body.len()
     );
     stream
@@ -134,7 +135,10 @@ async fn a_handoff_is_finished_after_its_client_hangs_up() {
         force: false,
     })
     .expect("body");
-    post_and_hang_up(&daemon, &format!("{ROUTE_AGENTS}/{AGENT}/handoff"), &body).await;
+    // The agent asks for itself, with its own token.
+    let own = token_of(&stdin_log).await;
+    let path = format!("{ROUTE_AGENTS}/{AGENT}/handoff");
+    post_and_hang_up(&daemon, &own, &path, &body).await;
 
     events
         .until("HandoffCompleted", |event| {

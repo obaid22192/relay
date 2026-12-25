@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::{header, Client, Response, StatusCode};
 use rly_core::{
-    daemon_lock_path, AgentMessage, AlertsQuery, ApiComputeRequest, ApiErrorBody,
+    daemon_lock_path, AgentMessage, AgentToken, AlertsQuery, ApiComputeRequest, ApiErrorBody,
     ApiHandoffRequest, BusMessagesQuery, BusSendRequest, CheckpointApiRequest,
     CheckpointApiResponse, DaemonLockInfo, DaemonStatusResponse, DashboardSnapshot, ForkApiRequest,
     GateRunOutcome, GateStatus, HandoffOutcome, HealthResponse, HookPreEditRequest,
@@ -15,12 +15,14 @@ use rly_core::{
     RuntimeAgentInfo, SelfHealResponse, SemanticAlert, SpawnAgentRequest, StateNode, StatesQuery,
     StatesResponse, TeamBlueprint, TeamControlRequest, TeamControlResponse, TeamUpRequest,
     TeamUpResponse, TelemetryIngestRequest, TelemetryIngestResponse, WorkspaceRecord,
-    API_CODE_OPERATOR_REQUIRED, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS,
+    API_CODE_AGENT_TOKEN_REQUIRED, API_CODE_OPERATOR_REQUIRED, API_CODE_OTHER_AGENT,
+    ENV_AGENT_TOKEN, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS,
     ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK,
     ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT,
     ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC,
     ROUTE_SHUTDOWN, ROUTE_STATES, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL,
-    ROUTE_WORKSPACES, RPC_ERROR_OPERATOR_REQUIRED,
+    ROUTE_WORKSPACES, RPC_ERROR_AGENT_TOKEN_REQUIRED, RPC_ERROR_OPERATOR_REQUIRED,
+    RPC_ERROR_OTHER_AGENT,
 };
 use rly_runtime::is_pid_alive;
 use serde::de::DeserializeOwned;
@@ -33,8 +35,9 @@ const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `rly daemon stop` until its process ends.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE_POLL: Duration = Duration::from_millis(100);
-/// Snapshotting a large workspace can outlast the default; giving up early invites a duplicate.
-const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Snapshotting or writing a large workspace can outlast the default; giving up early invites a
+/// duplicate.
+const WORKSPACE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A gate run lasts as long as the verification command, which has no time limit by default.
 /// A promote waits for a run in progress.
 const GATE_RUN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -43,11 +46,14 @@ const CODE_PROMOTE_CONFIG_CHANGE: &str = "promote_config_change";
 
 /// Thin authenticated HTTP client communicating with `rlyd` over `127.0.0.1:<port>`.
 ///
-/// It holds one of the daemon's two credentials ([`rly_core::auth`]), chosen by the constructor:
-/// the agent's (`from_repo_root`) or the operator's (`operator_*`). Neither replaces the other.
+/// It holds one of the daemon's credentials ([`rly_core::auth`]), chosen by the constructor: the
+/// agent's (`from_repo_root`) or the operator's (`operator_*`). Neither replaces the other. The
+/// agent's is the own token of the agent in whose session this process runs, else the shared one.
 #[derive(Debug, Clone)]
 pub struct DaemonHttpClient {
     lock: DaemonLockInfo,
+    /// Sent in place of `lock.token`. Kept apart from `lock`, which is printed and compared.
+    own_token: Option<AgentToken>,
     /// Where `lock` comes from, for an operator client that was found through the repository.
     operator_file: Option<PathBuf>,
     http: Client,
@@ -69,15 +75,25 @@ impl DaemonHttpClient {
             .expect("an HTTP client without TLS or a proxy needs nothing that can be missing");
         Self {
             lock,
+            own_token: None,
             operator_file: None,
             http,
         }
     }
 
-    /// Client with the **agent** token, for `rly mcp` and `rly hook`.
+    /// Client with the **agent** credential, for `rly mcp` and `rly hook`: the token in
+    /// [`ENV_AGENT_TOKEN`] when there is one, else the shared token.
     pub fn from_repo_root(repo_root: &Path) -> Result<Self> {
+        Self::from_repo_root_with_timeout(repo_root, Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+    }
+
+    /// [`Self::from_repo_root`] with a custom total per-request timeout.
+    pub fn from_repo_root_with_timeout(repo_root: &Path, timeout: Duration) -> Result<Self> {
         let lock = read_daemon_lock(repo_root)?;
-        Ok(Self::from_lock(lock))
+        Ok(Self {
+            own_token: own_agent_token(),
+            ..Self::from_lock_with_timeout(lock, timeout)
+        })
     }
 
     /// Client with the **operator** token, for the commands a person runs.
@@ -101,10 +117,32 @@ impl DaemonHttpClient {
     /// read or is of another repository, a daemon that lives but does not answer (it may still be
     /// using `.relay/shadow`), and a live daemon whose operator token cannot be read.
     pub async fn operator_connect_if_live(repo_root: &Path) -> Result<Option<Self>> {
-        Self::operator_connect_within(repo_root, SETTLE_TIMEOUT).await
+        Self::connect_within(repo_root, SETTLE_TIMEOUT, None).await
     }
 
-    async fn operator_connect_within(repo_root: &Path, settle: Duration) -> Result<Option<Self>> {
+    /// Like [`Self::operator_connect_if_live`], for the commands that agents may use too: in an
+    /// agent's session ([`ENV_AGENT_TOKEN`] is set) the client holds that agent's own token, so
+    /// that the daemon knows who asks. Anywhere else it holds the operator's, and never the shared
+    /// token in place of either.
+    pub async fn caller_connect_if_live(repo_root: &Path) -> Result<Option<Self>> {
+        let own = own_agent_token();
+        let has_own = own.is_some();
+        let connected = Self::connect_within(repo_root, SETTLE_TIMEOUT, own).await;
+        connected.map_err(|err| match err {
+            RlyError::Auth(why) if !has_own => RlyError::Auth(format!(
+                "{why}. An agent can use its own token for this command instead, but \
+                 {ENV_AGENT_TOKEN} is not set here"
+            )),
+            err => err,
+        })
+    }
+
+    /// With the token `own`, or with the operator's when there is none.
+    async fn connect_within(
+        repo_root: &Path,
+        settle: Duration,
+        own: Option<AgentToken>,
+    ) -> Result<Option<Self>> {
         let deadline = Instant::now() + settle;
         loop {
             let Some(agent_lock) = read_daemon_lock_if_present(repo_root)? else {
@@ -113,7 +151,14 @@ impl DaemonHttpClient {
             // Whether it lives is asked first: a crashed daemon may have left a lock without an
             // operator file, and that must not block the commands that work without a daemon.
             if Self::answers(&agent_lock, LIVE_PROBE_TIMEOUT).await? {
-                return Self::operator_from_agent_lock(&agent_lock, repo_root).map(Some);
+                if own.is_none() {
+                    return Self::operator_from_agent_lock(&agent_lock, repo_root).map(Some);
+                }
+                check_repo_root(&agent_lock, &daemon_lock_path(repo_root), repo_root)?;
+                return Ok(Some(Self {
+                    own_token: own,
+                    ..Self::from_lock(agent_lock)
+                }));
             }
             if !is_pid_alive(agent_lock.pid) {
                 return Ok(None);
@@ -155,11 +200,18 @@ impl DaemonHttpClient {
         }
     }
 
+    /// Whether requests are made with an agent's own token, and so in that agent's name.
+    pub fn is_own_agent(&self) -> bool {
+        self.own_token.is_some()
+    }
+
     /// The file with the operator token that this client uses.
     pub fn operator_file(&self) -> Option<&Path> {
         self.operator_file.as_deref()
     }
 
+    /// The lock file this client was built from. Its `token` is not the one that is sent when
+    /// [`Self::is_own_agent`].
     pub fn lock_info(&self) -> &DaemonLockInfo {
         &self.lock
     }
@@ -173,7 +225,8 @@ impl DaemonHttpClient {
     }
 
     fn auth_header_value(&self) -> String {
-        format!("Bearer {}", self.lock.token)
+        let own = self.own_token.as_ref().map(AgentToken::expose);
+        format!("Bearer {}", own.unwrap_or(&self.lock.token))
     }
 
     async fn get_json<T: DeserializeOwned>(&self, route: &str) -> Result<T> {
@@ -184,7 +237,7 @@ impl DaemonHttpClient {
             .send()
             .await
             .map_err(|e| RlyError::Daemon(format!("GET {route} failed: {e}")))?;
-        parse_json_response(resp, route).await
+        self.parse_json_response(resp, route).await
     }
 
     async fn get_json_with_query<Q: Serialize + ?Sized, T: DeserializeOwned>(
@@ -200,7 +253,7 @@ impl DaemonHttpClient {
             .send()
             .await
             .map_err(|e| RlyError::Daemon(format!("GET {route} failed: {e}")))?;
-        parse_json_response(resp, route).await
+        self.parse_json_response(resp, route).await
     }
 
     async fn post_json<B: Serialize + ?Sized, T: DeserializeOwned>(
@@ -216,7 +269,25 @@ impl DaemonHttpClient {
             .send()
             .await
             .map_err(|e| RlyError::Daemon(format!("POST {route} failed: {e}")))?;
-        parse_json_response(resp, route).await
+        self.parse_json_response(resp, route).await
+    }
+
+    /// [`Self::post_json`] for work on all the files of a workspace.
+    async fn post_workspace_json<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        route: &str,
+        body: &B,
+    ) -> Result<T> {
+        let resp = self
+            .http
+            .post(self.url(route))
+            .header(header::AUTHORIZATION, self.auth_header_value())
+            .timeout(WORKSPACE_TIMEOUT)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| RlyError::Daemon(format!("POST {route} failed: {e}")))?;
+        self.parse_json_response(resp, route).await
     }
 
     async fn post_json_or_empty<B: Serialize + ?Sized>(
@@ -236,7 +307,7 @@ impl DaemonHttpClient {
             .send()
             .await
             .map_err(|e| RlyError::Daemon(format!("POST {route} failed: {e}")))?;
-        parse_value_or_empty_response(resp, route).await
+        self.parse_value_or_empty_response(resp, route).await
     }
 
     pub async fn health(&self) -> Result<HealthResponse> {
@@ -334,24 +405,15 @@ impl DaemonHttpClient {
     }
 
     pub async fn checkpoint(&self, req: &CheckpointApiRequest) -> Result<CheckpointApiResponse> {
-        let resp = self
-            .http
-            .post(self.url(ROUTE_CHECKPOINTS))
-            .header(header::AUTHORIZATION, self.auth_header_value())
-            .timeout(CHECKPOINT_TIMEOUT)
-            .json(req)
-            .send()
-            .await
-            .map_err(|e| RlyError::Daemon(format!("POST {ROUTE_CHECKPOINTS} failed: {e}")))?;
-        parse_json_response(resp, ROUTE_CHECKPOINTS).await
+        self.post_workspace_json(ROUTE_CHECKPOINTS, req).await
     }
 
     pub async fn rewind(&self, req: &RewindApiRequest) -> Result<RewindApiResponse> {
-        self.post_json(ROUTE_REWIND, req).await
+        self.post_workspace_json(ROUTE_REWIND, req).await
     }
 
     pub async fn fork(&self, req: &ForkApiRequest) -> Result<WorkspaceRecord> {
-        self.post_json(ROUTE_FORK, req).await
+        self.post_workspace_json(ROUTE_FORK, req).await
     }
 
     pub async fn gate_run(&self) -> Result<GateRunOutcome> {
@@ -363,7 +425,7 @@ impl DaemonHttpClient {
             .send()
             .await
             .map_err(|e| RlyError::Daemon(format!("POST {ROUTE_GATE_RUN} failed: {e}")))?;
-        parse_json_response(resp, ROUTE_GATE_RUN).await
+        self.parse_json_response(resp, ROUTE_GATE_RUN).await
     }
 
     /// Compile verified states into a canonical Git commit (`POST /api/v1/promote`).
@@ -378,7 +440,7 @@ impl DaemonHttpClient {
             .await
             .map_err(|e| RlyError::Daemon(format!("POST {ROUTE_PROMOTE} failed: {e}")))?;
         self.reject_unknown_route(&resp, "cannot promote yet")?;
-        parse_json_response(resp, ROUTE_PROMOTE).await
+        self.parse_json_response(resp, ROUTE_PROMOTE).await
     }
 
     /// Tell an rlyd without the route from a 404 about its contents: an unknown workspace is a
@@ -404,7 +466,7 @@ impl DaemonHttpClient {
             .await
             .map_err(|e| RlyError::Daemon(format!("GET {ROUTE_DASHBOARD} failed: {e}")))?;
         self.reject_unknown_route(&resp, "has no dashboard yet")?;
-        parse_json_response(resp, ROUTE_DASHBOARD).await
+        self.parse_json_response(resp, ROUTE_DASHBOARD).await
     }
 
     /// The newest state nodes, oldest first, with shortened reports (`GET /api/v1/states`).
@@ -460,17 +522,112 @@ impl DaemonHttpClient {
         self.post_json(ROUTE_TEAM_CONTROL, req).await
     }
 
-    /// A refusal for want of the operator token is an `Err`, like on the REST routes; every other
-    /// JSON-RPC error is left in the response.
+    /// A refusal of the token is an `Err`, like on the REST routes; every other JSON-RPC error is
+    /// left in the response.
     pub async fn json_rpc(&self, req: &JsonRpcRequest) -> Result<JsonRpcResponse> {
         let resp: JsonRpcResponse = self.post_json(ROUTE_RPC, req).await?;
         match &resp.error {
             Some(err) if err.code == RPC_ERROR_OPERATOR_REQUIRED => {
                 Err(operator_required(&req.method, &err.message))
             }
+            Some(err) if err.code == RPC_ERROR_AGENT_TOKEN_REQUIRED => {
+                Err(own_token_required(&req.method, &err.message))
+            }
+            Some(err) if err.code == RPC_ERROR_OTHER_AGENT => {
+                Err(other_agent(&req.method, &err.message))
+            }
             _ => Ok(resp),
         }
     }
+
+    async fn parse_json_response<T: DeserializeOwned>(
+        &self,
+        resp: Response,
+        route: &str,
+    ) -> Result<T> {
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| RlyError::Daemon(format!("failed reading response from {route}: {e}")))?;
+
+        if !status.is_success() {
+            return Err(self.map_http_error(status, route, &text));
+        }
+
+        serde_json::from_str(&text)
+            .map_err(|e| RlyError::Daemon(format!("invalid JSON response from {route}: {e}")))
+    }
+
+    async fn parse_value_or_empty_response(&self, resp: Response, route: &str) -> Result<Value> {
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| RlyError::Daemon(format!("failed reading response from {route}: {e}")))?;
+
+        if !status.is_success() {
+            return Err(self.map_http_error(status, route, &text));
+        }
+
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(trimmed)
+            .map_err(|e| RlyError::Daemon(format!("invalid JSON response from {route}: {e}")))
+    }
+
+    fn map_http_error(&self, status: StatusCode, route: &str, body_text: &str) -> RlyError {
+        let message = if let Ok(err_body) = serde_json::from_str::<ApiErrorBody>(body_text) {
+            match err_body.code.as_deref() {
+                Some(API_CODE_OPERATOR_REQUIRED) if status == StatusCode::FORBIDDEN => {
+                    return operator_required(route, &err_body.error);
+                }
+                Some(API_CODE_AGENT_TOKEN_REQUIRED) if status == StatusCode::FORBIDDEN => {
+                    return own_token_required(route, &err_body.error);
+                }
+                Some(API_CODE_OTHER_AGENT) if status == StatusCode::FORBIDDEN => {
+                    return other_agent(route, &err_body.error);
+                }
+                Some(CODE_PROMOTE_CONFIG_CHANGE) => {
+                    // The variant's own text starts the body and would otherwise be there twice.
+                    let prefix = RlyError::PromoteConfigChange(String::new()).to_string();
+                    let detail = err_body.error.strip_prefix(&prefix);
+                    let detail = detail.unwrap_or(&err_body.error).to_string();
+                    return RlyError::PromoteConfigChange(detail);
+                }
+                Some(code) => format!("{} ({code})", err_body.error),
+                None => err_body.error,
+            }
+        } else if !body_text.trim().is_empty() {
+            body_text.trim().to_string()
+        } else {
+            format!("HTTP {}", status.as_u16())
+        };
+
+        if status == StatusCode::UNAUTHORIZED && self.is_own_agent() {
+            RlyError::Auth(format!(
+                "rlyd does not know the token in {ENV_AGENT_TOKEN} ({route}: {message}). The \
+                 agent it was made for has been stopped, or rlyd was restarted since. Do not \
+                 retry; ask the operator (the person who runs Relay) to start the agent again"
+            ))
+        } else if status == StatusCode::UNAUTHORIZED {
+            RlyError::Auth(format!("unauthorized request to {route}: {message}"))
+        } else {
+            RlyError::Daemon(format!(
+                "daemon API error on {route} (HTTP {}): {message}",
+                status.as_u16()
+            ))
+        }
+    }
+}
+
+/// The own token of the agent in whose session this process runs.
+fn own_agent_token() -> Option<AgentToken> {
+    let token = std::env::var(ENV_AGENT_TOKEN).ok()?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| AgentToken::new(token))
 }
 
 /// The **agent** credential: read and parse `.relay/daemon.json` from `repo_root`.
@@ -574,40 +731,6 @@ fn follow_operator_lock(agent_lock: &DaemonLockInfo, repo_root: &Path) -> Result
     Ok(lock)
 }
 
-async fn parse_json_response<T: DeserializeOwned>(resp: Response, route: &str) -> Result<T> {
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| RlyError::Daemon(format!("failed reading response from {route}: {e}")))?;
-
-    if !status.is_success() {
-        return Err(map_http_error(status, route, &text));
-    }
-
-    serde_json::from_str(&text)
-        .map_err(|e| RlyError::Daemon(format!("invalid JSON response from {route}: {e}")))
-}
-
-async fn parse_value_or_empty_response(resp: Response, route: &str) -> Result<Value> {
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| RlyError::Daemon(format!("failed reading response from {route}: {e}")))?;
-
-    if !status.is_success() {
-        return Err(map_http_error(status, route, &text));
-    }
-
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_str(trimmed)
-        .map_err(|e| RlyError::Daemon(format!("invalid JSON response from {route}: {e}")))
-}
-
 /// The agent token was used for `action`, or for a form of it that only the operator may use
 /// (`detail` says which). Agents read this too, in MCP tool results.
 fn operator_required(action: &str, detail: &str) -> RlyError {
@@ -618,36 +741,25 @@ fn operator_required(action: &str, detail: &str) -> RlyError {
     ))
 }
 
-fn map_http_error(status: StatusCode, route: &str, body_text: &str) -> RlyError {
-    let message = if let Ok(err_body) = serde_json::from_str::<ApiErrorBody>(body_text) {
-        match err_body.code.as_deref() {
-            Some(API_CODE_OPERATOR_REQUIRED) if status == StatusCode::FORBIDDEN => {
-                return operator_required(route, &err_body.error);
-            }
-            Some(CODE_PROMOTE_CONFIG_CHANGE) => {
-                // The variant's own text starts the body and would otherwise be there twice.
-                let prefix = RlyError::PromoteConfigChange(String::new()).to_string();
-                let detail = err_body.error.strip_prefix(&prefix);
-                let detail = detail.unwrap_or(&err_body.error).to_string();
-                return RlyError::PromoteConfigChange(detail);
-            }
-            Some(code) => format!("{} ({code})", err_body.error),
-            None => err_body.error,
-        }
-    } else if !body_text.trim().is_empty() {
-        body_text.trim().to_string()
-    } else {
-        format!("HTTP {}", status.as_u16())
-    };
+/// The shared token of `.relay/daemon.json` was used for `action`, which changes something.
+fn own_token_required(action: &str, detail: &str) -> RlyError {
+    RlyError::Auth(format!(
+        "`{action}` was refused: {detail}. It needs the agent's own token, and this process has \
+         none: {ENV_AGENT_TOKEN} is not set. rlyd sets it for the agents it starts (`rly run`, \
+         `rly up`). Do not retry; ask the operator (the person who runs Relay) to do it, or to \
+         start the agent through rlyd",
+        detail = detail.trim_end_matches('.')
+    ))
+}
 
-    if status == StatusCode::UNAUTHORIZED {
-        RlyError::Auth(format!("unauthorized request to {route}: {message}"))
-    } else {
-        RlyError::Daemon(format!(
-            "daemon API error on {route} (HTTP {}): {message}",
-            status.as_u16()
-        ))
-    }
+/// An agent's own token was used for `action` in the name, or on the workspace, of another one.
+fn other_agent(action: &str, detail: &str) -> RlyError {
+    RlyError::Auth(format!(
+        "`{action}` was refused: {detail}. An agent acts only under its own name and on its own \
+         workspace. Do not retry it for another agent; send that agent a message on the bus \
+         (`dm:<agent>`), or ask the operator (the person who runs Relay)",
+        detail = detail.trim_end_matches('.')
+    ))
 }
 
 fn encode_path_segment(segment: &str) -> String {
@@ -778,7 +890,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let connect = || async {
             let settle = Duration::from_millis(250);
-            DaemonHttpClient::operator_connect_within(dir.path(), settle).await
+            DaemonHttpClient::connect_within(dir.path(), settle, None).await
         };
         let lock_path = daemon_lock_path(dir.path());
         assert!(connect().await.unwrap().is_none());
@@ -826,7 +938,7 @@ mod tests {
         };
         let settle = Duration::from_secs(20);
         let (connected, ()) = tokio::join!(
-            DaemonHttpClient::operator_connect_within(dir.path(), settle),
+            DaemonHttpClient::connect_within(dir.path(), settle, None),
             ends
         );
         assert!(connected.unwrap().is_none());
@@ -1058,6 +1170,181 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    fn sent_with(request: &str, token: &str) -> bool {
+        request
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {token}\r\n"))
+    }
+
+    const OWN_TOKEN_TEST_CHILD: &str = "RLY_TEST_WITH_AN_OWN_TOKEN";
+
+    /// In processes of their own, because the token comes from the environment.
+    #[tokio::test]
+    async fn the_own_token_replaces_the_shared_one_and_never_the_operators() {
+        let Ok(expected) = std::env::var(OWN_TOKEN_TEST_CHILD) else {
+            for (value, agent, caller) in [
+                (Some("own"), "own", "own"),
+                (Some(" "), "shared", "operator"),
+                (Some(""), "shared", "operator"),
+                (None, "shared", "operator"),
+            ] {
+                let test = "the_own_token_replaces_the_shared_one_and_never_the_operators";
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", &format!("client::tests::{test}")])
+                    .env(OWN_TOKEN_TEST_CHILD, format!("{agent} {caller}"))
+                    .env_remove(ENV_AGENT_TOKEN);
+                if let Some(value) = value {
+                    child.env(ENV_AGENT_TOKEN, value);
+                }
+                let output = child.output().unwrap();
+                let text = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success(), "{value:?}: {text}");
+                assert!(text.contains("1 passed"), "{value:?}: {text}");
+            }
+            return;
+        };
+        let (agent_token, caller_token) = expected.split_once(' ').unwrap();
+        let dir = tempdir().unwrap();
+        let locks = |port| {
+            let (shared, operator) = (sample_lock(port, "shared"), sample_lock(port, "operator"));
+            write_locks(dir.path(), &shared, &operator)
+        };
+        let health = || spawn_mock_http_server("200 OK", health_body(std::process::id()));
+
+        let (port, server) = spawn_mock_http_server("200 OK", "[]".to_string()).await;
+        locks(port);
+        let client = DaemonHttpClient::from_repo_root(dir.path()).unwrap();
+        client.agents_list().await.unwrap();
+        assert!(sent_with(&server.await.unwrap(), agent_token));
+
+        let (port, server) = spawn_mock_http_server("200 OK", "{}".to_string()).await;
+        locks(port);
+        crate::hook::run_hook_post_edit(dir.path(), "ws", "a.rs").await;
+        assert!(sent_with(&server.await.unwrap(), agent_token));
+
+        let (port, _server) = health().await;
+        locks(port);
+        let client = DaemonHttpClient::caller_connect_if_live(dir.path()).await;
+        let client = client.unwrap().expect("live");
+        assert_eq!(client.auth_header_value(), format!("Bearer {caller_token}"));
+        assert_eq!(client.is_own_agent(), caller_token == "own");
+
+        // Without the operator's file, the shared token does not step in.
+        let (port, _server) = health().await;
+        fs::remove_file(locks(port)).unwrap();
+        match DaemonHttpClient::caller_connect_if_live(dir.path()).await {
+            Ok(client) => assert!(client.unwrap().is_own_agent()),
+            Err(err) => {
+                assert_eq!(caller_token, "operator");
+                let text = err.to_string();
+                for part in [
+                    "needs the operator token",
+                    "RLY_AGENT_TOKEN is not set here",
+                ] {
+                    assert!(text.contains(part), "{text}");
+                }
+            }
+        }
+
+        let (port, _server) = health().await;
+        locks(port);
+        let client = DaemonHttpClient::operator_connect_if_live(dir.path()).await;
+        for client in [
+            client.unwrap().expect("live"),
+            DaemonHttpClient::operator_from_repo_root(dir.path()).unwrap(),
+        ] {
+            assert_eq!(client.auth_header_value(), "Bearer operator");
+            assert!(!client.is_own_agent());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_connects_without_the_operator_file_and_its_token_stays_out_of_sight() {
+        let dir = tempdir().unwrap();
+        let connect = || {
+            let own = Some(AgentToken::new("own-secret"));
+            DaemonHttpClient::connect_within(dir.path(), Duration::from_millis(250), own)
+        };
+        assert!(connect().await.unwrap().is_none());
+
+        let (port, _server) =
+            spawn_mock_http_server("200 OK", health_body(std::process::id())).await;
+        let lock = sample_lock(port, "shared");
+        let operator_file = write_locks(dir.path(), &lock, &lock);
+        fs::remove_file(operator_file).unwrap();
+        let client = connect().await.unwrap().expect("live");
+        assert_eq!(client.auth_header_value(), "Bearer own-secret");
+        assert_eq!(client.lock_info().token, "shared");
+        assert!(!format!("{client:?}").contains("own-secret"));
+
+        // `daemon.json` in a copy of the repository's folder.
+        let (port, _server) =
+            spawn_mock_http_server("200 OK", health_body(std::process::id())).await;
+        let foreign = DaemonLockInfo {
+            repo_root: tempdir().unwrap().path().to_path_buf(),
+            ..sample_lock(port, "shared")
+        };
+        let foreign = serde_json::to_string(&foreign).unwrap();
+        fs::write(daemon_lock_path(dir.path()), foreign).unwrap();
+        let err = connect().await.unwrap_err().to_string();
+        assert!(err.contains("If this folder is a copy"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_agent_token_says_what_to_do() {
+        let says = |err: RlyError, parts: &[&str]| {
+            assert!(matches!(err, RlyError::Auth(_)), "{err:?}");
+            let text = err.to_string();
+            for part in parts.iter().chain(&["Do not retry", "the operator"]) {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+            assert!(!text.contains("own-secret"), "{text}");
+        };
+        let client = |port| DaemonHttpClient {
+            own_token: Some(AgentToken::new("own-secret")),
+            ..DaemonHttpClient::from_lock(sample_lock(port, "shared"))
+        };
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(1),
+            method: "bus.send".to_string(),
+            params: json!({}),
+        };
+        for (code, rpc_code, part) in [
+            (
+                API_CODE_AGENT_TOKEN_REQUIRED,
+                RPC_ERROR_AGENT_TOKEN_REQUIRED,
+                "RLY_AGENT_TOKEN is not set",
+            ),
+            (
+                API_CODE_OTHER_AGENT,
+                RPC_ERROR_OTHER_AGENT,
+                "only under its own name",
+            ),
+        ] {
+            let body = json!({ "error": "why it was.", "code": code }).to_string();
+            let (port, _server) = spawn_mock_http_server("403 Forbidden", body).await;
+            let release = LeaseReleaseRequest {
+                workspace: "ws".to_string(),
+                file_path: None,
+            };
+            let err = client(port).lease_release(&release).await.unwrap_err();
+            says(err, &[ROUTE_LEASES_RELEASE, "why it was. ", part]);
+
+            let error = json!({ "code": rpc_code, "message": "why", "data": { "code": code } });
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "error": error }).to_string();
+            let (port, _server) = spawn_mock_http_server("200 OK", body).await;
+            let err = client(port).json_rpc(&request).await.unwrap_err();
+            says(err, &["`bus.send`", part]);
+        }
+
+        let body = json!({ "error": "unknown token", "code": "unauthorized" }).to_string();
+        let (port, _server) = spawn_mock_http_server("401 Unauthorized", body).await;
+        let err = client(port).agents_list().await.unwrap_err();
+        says(err, &[ENV_AGENT_TOKEN, "start the agent again"]);
     }
 
     #[tokio::test]

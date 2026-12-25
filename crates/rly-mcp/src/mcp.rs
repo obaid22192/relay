@@ -284,8 +284,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "permission_mode": {
                         "type": "string",
-                        "enum": SPAWN_PERMISSION_MODES,
-                        "description": "Permission mode of the spawned agent. Without it a headless claude worker cannot edit files; accept-edits lets it edit its workspace. An agy worker can edit files in its workspace without it. Limited to these modes because an agent, not the user, chooses it here."
+                        "enum": AGENT_PERMISSION_MODES,
+                        "description": "Permission mode of the spawned agent, or of the target agent after an escalation (without it an escalated agent gets the mode of its team blueprint, else keeps its present one, if it has one). Without a mode a headless claude worker cannot edit files; accept-edits lets it edit its workspace. An agy worker can edit files in its workspace without it. Limited to these modes because an agent, not the user, chooses it here."
                     },
                     "reason": {
                         "type": "string",
@@ -481,6 +481,10 @@ async fn dispatch_tool(
             let name = optional_string(args, "name");
             let prompt = optional_string(args, "prompt");
             let reason = optional_string(args, "reason");
+            let permission_mode = optional_string(args, "permission_mode");
+            if let Some(mode) = &permission_mode {
+                check_permission_mode(mode)?;
+            }
 
             let spawn = if action == "spawn" {
                 let worker_name = name.or_else(|| target_agent_id.clone()).ok_or_else(|| {
@@ -489,11 +493,8 @@ async fn dispatch_tool(
                 let worker_cli = cli.clone().ok_or_else(|| {
                     RlyError::InvalidArgument("rly_team_control spawn requires `cli`".to_string())
                 })?;
-                let extra_args = match optional_string(args, "permission_mode") {
-                    Some(mode) => {
-                        check_spawn_permission_mode(&mode)?;
-                        permission_mode_args(&worker_cli, &mode)?
-                    }
+                let extra_args = match &permission_mode {
+                    Some(mode) => permission_mode_args(&worker_cli, mode)?,
                     None => Vec::new(),
                 };
                 Some(SpawnAgentRequest {
@@ -534,6 +535,7 @@ async fn dispatch_tool(
                     next_actions: Vec::new(),
                     cli_binary_override: None,
                     force: false,
+                    permission_mode,
                 })
             } else {
                 None
@@ -572,18 +574,18 @@ fn check_agent_cli(cli: &str) -> Result<()> {
     )))
 }
 
-/// Permission modes a Lead agent may give to a worker. `auto` is left to people.
-const SPAWN_PERMISSION_MODES: [&str; 2] = ["accept-edits", "plan"];
+/// Permission modes a Lead agent may give to a worker, new or escalated. `auto` is left to people.
+const AGENT_PERMISSION_MODES: [&str; 2] = ["accept-edits", "plan"];
 
-fn check_spawn_permission_mode(mode: &str) -> Result<()> {
-    if SPAWN_PERMISSION_MODES.contains(&mode) {
+fn check_permission_mode(mode: &str) -> Result<()> {
+    if AGENT_PERMISSION_MODES.contains(&mode) {
         return Ok(());
     }
     Err(RlyError::InvalidArgument(format!(
         "permission mode `{mode}` cannot be set through rly_team_control (only {}); the user can \
-         set other modes with `rly run --permission-mode` or `permission_mode` in the team \
-         blueprint",
-        SPAWN_PERMISSION_MODES.join(" and ")
+         set other modes with `rly run --permission-mode`, `rly compute --permission-mode` or \
+         `permission_mode` in the team blueprint",
+        AGENT_PERMISSION_MODES.join(" and ")
     )))
 }
 
@@ -813,6 +815,71 @@ mod tests {
         let control = tools.iter().find(|t| t["name"] == "rly_team_control");
         let schema = &control.unwrap()["inputSchema"]["properties"]["permission_mode"];
         assert_eq!(schema["enum"], json!(["accept-edits", "plan"]));
+    }
+
+    #[tokio::test]
+    async fn escalate_passes_on_a_permission_mode_within_the_same_limit() {
+        let escalate = |mode: Option<&str>| {
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "rly_team_control", "arguments": {
+                    "action": "escalate", "target_agent_id": "w", "cli": "claude", "model": "m",
+                    "permission_mode": mode
+                }}
+            })
+            .to_string()
+        };
+        for (mode, sent_as) in [
+            (Some("accept-edits"), r#""permission_mode":"accept-edits""#),
+            (Some("plan"), r#""permission_mode":"plan""#),
+            (None, r#""permission_mode":null"#),
+        ] {
+            let body = r#"{"action":"escalate","status":"ok"}"#.to_string();
+            let (client, server) = one_shot_daemon(body).await;
+            let lead = test_config(AgentRole::Lead);
+            let responses = run_session(lead, Some(client), &[&escalate(mode)]).await;
+            assert_eq!(responses[0].result.as_ref().unwrap()["isError"], false);
+            let sent = server.await.unwrap();
+            assert!(sent.contains(sent_as), "{sent}");
+            // The bridge names its own agent as the one that asks.
+            assert!(sent.contains(r#""caller_agent_id":"worker-1""#), "{sent}");
+        }
+        for mode in ["auto", "bypassPermissions"] {
+            let lead = test_config(AgentRole::Lead);
+            let responses = run_session(lead, None, &[&escalate(Some(mode))]).await;
+            let result = responses[0].result.as_ref().unwrap();
+            assert_eq!(result["isError"], true);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains(&format!("`{mode}` cannot be set through rly_team_control"))
+                    && text.contains("`rly compute --permission-mode`"),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_refusal_is_a_tool_error_that_says_what_to_do() {
+        for (code, part) in [
+            (
+                rly_core::API_CODE_AGENT_TOKEN_REQUIRED,
+                "start the agent through rlyd",
+            ),
+            (rly_core::API_CODE_OTHER_AGENT, "only under its own name"),
+        ] {
+            let body = json!({ "error": "refused", "code": code }).to_string();
+            let (client, _server) = one_shot_answer("403 Forbidden", body).await;
+            let request = r##"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"rly_checkpoint","arguments":{"summary":"s"}}}"##;
+            let worker = test_config(AgentRole::Worker);
+            let responses = run_session(worker, Some(client), &[request]).await;
+            let result = responses[0].result.as_ref().unwrap();
+            assert_eq!(result["isError"], true);
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains(part) && text.contains("Do not retry"),
+                "{text}"
+            );
+        }
     }
 
     #[tokio::test]

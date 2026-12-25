@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use reqwest::{Method, StatusCode};
 use rly_core::{
     check_git_version, now_ms, relay_dir, save_team_blueprint, AgentRole, AgentStatus,
-    ApiHandoffRequest, DaemonEvent, DaemonStatusResponse, DashboardSnapshot, EffortLevel,
+    ApiHandoffRequest, Caller, DaemonEvent, DaemonStatusResponse, DashboardSnapshot, EffortLevel,
     ForkApiRequest, GateActivity, GateCandidateResult, GateRunOutcome, GitCliPlumbing, GitPlumbing,
     GovernanceMode, LeasesResponse, PromoteResult, RewindApiRequest, SelfHealPhase, StateNode,
-    StatesResponse, StreamEvent, TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest, TokenScope,
+    StatesResponse, StreamEvent, TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest,
     VerificationReport, VerificationState, WorkspaceRecord, CHANNEL_GATE_EVENTS,
     DAEMON_NS_GATE_RUN, DAEMON_NS_SELF_HEAL, DAEMON_NS_TELEMETRY, DEFAULT_STATES_LIMIT,
     LIST_REPORT_TAIL_BYTES, ROUTE_DASHBOARD, ROUTE_HEALTH, ROUTE_LEASES, ROUTE_PROMOTE, ROUTE_RPC,
@@ -30,7 +30,7 @@ use crate::tests::{init_test_git_repo, run_git, test_config};
 use crate::wave4_tests::{call, close, promote_onto, slow_check};
 use crate::{server, start_daemon_with_git};
 
-fn report(stdout: String) -> VerificationReport {
+pub(crate) fn report(stdout: String) -> VerificationReport {
     VerificationReport {
         command: "check".to_string(),
         exit_code: 1,
@@ -286,7 +286,7 @@ async fn changes_are_announced_as_events() {
 
     let outcome = fx
         .state
-        .handoff_agent(TokenScope::Operator, "worker-1", forced_handoff())
+        .handoff_agent(&Caller::Operator, "worker-1", forced_handoff())
         .await;
     let anchor = outcome.expect("handoff").anchored_state_node;
     let seen = drain(&mut events);
@@ -446,7 +446,7 @@ async fn an_old_git_stops_the_daemon_before_it_leaves_anything() {
     assert!(!relay_dir(repo.path()).exists());
 }
 
-fn member(name: &str, cli: &str, permission_mode: Option<&str>) -> TeamAgentSpec {
+pub(crate) fn member(name: &str, cli: &str, permission_mode: Option<&str>) -> TeamAgentSpec {
     TeamAgentSpec {
         name: name.to_string(),
         role: AgentRole::Worker,
@@ -525,7 +525,7 @@ async fn telemetry_goes_on_after_a_restart_except_for_the_gauge() {
     fx.spawn("worker-1").await;
     let handed_off = fx
         .state
-        .handoff_agent(TokenScope::Operator, "worker-1", forced_handoff())
+        .handoff_agent(&Caller::Operator, "worker-1", forced_handoff())
         .await;
     handed_off.expect("handoff");
     let usage = call(50_000, 1_000);

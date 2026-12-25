@@ -170,6 +170,14 @@ pub trait GitPlumbing: Send + Sync {
     /// Materialize `tree_sha` into `work_tree` using a private index keyed by `index_id`.
     fn materialize_tree(&self, index_id: &str, work_tree: &Path, tree_sha: &str) -> Result<()>;
 
+    /// Fill the private index `index_id` with `tree_sha` for a `work_tree` whose files were
+    /// put there by copying, not by Git. Without it the first checkpoint has nothing to
+    /// compare with, and with `core.autocrlf=true` it stores a file that was committed with
+    /// CRLF as LF although nobody edited it (`KNOWN-LIMITS.md` 1.3).
+    fn load_index(&self, _index_id: &str, _work_tree: &Path, _tree_sha: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// Compute an in-memory 3-way merge of `ours_tree` and `theirs_tree` relative to `base_tree`.
     /// Note: Git 2.44's `git merge-tree --write-tree --merge-base=<base>` requires commit SHAs,
     /// so implementations wrap raw tree SHAs in ephemeral commits via `git commit-tree`.

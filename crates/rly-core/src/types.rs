@@ -412,6 +412,22 @@ pub struct VerificationConfig {
     pub timeout_secs: u64,
     #[serde(default = "default_max_parallel_verifiers")]
     pub max_parallel_verifiers: usize,
+    /// `[verification] sandbox = "auto" | "off"`.
+    #[serde(default)]
+    pub sandbox: GateSandbox,
+}
+
+/// Whether the Shadow Gate confines the verification command (`KNOWN-LIMITS.md` 6.1 a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateSandbox {
+    /// Confined where Relay can: on Windows the command runs at low integrity, so it cannot
+    /// read the operator folder nor write outside the shadow workspace and the folders Relay
+    /// opens for it. Elsewhere it runs as the user.
+    #[default]
+    Auto,
+    /// As the user, everywhere. For a command that must write under the user profile.
+    Off,
 }
 
 fn default_verification_timeout_secs() -> u64 {
@@ -428,6 +444,7 @@ impl Default for VerificationConfig {
             command: String::new(),
             timeout_secs: default_verification_timeout_secs(),
             max_parallel_verifiers: default_max_parallel_verifiers(),
+            sandbox: GateSandbox::default(),
         }
     }
 }
@@ -704,6 +721,24 @@ pub struct GateStatus {
     pub integrated_nodes: Vec<StateNode>,
     pub failed_nodes: Vec<StateNode>,
     pub conflict_nodes: Vec<StateNode>,
+    /// Why `queued_nodes` have no verdict, if the last run ended in an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_error: Option<GateRunError>,
+}
+
+/// A gate run that ended in an error instead of verdicts. It says nothing about the states' code.
+/// Only `rlyd` keeps it, in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateRunError {
+    pub error: String,
+    /// The states it left queued, in queue order. Empty if it did not get as far as the queue.
+    pub state_ids: Vec<String>,
+    /// Runs in a row that ended in an error, this one included.
+    pub attempts: u32,
+    pub failed_at_ms: u64,
+    /// When `rlyd` tries again by itself. `None` without `[gate] auto_run`.
+    #[serde(default)]
+    pub next_attempt_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

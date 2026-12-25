@@ -24,7 +24,7 @@ pub use git::{
 };
 pub use runtime::*;
 pub use semantic::*;
-pub use store::SqliteStateStore;
+pub use store::{workspace_name_key, SqliteStateStore};
 pub use traits::{
     GitPlumbing, PromoteCompiler, ShadowGate, StateStore, WorkspaceDriver, DAEMON_LOCK_FILE,
     DAEMON_NS_GATE_RUN, DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_RELEASED_FILES, DAEMON_NS_SELF_HEAL,

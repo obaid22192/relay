@@ -387,6 +387,13 @@ pub struct ApiComputeRequest {
     pub cli_binary_override: Option<PathBuf>,
     #[serde(default)]
     pub force: bool,
+    /// Permission mode of the new process (`accept-edits`, `plan`, `auto`), in the words of
+    /// `rly run --permission-mode`. `None`: the mode of the agent's blueprint entry if it has
+    /// one, else that of the running process, put in the new CLI's words when the CLI
+    /// changes, else none (`KNOWN-LIMITS.md` 6.20). An agent may ask only for what it may
+    /// give a new agent.
+    #[serde(default)]
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

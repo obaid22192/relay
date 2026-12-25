@@ -128,3 +128,9 @@ Sandbox for agent-written code run by the gate (6.1), cross-process lock on the 
   the operator folder three ways; a context-driven handoff and an `agy` to `claude` switch ran.
 - Left open: `KNOWN-LIMITS.md` 6.11 (what the token does not stop), 6.14 to 6.20, 5.x (handoff
   switch), 2.17 (what the promote check does not see).
+- Committed and pushed on 2026-12-24 (`origin` is `https://github.com/obaid22192/relay.git`,
+  public). The first CI runs failed on all three systems; four follow-up commits made run
+  `51616933193` green on Windows, Linux and macOS. They fixed one real bug (on macOS, stopping an
+  agent whose process group had already exited returned `EPERM`), turned `core.autocrlf` off in
+  the Windows job, and steadied three tests that assumed the developer machine (file-watcher
+  timing, the rights an administrator account adds to a new file).

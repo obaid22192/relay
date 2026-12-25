@@ -292,6 +292,7 @@ pub async fn run_action(api: &impl OperatorApi, action: &Action) -> Result<Strin
                         next_actions: Vec::new(),
                         cli_binary_override: None,
                         force: true,
+                        permission_mode: None,
                     },
                 )
                 .await?;

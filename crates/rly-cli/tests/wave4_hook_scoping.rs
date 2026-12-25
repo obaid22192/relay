@@ -64,6 +64,7 @@ async fn pre_edit_scopes_alerts_to_target_file_suppressing_stale_alerts_on_unrel
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -83,7 +84,7 @@ export function createSession(userId: string, token: string): UserSession {
     );
     let touch_resp = client
         .post(format!("{base}{ROUTE_LEASES_TOUCH}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&LeaseTouchRequest {
             workspace: "ws-auth".to_string(),
             file_path: "src/auth/session.ts".to_string(),
@@ -315,7 +316,7 @@ export function createSession(userId: string, token: string): UserSession {
     let invariant = "DECISION-W4: Keep unrelated modules decoupled from auth session";
     let pin_resp = client
         .post(format!("{base}{ROUTE_BUS_SEND}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&BusSendRequest {
             channel: CHANNEL_TEAM_DECISIONS.to_string(),
             body: invariant.to_string(),
@@ -408,6 +409,7 @@ async fn lease_holder_is_told_about_the_coupled_edit_with_its_next_edit() {
     cfg.port = 0;
     let handle = start_daemon(cfg).await.expect("start_daemon");
     let lock = handle.lock_info().clone();
+    let operator = common::operator_lock(&lock);
     let base = lock.base_url();
     let client = reqwest::Client::new();
 
@@ -432,7 +434,7 @@ async fn lease_holder_is_told_about_the_coupled_edit_with_its_next_edit() {
     ] {
         let touched = client
             .post(format!("{base}{ROUTE_LEASES_TOUCH}"))
-            .bearer_auth(&lock.token)
+            .bearer_auth(&operator.token)
             .json(&LeaseTouchRequest {
                 workspace: workspace.to_string(),
                 file_path: file.to_string(),

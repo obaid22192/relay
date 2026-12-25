@@ -1107,8 +1107,23 @@ async fn self_heal_can_be_disabled_independently() {
     fx.stop().await;
 }
 
+/// Let a verification command write into `dir`, a folder of a test outside the repository. On
+/// Windows the gate runs the command at low integrity, which writes only where a folder is
+/// labelled for it.
+pub(crate) fn open_to_the_gate(dir: &Path) {
+    if cfg!(windows) {
+        let done = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/setintegritylevel", "(OI)(CI)L"])
+            .output()
+            .expect("run icacls");
+        assert!(done.status.success(), "icacls {}: {done:?}", dir.display());
+    }
+}
+
 /// Passes, but not before `go` exists. Creates `started` first.
 fn held_check(started: &Path, go: &Path) -> String {
+    open_to_the_gate(started.parent().expect("parent"));
     let (started, go) = (started.display(), go.display());
     if cfg!(windows) {
         format!(

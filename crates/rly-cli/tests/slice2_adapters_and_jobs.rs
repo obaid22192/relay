@@ -37,6 +37,8 @@ fn sample_spawn_config(cli: &str, model: &str, effort: EffortLevel) -> SpawnConf
         env: BTreeMap::new(),
         cli_binary_override: None,
         extra_args: Vec::new(),
+        agent_token: None,
+        operator_dir: None,
     }
 }
 

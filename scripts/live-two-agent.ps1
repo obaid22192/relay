@@ -308,7 +308,7 @@ function Start-CopiedDaemon {
                     $healthUrl = "http://$($parsed.host):$($parsed.port)/health"
                     $h = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2
                     if ([int]$h.pid -eq $proc.Id) {
-                        # daemon.json holds the agent token and names the operator's file.
+                        # daemon.json holds the shared token and names the operator's file.
                         $operator = Get-Content -LiteralPath $parsed.operator_lock -Raw -ErrorAction Stop | ConvertFrom-Json
                         $lock = $parsed
                         break
@@ -397,7 +397,8 @@ function Invoke-DaemonApi {
         [Parameter(Mandatory = $true)][string]$Method,
         [Parameter(Mandatory = $true)][string]$Path,
         $Body = $null,
-        # Routes the agent token does not open (spawn, teams/up, prompt).
+        # Routes the shared token of daemon.json does not open (spawn, teams/up, prompt, and
+        # everything that writes as an agent, such as checkpoints).
         [switch]$Operator
     )
     $token = if ($Operator) { $Daemon.OperatorToken } else { $Daemon.Token }
@@ -675,7 +676,8 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
 }
 "@
 
-    $brokenCkpt = Invoke-DaemonApi -Daemon $d1 -Method Post -Path "/api/v1/checkpoints" -Body @{
+    # As the operator: only worker-checkout's own process has its token.
+    $brokenCkpt = Invoke-DaemonApi -Operator -Daemon $d1 -Method Post -Path "/api/v1/checkpoints" -Body @{
         workspace      = $wsCheckout.id
         summary        = "live broken checkout signature"
         ready_for_gate = $true
@@ -770,7 +772,7 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
 }
 "@
 
-    $s2Ckpt1 = Invoke-DaemonApi -Daemon $d2 -Method Post -Path "/api/v1/checkpoints" -Body @{
+    $s2Ckpt1 = Invoke-DaemonApi -Operator -Daemon $d2 -Method Post -Path "/api/v1/checkpoints" -Body @{
         workspace      = $wsNoop.id
         summary        = "s2 broken attempt 1"
         ready_for_gate = $true
@@ -811,7 +813,7 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
     Ok(amount_cents + 20)
 }
 "@
-    $null = Invoke-DaemonApi -Daemon $d2 -Method Post -Path "/api/v1/checkpoints" -Body @{
+    $null = Invoke-DaemonApi -Operator -Daemon $d2 -Method Post -Path "/api/v1/checkpoints" -Body @{
         workspace      = $wsNoop.id
         summary        = "s2 broken attempt 2 exceeds max"
         ready_for_gate = $true

@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rly_core::{Result, RlyError};
+use rly_core::{Result, RlyError, ENV_AGENT_TOKEN};
+
+use crate::sandbox::{self, SandboxPlan};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 /// Longest wait for stdout/stderr to close once the process tree has been reaped.
@@ -24,7 +26,31 @@ pub struct CommandExecution {
     pub cancelled: bool,
 }
 
-/// Run `command` in `working_dir` using `cmd /C` on Windows and `sh -c` on Unix.
+/// [`run_in_sandbox`] with the plan for a folder of which nothing else is known.
+#[cfg(test)]
+pub fn run_verification_command<F>(
+    working_dir: &Path,
+    command: &str,
+    timeout_secs: u64,
+    extra_env: &BTreeMap<String, String>,
+    is_cancelled: F,
+) -> Result<CommandExecution>
+where
+    F: Fn() -> bool,
+{
+    run_in_sandbox(
+        working_dir,
+        command,
+        timeout_secs,
+        extra_env,
+        &SandboxPlan::for_working_dir(working_dir),
+        is_cancelled,
+    )
+}
+
+/// Run `command` in `working_dir` using `cmd /C` on Windows and `sh -c` on Unix, confined as
+/// `plan` says (see [`sandbox`]).
+///
 ///
 /// An empty or whitespace-only command succeeds immediately with exit code `0` unless
 /// `is_cancelled()` is already `true`.
@@ -38,25 +64,27 @@ pub struct CommandExecution {
 /// A process that left the tree can still hold stdout/stderr open. The output is then drained for
 /// at most [`DRAIN_BUDGET`] and whatever was captured is returned. A cancel that cuts this drain
 /// short reports the run as cancelled.
-pub fn run_verification_command<F>(
+pub fn run_in_sandbox<F>(
     working_dir: &Path,
     command: &str,
     timeout_secs: u64,
     extra_env: &BTreeMap<String, String>,
+    plan: &SandboxPlan,
     is_cancelled: F,
 ) -> Result<CommandExecution>
 where
     F: Fn() -> bool,
 {
+    let not_run = || CommandExecution {
+        exit_code: 130,
+        stdout: String::new(),
+        stderr: String::new(),
+        duration_ms: 0,
+        timed_out: false,
+        cancelled: true,
+    };
     if is_cancelled() {
-        return Ok(CommandExecution {
-            exit_code: 130,
-            stdout: String::new(),
-            stderr: String::new(),
-            duration_ms: 0,
-            timed_out: false,
-            cancelled: true,
-        });
+        return Ok(not_run());
     }
 
     let trimmed = command.trim();
@@ -71,15 +99,30 @@ where
         });
     }
 
+    // Labelling a large folder for the first time takes a while, and looks at the cancel.
+    let confinement = match sandbox::prepare(plan, working_dir, extra_env, &is_cancelled) {
+        Err(_) if is_cancelled() => return Ok(not_run()),
+        prepared => prepared?,
+    };
+    if is_cancelled() {
+        return Ok(not_run());
+    }
+
     let start = Instant::now();
     let mut tree_guard = platform::ProcessTreeGuard::prepare();
     let mut cmd = build_shell_command(trimmed);
     cmd.current_dir(working_dir)
         .env("RLY_WORKSPACE_ID", "shadow")
         .envs(extra_env)
+        // The command runs code an agent wrote, and is no agent: whoever started this process
+        // may have been one.
+        .env_remove(ENV_AGENT_TOKEN)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(confinement) = &confinement {
+        confinement.configure(&mut cmd, extra_env);
+    }
 
     let mut child = cmd.spawn().map_err(|e| {
         RlyError::Verification(format!(
@@ -88,6 +131,13 @@ where
         ))
     })?;
     tree_guard.attach(&child);
+    // In the job before it runs. A confined child has not run anything yet.
+    if let Some(confinement) = &confinement {
+        if let Err(err) = confinement.release(&child) {
+            tree_guard.terminate(&mut child);
+            return Err(err);
+        }
+    }
 
     let readers = [
         OutputReader::spawn(child.stdout.take()),
@@ -144,6 +194,12 @@ where
     } else {
         status.and_then(|s| s.code()).unwrap_or(-1)
     };
+
+    // First, so that it survives the excerpt that goes into the gate event.
+    let note = confinement.and_then(|c| c.finish(exit_code, &stdout, &stderr));
+    if let Some(note) = note {
+        stderr.insert_str(0, &format!("{note}\n"));
+    }
 
     Ok(CommandExecution {
         exit_code,
@@ -486,6 +542,8 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::path::Path;
     use std::sync::mpsc;
 
     /// Yields `partial` once, then blocks like a pipe whose writer never closes it.
@@ -516,6 +574,43 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         (hold, reader)
+    }
+
+    /// Set for the process that `the_verification_command_gets_no_agent_token` starts.
+    const PROBE_DIR: &str = "RLY_TEST_TOKEN_PROBE_DIR";
+
+    /// Not a test of its own: a process with an agent token in its environment.
+    #[test]
+    #[ignore = "run by the_verification_command_gets_no_agent_token"]
+    fn verifies_with_an_inherited_token() {
+        let Some(dir) = std::env::var_os(PROBE_DIR) else {
+            return;
+        };
+        let command = if cfg!(windows) { "set" } else { "env" };
+        // The configuration cannot hand one over either.
+        let extra = BTreeMap::from([(ENV_AGENT_TOKEN.to_string(), "from-config".to_string())]);
+        let run = run_verification_command(Path::new(&dir), command, 30, &extra, || false).unwrap();
+        assert_eq!(run.exit_code, 0, "{}", run.stderr);
+        assert!(run.stdout.contains(PROBE_DIR), "{}", run.stdout);
+        assert!(!run.stdout.contains(ENV_AGENT_TOKEN), "{}", run.stdout);
+    }
+
+    #[test]
+    fn the_verification_command_gets_no_agent_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runner::tests::verifies_with_an_inherited_token",
+                "--ignored",
+            ])
+            .env(PROBE_DIR, dir.path())
+            .env(ENV_AGENT_TOKEN, "token-of-an-agent")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "the probe did not run: {text}");
     }
 
     #[test]

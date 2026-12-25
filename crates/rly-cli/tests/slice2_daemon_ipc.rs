@@ -177,7 +177,7 @@ async fn daemon_ipc_auth_rpc_ws_and_clean_shutdown() {
     let decision_text = "All API DTOs must remain backwards-compatible";
     let bus_resp = client
         .post(format!("{base}{ROUTE_BUS_SEND}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&BusSendRequest {
             channel: CHANNEL_TEAM_DECISIONS.to_string(),
             body: decision_text.to_string(),

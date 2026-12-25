@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rly_core::{
     AgentMessage, AgentStatus, AgentTelemetry, DaemonStatusResponse, GateCandidateResult,
-    GateRunOutcome, GateStatus, GovernanceMode, HandoffOutcome, HookPreEditResponse,
+    GateRunError, GateRunOutcome, GateStatus, GovernanceMode, HandoffOutcome, HookPreEditResponse,
     LeaseReleaseResponse, LeaseTouchResponse, LeasesResponse, PromoteResult, Result, RlyError,
     RuntimeAgentInfo, SelfHealPhase, SelfHealResponse, SemanticAlert, SemanticLease, StateNode,
     TeamBlueprint, TeamUpResponse, VerificationReport, VerificationState, WorkspaceEnv,
@@ -382,6 +382,37 @@ fn append_status_group(out: &mut String, title: &str, nodes: &[StateNode], show_
     }
 }
 
+/// Why the queue above it has no verdicts.
+fn append_gate_run_error(out: &mut String, failed: &GateRunError) {
+    let _ = writeln!(
+        out,
+        "  No verdict: the last gate run ended in an error. This is not a verdict on the code, and \
+         what is queued stays queued."
+    );
+    for (at, line) in failed.error.trim().lines().enumerate() {
+        let label = if at == 0 { "Error:" } else { "" };
+        let _ = writeln!(out, "{}", format!("    {label:<9} {line}").trim_end());
+    }
+    let runs = if failed.attempts == 1 { "run" } else { "runs" };
+    let _ = writeln!(
+        out,
+        "    In a row: {} {runs}, the last one at {}",
+        failed.attempts,
+        format_timestamp_ms(failed.failed_at_ms)
+    );
+    let _ = match failed.next_attempt_at_ms {
+        Some(at) => writeln!(
+            out,
+            "    Next run: rlyd tries again at {}",
+            format_timestamp_ms(at)
+        ),
+        None => writeln!(
+            out,
+            "    Next run: none planned; `rly gate run` tries again now"
+        ),
+    };
+}
+
 pub fn format_gate_status(status: &GateStatus) -> String {
     let mut s = String::new();
     let shadow_sha = status
@@ -396,6 +427,9 @@ pub fn format_gate_status(status: &GateStatus) -> String {
         status.shadow_workspace_path.display()
     );
     append_status_group(&mut s, "Queued", &status.queued_nodes, false);
+    if let Some(failed) = &status.run_error {
+        append_gate_run_error(&mut s, failed);
+    }
     append_status_group(&mut s, "Integrated", &status.integrated_nodes, false);
     append_status_group(&mut s, "Failed", &status.failed_nodes, true);
     append_status_group(&mut s, "Conflict", &status.conflict_nodes, true);
@@ -1323,6 +1357,7 @@ mod tests {
             integrated_nodes: Vec::new(),
             failed_nodes: Vec::new(),
             conflict_nodes: Vec::new(),
+            run_error: None,
         };
         let text = format_gate_status(&status);
         assert!(text.contains("Shadow main:      aaaabbbbccccdddd"));
@@ -1330,6 +1365,53 @@ mod tests {
         assert!(text.contains("Integrated (0):"));
         assert!(text.contains("Failed (0):"));
         assert!(text.contains("Conflict (0):"));
+        assert!(!text.contains("No verdict"));
+    }
+
+    #[test]
+    fn format_gate_status_shows_a_run_that_ended_in_an_error() {
+        let mut status = GateStatus {
+            shadow_main_tree_sha: None,
+            shadow_workspace_path: PathBuf::from("/repo/.relay/shadow"),
+            queued_nodes: vec![sample_state_node(
+                "01JQUEUED00000000000000001",
+                "ws-q",
+                VerificationState::Queued,
+            )],
+            integrated_nodes: Vec::new(),
+            failed_nodes: Vec::new(),
+            conflict_nodes: Vec::new(),
+            run_error: Some(GateRunError {
+                error: "Git error: first\nRelay: this command ran confined. Set `[verification] \
+                        sandbox = \"off\"` in relay.toml.\n"
+                    .to_string(),
+                state_ids: vec!["01JQUEUED00000000000000001".to_string()],
+                attempts: 3,
+                failed_at_ms: 1_700_000_000_000,
+                next_attempt_at_ms: Some(1_700_000_060_000),
+            }),
+        };
+        let text = format_gate_status(&status);
+        let (_, below_queue) = text.split_once("Queued (1):\n").unwrap();
+        let (shown, _) = below_queue.split_once("Integrated (0):").unwrap();
+        let (_, shown) = shown.split_once('\n').unwrap();
+        assert_eq!(
+            shown,
+            "  No verdict: the last gate run ended in an error. This is not a verdict on the \
+             code, and what is queued stays queued.\n    \
+             Error:    Git error: first\n              \
+             Relay: this command ran confined. Set `[verification] sandbox = \"off\"` in \
+             relay.toml.\n    \
+             In a row: 3 runs, the last one at 2023-11-14T22:13:20Z\n    \
+             Next run: rlyd tries again at 2023-11-14T22:14:20Z\n"
+        );
+
+        let failed = status.run_error.as_mut().unwrap();
+        failed.attempts = 1;
+        failed.next_attempt_at_ms = None;
+        let text = format_gate_status(&status);
+        assert!(text.contains("In a row: 1 run, "), "{text}");
+        assert!(text.contains("Next run: none planned; `rly gate run`"));
     }
 
     #[test]

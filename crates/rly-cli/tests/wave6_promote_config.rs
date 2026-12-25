@@ -61,6 +61,7 @@ fn repo_with(changes: &[Change]) -> TestRepo {
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         ..Default::default()
     });

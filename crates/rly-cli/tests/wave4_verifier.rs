@@ -19,6 +19,7 @@ fn gate_run_does_not_wait_for_a_background_child_of_the_verifier() {
             command: command.to_string(),
             timeout_secs: 5,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         ..Default::default()
     };

@@ -92,6 +92,7 @@ async fn slice3_exit_criteria_soft_lease_warnings_and_closed_loop_self_heal() {
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: true,
@@ -336,7 +337,7 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
 
     let ckpt1_resp = client
         .post(format!("{base}{ROUTE_CHECKPOINTS}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&CheckpointApiRequest {
             workspace: ws_checkout.clone(),
             summary: "broken checkout signature attempt 1".to_string(),
@@ -442,7 +443,7 @@ pub fn process_checkout(_session: &UserSession, amount_cents: u64) -> Result<u64
 
     let ckpt2_resp = client
         .post(format!("{base}{ROUTE_CHECKPOINTS}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&CheckpointApiRequest {
             workspace: ws_checkout.clone(),
             summary: "broken checkout type mismatch attempt 2".to_string(),
@@ -496,7 +497,7 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
 
     let ckpt3_resp = client
         .post(format!("{base}{ROUTE_CHECKPOINTS}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&CheckpointApiRequest {
             workspace: ws_checkout.clone(),
             summary: "fix checkout call to verify_session".to_string(),
@@ -601,6 +602,7 @@ async fn slice3_self_heal_exhaustion_escalates_to_lead_and_stops_prompting() {
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: true,
@@ -725,7 +727,7 @@ async fn slice3_self_heal_exhaustion_escalates_to_lead_and_stops_prompting() {
         );
         let resp = client
             .post(format!("{base}{ROUTE_CHECKPOINTS}"))
-            .bearer_auth(&lock.token)
+            .bearer_auth(&operator.token)
             .json(&CheckpointApiRequest {
                 workspace: ws_b.clone(),
                 summary: format!("broken attempt {attempt}"),
@@ -772,7 +774,7 @@ async fn slice3_self_heal_exhaustion_escalates_to_lead_and_stops_prompting() {
     );
     let ckpt3 = client
         .post(format!("{base}{ROUTE_CHECKPOINTS}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&CheckpointApiRequest {
             workspace: ws_b.clone(),
             summary: "broken attempt 3 exceeds max".to_string(),
@@ -851,6 +853,7 @@ async fn slice3_cli_checkpoint_routes_through_live_daemon_and_triggers_auto_gate
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: true,
@@ -1013,6 +1016,7 @@ async fn slice3_auto_checkpoint_heals_when_worker_finishes_turn_without_checkpoi
             command: fast_rust_verify_cmd().to_string(),
             timeout_secs: 60,
             max_parallel_verifiers: 1,
+            sandbox: Default::default(),
         },
         semantic: SemanticConfig {
             enabled: true,
@@ -1109,7 +1113,7 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
 
     let broken_ckpt: CheckpointApiResponse = client
         .post(format!("{base}{ROUTE_CHECKPOINTS}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .json(&CheckpointApiRequest {
             workspace: ws_auto.clone(),
             summary: "broken before auto-checkpoint fix".to_string(),

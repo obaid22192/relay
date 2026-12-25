@@ -20,6 +20,7 @@ use rly_core::{
     CHANNEL_TEAM_DECISIONS, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_HEALTH,
     ROUTE_HOOK_PRE_EDIT, ROUTE_RPC, ROUTE_STATUS, ROUTE_TEAM_CONTROL,
 };
+use rly_runtime::Successor;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::{broadcast, Mutex, RwLock};
@@ -43,6 +44,8 @@ pub struct MockRuntime {
     /// Reported by an agent's old process right before a handoff replaces it.
     pub last_words: RwLock<Vec<StreamEvent>>,
     pub spawned: RwLock<Vec<SpawnConfig>>,
+    /// How each handoff started the new process.
+    pub respawned: RwLock<Vec<Successor>>,
     /// Hold it to keep handoffs and spawns from getting on.
     pub start_gate: Mutex<()>,
     /// While set, a handoff stops the agent and then fails with this text.
@@ -62,6 +65,7 @@ impl MockRuntime {
             prompts: RwLock::new(Vec::new()),
             last_words: RwLock::new(Vec::new()),
             spawned: RwLock::new(Vec::new()),
+            respawned: RwLock::new(Vec::new()),
             start_gate: Mutex::new(()),
             handoff_error: RwLock::new(None),
             handoff_panics: AtomicBool::new(false),
@@ -148,9 +152,9 @@ impl MockRuntime {
     pub async fn execute_handoff(
         &self,
         req: HandoffRequest,
-        _cli_binary_override: Option<PathBuf>,
-        _dry_run: bool,
+        successor: Successor,
     ) -> Result<HandoffOutcome> {
+        self.respawned.write().await.push(successor);
         self.handoff_calls.write().await.push(req.clone());
         drop(self.start_gate.lock().await);
         if self.handoff_panics.load(Ordering::SeqCst) {
@@ -704,6 +708,8 @@ async fn autonomous_and_supervised_telemetry_approvals_and_team_control() {
             pinned_objective: "Build auth flow".to_string(),
             cli_binary_override: None,
             extra_args: vec![],
+            env: BTreeMap::new(),
+            permission_mode: None,
             dry_run: true,
         },
     );
@@ -911,6 +917,7 @@ async fn autonomous_and_supervised_telemetry_approvals_and_team_control() {
                 next_actions: vec!["Fix race condition".to_string()],
                 cli_binary_override: None,
                 force: true,
+                permission_mode: None,
             }),
             reason: None,
         })
