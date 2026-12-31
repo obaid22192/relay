@@ -120,8 +120,11 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(confinement) = &confinement {
-        confinement.configure(&mut cmd, extra_env);
+    match &confinement {
+        Some(confinement) => confinement.configure(&mut cmd, extra_env),
+        // On Windows the shell does not run before it is in the job: what it started before
+        // that would stay outside, and outlive the run (`KNOWN-LIMITS.md` 3.1).
+        None => sandbox::start_suspended(&mut cmd),
     }
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -130,13 +133,21 @@ where
             working_dir.display()
         ))
     })?;
+    #[cfg(test)]
+    thread::sleep(PAUSE_BEFORE_THE_JOB.with(|pause| pause.get()));
     tree_guard.attach(&child);
-    // In the job before it runs. A confined child has not run anything yet.
-    if let Some(confinement) = &confinement {
-        if let Err(err) = confinement.release(&child) {
-            tree_guard.terminate(&mut child);
-            return Err(err);
-        }
+    // In the job before it runs: the child has not run anything yet.
+    let released = match &confinement {
+        Some(confinement) => confinement.release(&child),
+        None => sandbox::resume_suspended(&child).map_err(|err| {
+            RlyError::Verification(format!(
+                "failed to start verification command `{trimmed}`: {err}"
+            ))
+        }),
+    };
+    if let Err(err) = released {
+        tree_guard.terminate(&mut child);
+        return Err(err);
     }
 
     let readers = [
@@ -209,6 +220,14 @@ where
         timed_out,
         cancelled,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How long a run on this thread waits between starting the shell and putting it into the
+    /// job. A test makes the gap wide enough to see what happens in it.
+    pub(crate) static PAUSE_BEFORE_THE_JOB: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
 }
 
 /// Collects one output pipe on its own thread, so that what has arrived so far can be taken

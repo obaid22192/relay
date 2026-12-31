@@ -68,28 +68,17 @@ impl Drop for RedirectFile {
     }
 }
 
-/// Leave `path` with no rights but the current user's, whatever its folder passes on. The folder is
-/// private if `rlyd` made it, but `RLY_OPERATOR_DIR` can name one that was there before.
+/// Leave `path` with no rights but the current user's, whatever its folder passes on and whatever
+/// the file started with. The folder is private if `rlyd` made it, but `RLY_OPERATOR_DIR` can name
+/// one that was there before.
 #[cfg(windows)]
 fn restrict_to_user(path: &Path) -> Result<()> {
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let done = !user.trim().is_empty()
-        && Command::new("icacls")
-            .arg(path)
-            .args(["/inheritance:r", "/grant:r"])
-            .arg(format!("{user}:(R,W,D)"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?
-            .success();
-    if done {
-        return Ok(());
-    }
-    Err(RlyError::Runtime(format!(
-        "cannot restrict {} to the current user",
-        path.display()
-    )))
+    rly_core::restrict_to_owner(path).map_err(|err| {
+        RlyError::Runtime(format!(
+            "cannot restrict {} to the current user: {err}",
+            path.display()
+        ))
+    })
 }
 
 fn redirect_page(url: &str) -> Result<String> {
@@ -170,26 +159,53 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         #[cfg(windows)]
-        {
-            let user = std::env::var("USERNAME").unwrap().to_lowercase();
-            let listed = Command::new("icacls").arg(&path).output().unwrap().stdout;
-            let listed = String::from_utf8_lossy(&listed).to_lowercase();
-            let entries: Vec<&str> = listed.lines().filter(|l| l.contains(":(")).collect();
-            // An elevated account (a CI runner) also gets SYSTEM and Administrators from its
-            // default access list. Both can read any file anyway.
-            let known = [
-                format!("{user}:("),
-                "nt authority\\system:(".to_string(),
-                "builtin\\administrators:(".to_string(),
-            ];
-            assert!(
-                entries.iter().all(|e| known.iter().any(|k| e.contains(k))),
-                "{listed}"
-            );
-            assert!(entries.iter().any(|e| e.contains(&known[0])), "{listed}");
-        }
+        assert_user_alone(&path);
         drop(file);
         assert!(!path.exists());
+    }
+
+    /// The entries of the access list of `path`, as `icacls` prints them, in lower case.
+    #[cfg(windows)]
+    fn entries(path: &Path) -> Vec<String> {
+        let listed = Command::new("icacls").arg(path).output().unwrap().stdout;
+        let listed = String::from_utf8_lossy(&listed).to_lowercase();
+        listed
+            .lines()
+            .take_while(|line| !line.trim().is_empty())
+            .filter_map(|line| line.rfind(' ').map(|at| line[at + 1..].to_string()))
+            .filter(|entry| entry.contains(":("))
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn assert_user_alone(path: &Path) {
+        let user = std::env::var("USERNAME").unwrap().to_lowercase();
+        let left = entries(path);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].ends_with(&format!("{user}:(f)")), "{left:?}");
+    }
+
+    /// In a folder that passes nothing on, a new file gets the account's default list: entries of
+    /// its own, which turning inheritance off keeps. A CI runner's files start like that.
+    #[cfg(windows)]
+    #[test]
+    fn the_redirect_file_keeps_no_entry_it_started_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = std::env::var("USERNAME").unwrap();
+        let done = Command::new("icacls")
+            .arg(dir.path())
+            .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+        let probe = dir.path().join("probe");
+        fs::write(&probe, "").unwrap();
+        assert!(entries(&probe).len() > 1, "{:?}", entries(&probe));
+
+        let file = RedirectFile::create(dir.path(), LINK).unwrap();
+
+        assert_user_alone(file.path());
+        assert!(fs::read_to_string(file.path()).unwrap().contains(LINK));
     }
 
     #[test]

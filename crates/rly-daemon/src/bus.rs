@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use rly_core::{
-    new_ulid, now_ms, AgentMessage, BusMessagesQuery, BusSendRequest, DaemonEvent,
+    new_ulid, now_ms, AgentMessage, BusMessagesQuery, BusSendRequest, Caller, DaemonEvent,
     HookPreEditRequest, HookPreEditResponse, LeaseCollision, Result, RlyError, CHANNEL_AST_ALERTS,
     CHANNEL_TEAM_DECISIONS, SOFT_LEASE_AGENT,
 };
@@ -10,7 +10,7 @@ use rly_gate::SHADOW_GATE_AGENT;
 use tracing::warn;
 
 use crate::leases;
-use crate::selfheal::SELF_HEAL_AGENT;
+use crate::selfheal::{direct_channel_agent, SELF_HEAL_AGENT};
 use crate::state::DaemonState;
 use crate::telemetry::CONTEXT_POLICY_AGENT;
 use crate::text::{is_invisible, one_line};
@@ -42,7 +42,16 @@ pub fn is_agent_sender(sender: &str) -> bool {
             .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
+/// Whether `req` asks for a pinned message: one that Relay puts before every agent as a decision
+/// it must obey (the prompt of a new process, a handoff brief, the context of an edit).
+pub fn is_pin(req: &BusSendRequest) -> bool {
+    req.pinned || req.channel.trim() == CHANNEL_TEAM_DECISIONS
+}
+
 /// Persist a message to `rly-bus` in `.relay/relay.db` and broadcast it to WebSocket subscribers.
+///
+/// What an agent sends goes through [`DaemonState::send_on_bus`], which holds its pins for the
+/// operator.
 ///
 /// Messages sent to `#team-decisions` are automatically pinned (`pinned = true`). A pinned message
 /// is kept on one line: the runtime copies it into the system prompt of a handoff as it is, where a
@@ -54,7 +63,7 @@ pub fn post_message(state: &DaemonState, req: BusSendRequest) -> Result<AgentMes
             "bus message channel cannot be empty".to_string(),
         ));
     }
-    let pinned = req.pinned || channel == CHANNEL_TEAM_DECISIONS;
+    let pinned = is_pin(&req);
     let body = if pinned {
         one_line(&req.body)
     } else {
@@ -104,6 +113,20 @@ pub fn read_messages(state: &DaemonState, query: &BusMessagesQuery) -> Result<Ve
         .filter(|s| !s.is_empty());
 
     state.store.list_messages_since(channel, since_id)
+}
+
+/// [`read_messages`] as `caller` may read them: no direct channel but its own
+/// (`auth::check_bus_read`).
+pub fn read_messages_for(
+    state: &DaemonState,
+    caller: &Caller,
+    query: &BusMessagesQuery,
+) -> Result<Vec<AgentMessage>> {
+    let mut messages = read_messages(state, query)?;
+    messages.retain(|message| {
+        direct_channel_agent(&message.channel).is_none_or(|agent_id| caller.is(agent_id))
+    });
+    Ok(messages)
 }
 
 /// Handle `POST /api/v1/hook/pre-edit` / `hook.pre_edit`.

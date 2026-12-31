@@ -2,6 +2,7 @@
 //! that an agent's own token stands for; and the parts of a request that only the operator may set
 //! although the route is open to agents.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::{MatchedPath, Request, State};
@@ -11,14 +12,16 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rly_core::{
     handoff_required_scope, needs_own_token, required_scope, ws_bearer_from_protocols, AdapterMode,
-    AgentRole, ApiErrorBody, BusSendRequest, Caller, CheckpointApiRequest, ForkApiRequest,
-    HookPreEditRequest, RlyError, TeamControlRequest, TokenScope, API_CODE_UNAUTHORIZED,
+    AgentRole, ApiErrorBody, BusMessagesQuery, BusSendRequest, Caller, CheckpointApiRequest,
+    ForkApiRequest, HookPreEditRequest, RewindApiRequest, RlyError, TeamControlRequest, TokenScope,
+    API_CODE_UNAUTHORIZED,
 };
 use rly_runtime::permission_mode_args;
 
 use crate::approvals::check_agent_cli;
 use crate::bus;
 use crate::routes::ApiError;
+use crate::selfheal::direct_channel_agent;
 use crate::state::DaemonState;
 
 /// Constant-time byte-slice comparison to avoid timing side-channels on bearer token validation.
@@ -292,7 +295,77 @@ pub async fn check_fork(
     let of_another = agent_id != req.new_name || state.runtime.get_agent(agent_id).await.is_some();
     only_operator_if(caller, of_another, || {
         format!("a fork for `{agent_id}`, which is not a new agent named like the fork,")
-    })
+    })?;
+    // A fork is a copy of the last checkpoint of the workspace: what another agent has written.
+    // A Lead reads the work of its team anyway.
+    if *caller == Caller::Operator || recorded_role(state, caller).await == Some(AgentRole::Lead) {
+        return Ok(());
+    }
+    let what = format!("a fork of `{}`", req.workspace);
+    check_workspace(state, caller, &req.workspace, &what).await
+}
+
+/// `req` as `caller` may ask for it, with the full id of the state. A rewind puts the files of that
+/// state into the workspace. For an agent it is a state of its own workspace, or one that the head
+/// of that builds on (what the workspace was forked from): any other is what another agent has
+/// written, which it may not fork either ([`check_fork`]).
+pub async fn own_rewind(
+    state: &DaemonState,
+    caller: &Caller,
+    mut req: RewindApiRequest,
+) -> Result<RewindApiRequest, ApiError> {
+    let what = format!("a rewind of `{}`", req.workspace);
+    check_workspace(state, caller, &req.workspace, &what).await?;
+    if *caller == Caller::Operator || recorded_role(state, caller).await == Some(AgentRole::Lead) {
+        return Ok(req);
+    }
+    let found = state.store.get_workspace(&req.workspace)?;
+    let own = found.ok_or_else(|| RlyError::WorkspaceNotFound(req.workspace.clone()))?;
+    let found = state.store.get_state_node(&req.state_id)?;
+    let node = found.ok_or_else(|| RlyError::StateNodeNotFound(req.state_id.clone()))?;
+    if node.workspace_id != own.id && !builds_on(state, own.head_state_id, &node.id)? {
+        let why = format!(
+            "state `{}` is of workspace `{}`, and `{}` does not build on it",
+            node.id, node.workspace_id, own.name
+        );
+        return Err(other_agent(caller, &what, &why));
+    }
+    req.state_id = node.id;
+    Ok(req)
+}
+
+/// Whether the state `head` is `state_id`, or has it among its ancestors.
+fn builds_on(state: &DaemonState, head: Option<String>, state_id: &str) -> rly_core::Result<bool> {
+    let mut seen = HashSet::new();
+    let mut next: Vec<String> = head.into_iter().collect();
+    while let Some(id) = next.pop() {
+        if id == state_id {
+            return Ok(true);
+        }
+        if let Some(node) = state.store.get_state_node(&id)? {
+            next.extend(
+                node.parents
+                    .into_iter()
+                    .filter(|id| seen.insert(id.clone())),
+            );
+        }
+    }
+    Ok(false)
+}
+
+/// A direct channel (`dm:<agent>`) is read by that agent and by the operator: what the gate
+/// tells an agent about its work, and what agents tell each other, is not for every process
+/// that can read the shared token. Asked for by name it is refused; in a read of every channel
+/// it is left out ([`bus::read_messages_for`]).
+pub fn check_bus_read(caller: &Caller, query: &BusMessagesQuery) -> Result<(), ApiError> {
+    let of = query.channel.as_deref().and_then(direct_channel_agent);
+    match of {
+        Some(agent_id) if !caller.is(agent_id) => {
+            let what = format!("reading the direct channel of `{agent_id}`");
+            Err(other_agent(caller, &what, "it reads its own only"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// On the bus, a message without a sender is the operator's. What an agent says there must not pass

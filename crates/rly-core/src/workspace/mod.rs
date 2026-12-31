@@ -277,6 +277,19 @@ pub(crate) fn copy_ignored_files_shared(
     Ok(copied.into_iter().collect())
 }
 
+/// Make the `link_dependencies` links of the workspace at `workspace_path` that are missing.
+/// A rewind removes a link that `.gitignore` does not name, as it removes any file that is not
+/// in the tree (`KNOWN-LIMITS.md` 6.14 d).
+pub fn relink_dependencies(
+    repo_root: &Path,
+    workspace_path: &Path,
+    config: &RelayConfig,
+) -> Result<()> {
+    let driver = default_workspace_driver(repo_root);
+    let deps = &config.workspace.link_dependencies;
+    link_configured_dependencies(driver.as_ref(), repo_root, workspace_path, deps)
+}
+
 /// Create configured dependency links (`node_modules`, `.venv`, etc.) when present in `repo_root`.
 pub(crate) fn link_configured_dependencies(
     driver: &dyn WorkspaceDriver,
@@ -638,6 +651,14 @@ mod tests {
 
         assert!(Command::new("git")
             .args(["-c", "init.defaultBranch=main", "init"])
+            .current_dir(repo)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        // The tests compare file contents byte for byte, whatever the machine's Git is set to.
+        assert!(Command::new("git")
+            .args(["config", "core.autocrlf", "false"])
             .current_dir(repo)
             .output()
             .unwrap()

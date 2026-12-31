@@ -741,6 +741,7 @@ async fn re_verifications_do_not_touch_the_worker() {
             let outcome = GateRunOutcome {
                 processed,
                 shadow_main_tree_sha: String::new(),
+                not_run: Vec::new(),
             };
             selfheal::update_failure_counters(&state, &outcome).await;
             selfheal::post_process(&state, &outcome.processed).await;

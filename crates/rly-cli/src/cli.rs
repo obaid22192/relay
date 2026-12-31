@@ -420,9 +420,10 @@ pub struct RunArgs {
     ///
     /// agy: by default Relay confines a headless `agy` agent to its workspace. It can edit files
     /// there without this option, its terminal commands run in a sandbox without network access
-    /// (except the verification command from relay.toml), and `auto` is ignored with a warning in
-    /// the log of `rlyd`. To turn the confinement off, start `rlyd` with RLY_AGY_CONFINE=off in
-    /// its environment; setting it for `rly run` has no effect.
+    /// (except the verification command from relay.toml and what `[agents.agy] sandbox_exempt`
+    /// names there), and `auto` is ignored with a warning in the log of `rlyd`. To turn the
+    /// confinement off, set `confine = false` under `[agents.agy]` in relay.toml, or start `rlyd`
+    /// with RLY_AGY_CONFINE=off in its environment; setting it for `rly run` has no effect.
     #[arg(long, value_name = "MODE", value_parser = ["accept-edits", "auto", "plan"])]
     pub permission_mode: Option<String>,
 

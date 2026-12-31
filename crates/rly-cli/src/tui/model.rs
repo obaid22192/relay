@@ -744,6 +744,7 @@ mod tests {
             outcome: GateRunOutcome {
                 processed: Vec::new(),
                 shadow_main_tree_sha: "t".to_string(),
+                not_run: Vec::new(),
             },
         }));
         assert!(!model.snapshot.gate_activity.running);

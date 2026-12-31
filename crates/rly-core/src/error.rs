@@ -40,6 +40,7 @@ pub enum RlyError {
     #[error("StateNode not found: {0}")]
     StateNodeNotFound(String),
 
+    /// Holds the whole sentence (`store::ambiguous_state_node`).
     #[error("Ambiguous StateNode prefix: {0}")]
     AmbiguousStateNode(String),
 

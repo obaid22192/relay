@@ -455,6 +455,7 @@ mod tests {
             Ok(GateRunOutcome {
                 processed: Vec::new(),
                 shadow_main_tree_sha: "t".to_string(),
+                not_run: Vec::new(),
             })
         }
         async fn resolve(

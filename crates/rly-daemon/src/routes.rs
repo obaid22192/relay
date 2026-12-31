@@ -328,16 +328,18 @@ pub async fn bus_send(
     Json(req): Json<BusSendRequest>,
 ) -> ApiResult<rly_core::AgentMessage> {
     auth::check_bus_sender(&caller, &req)?;
-    let msg = bus::post_message(&state, req)?;
+    let msg = state.send_on_bus(&caller, req).await?;
     Ok(Json(msg))
 }
 
 /// `GET /api/v1/bus/messages`
 pub async fn bus_messages(
     State(state): State<Arc<DaemonState>>,
+    Extension(caller): Extension<Caller>,
     Query(query): Query<BusMessagesQuery>,
 ) -> ApiResult<Vec<rly_core::AgentMessage>> {
-    let msgs = bus::read_messages(&state, &query)?;
+    auth::check_bus_read(&caller, &query)?;
+    let msgs = bus::read_messages_for(&state, &caller, &query)?;
     Ok(Json(msgs))
 }
 
@@ -357,9 +359,7 @@ pub async fn rewind(
     Extension(caller): Extension<Caller>,
     Json(req): Json<RewindApiRequest>,
 ) -> ApiResult<rly_core::RewindApiResponse> {
-    let what = format!("a rewind of `{}`", req.workspace);
-    auth::check_workspace(&state, &caller, &req.workspace, &what).await?;
-    let resp = state.rewind(req)?;
+    let resp = state.rewind(auth::own_rewind(&state, &caller, req).await?)?;
     Ok(Json(resp))
 }
 
@@ -616,7 +616,9 @@ pub(crate) async fn call_method(
 
         RPC_BUS_SEND => match serde_json::from_value::<BusSendRequest>(req.params) {
             Ok(params) => match auth::check_bus_sender(&caller, &params) {
-                Ok(()) => bus::post_message(&state, params)
+                Ok(()) => state
+                    .send_on_bus(&caller, params)
+                    .await
                     .and_then(|v| Ok(serde_json::to_value(v)?))
                     .map_err(|e| (-32000, e.to_string())),
                 Err(refused) => Err(rpc_error(refused)),
@@ -631,9 +633,12 @@ pub(crate) async fn call_method(
                 serde_json::from_value::<BusMessagesQuery>(req.params)
             };
             match query {
-                Ok(q) => bus::read_messages(&state, &q)
-                    .and_then(|v| Ok(serde_json::to_value(v)?))
-                    .map_err(|e| (-32000, e.to_string())),
+                Ok(q) => match auth::check_bus_read(&caller, &q) {
+                    Ok(()) => bus::read_messages_for(&state, &caller, &q)
+                        .and_then(|v| Ok(serde_json::to_value(v)?))
+                        .map_err(|e| (-32000, e.to_string())),
+                    Err(refused) => Err(rpc_error(refused)),
+                },
                 Err(e) => Err((-32602, format!("invalid params for bus.messages: {e}"))),
             }
         }
@@ -651,12 +656,9 @@ pub(crate) async fn call_method(
 
         "rewind" => match serde_json::from_value::<RewindApiRequest>(req.params) {
             Ok(params) => {
-                let what = format!("a rewind of `{}`", params.workspace);
-                auth::check_workspace(&state, &caller, &params.workspace, &what)
-                    .await
-                    .map_err(rpc_error)?;
+                let params = auth::own_rewind(&state, &caller, params).await;
                 state
-                    .rewind(params)
+                    .rewind(params.map_err(rpc_error)?)
                     .and_then(|v| Ok(serde_json::to_value(v)?))
                     .map_err(|e| (-32000, e.to_string()))
             }

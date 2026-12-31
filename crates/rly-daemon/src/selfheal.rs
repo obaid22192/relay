@@ -13,9 +13,10 @@ use std::time::Duration;
 use rly_core::{
     format_self_heal_prompt, load_team_blueprint, now_ms, AgentRole, AgentStatus, BusMessagesQuery,
     BusSendRequest, CheckpointApiRequest, DaemonEvent, GateCandidateResult, GateDiagnostic,
-    GateRunOutcome, Result, RlyError, RuntimeAgentInfo, SelfHealPhase, SelfHealResponse,
-    SelfHealStatus, ShadowGate, StateNode, VerificationReport, VerificationState, WorkspaceStatus,
-    CHANNEL_GATE_EVENTS, DAEMON_NS_GATE_RUN, DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_SELF_HEAL,
+    GateRunFailure, GateRunOutcome, Result, RlyError, RuntimeAgentInfo, SelfHealPhase,
+    SelfHealResponse, SelfHealStatus, ShadowGate, StateNode, VerificationReport, VerificationState,
+    WorkspaceStatus, CHANNEL_GATE_EVENTS, DAEMON_NS_GATE_RUN, DAEMON_NS_OPEN_PROMPTS,
+    DAEMON_NS_SELF_HEAL,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -79,9 +80,17 @@ pub fn spawn_gate_worker(state: Arc<DaemonState>) -> JoinHandle<()> {
                 _ = retry, if retry_at.is_some() => {}
             }
 
-            let Err(err) = run_gate(&state).await else {
-                (failures, retry_at, reported) = (0, None, None);
-                continue;
+            let err = match run_gate(&state).await {
+                Err(err) => err,
+                // Verdicts on some states and an error on others: those are tried again as
+                // after a run without any verdict.
+                Ok(outcome) => match outcome.not_run_summary() {
+                    Some(summary) => RlyError::Runtime(summary),
+                    None => {
+                        (failures, retry_at, reported) = (0, None, None);
+                        continue;
+                    }
+                },
             };
             if state.is_shutting_down() {
                 break;
@@ -160,7 +169,11 @@ pub async fn run_gate(state: &Arc<DaemonState>) -> Result<GateRunOutcome> {
                     .to_string(),
             ));
         }
-        state.gate_run_worked();
+        match outcome.not_run_summary() {
+            // What it could not run stays queued, and the status says why.
+            Some(summary) => state.gate_run_failed(&RlyError::Runtime(summary)),
+            None => state.gate_run_worked(),
+        }
 
         state.broadcast(DaemonEvent::GateUpdate {
             outcome: outcome.clone(),
@@ -169,11 +182,19 @@ pub async fn run_gate(state: &Arc<DaemonState>) -> Result<GateRunOutcome> {
         update_failure_counters(&state, &outcome).await;
         post_process(&state, &outcome.processed).await;
 
-        // A run that hits an error after its first result returns early with what it has. Go on
-        // with the rest; a run without any result reports the error itself.
+        // What was queued during the run. Not what this run could not run: the gate worker
+        // tries that again after a while, as after a run that ends in the error itself.
+        let not_run = |id: &str| {
+            let same = |failure: &GateRunFailure| failure.state_node_id.as_deref() == Some(id);
+            outcome.not_run.iter().any(same)
+        };
         if state.config.gate.auto_run
             && !outcome.processed.is_empty()
-            && !state.store.list_ready_queue()?.is_empty()
+            && state
+                .store
+                .list_ready_queue()?
+                .iter()
+                .any(|node| !not_run(&node.id))
         {
             state.gate_trigger.notify_one();
         }
@@ -835,8 +856,15 @@ fn diagnostic_of(node: &StateNode) -> Option<GateDiagnostic> {
     ))
 }
 
+const DIRECT_CHANNEL_PREFIX: &str = "dm:";
+
 pub(crate) fn direct_channel(agent_id: &str) -> String {
-    format!("dm:{agent_id}")
+    format!("{DIRECT_CHANNEL_PREFIX}{agent_id}")
+}
+
+/// The agent whose direct channel `channel` is, if it is one.
+pub(crate) fn direct_channel_agent(channel: &str) -> Option<&str> {
+    channel.trim().strip_prefix(DIRECT_CHANNEL_PREFIX)
 }
 
 /// Bus trouble must never abort gate post-processing.

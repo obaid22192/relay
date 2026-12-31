@@ -205,6 +205,28 @@ fn confine_error(err: &dyn std::fmt::Display) -> rly_core::RlyError {
     ))
 }
 
+/// Make `cmd` start its process suspended, so that it can be put into a job before it runs
+/// anything. Windows only; [`resume_suspended`] lets it run.
+#[cfg(windows)]
+pub(crate) fn start_suspended(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(::windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn start_suspended(_cmd: &mut Command) {}
+
+/// Let a `child` of [`start_suspended`] run.
+#[cfg(windows)]
+pub(crate) fn resume_suspended(child: &Child) -> std::io::Result<()> {
+    windows::resume(child.id())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn resume_suspended(_child: &Child) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(windows)]
 impl Confinement {
     /// Environment and creation flags. The process it starts is suspended: [`Self::release`].
@@ -964,7 +986,7 @@ pub(crate) mod windows {
     }
 
     /// Resume the threads of the process `pid`, which was started suspended and so has one.
-    fn resume(pid: u32) -> io::Result<()> {
+    pub(super) fn resume(pid: u32) -> io::Result<()> {
         // SAFETY: no preconditions.
         let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_THREADS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {

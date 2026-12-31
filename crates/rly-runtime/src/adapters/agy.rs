@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use rly_core::{
-    load_config, AdapterMode, AgentAdapter, CommandSpec, Confinement, Result, SpawnConfig,
-    StreamEvent,
+    load_config, AdapterMode, AgentAdapter, AgyConfig, CommandSpec, Confinement, Result,
+    SpawnConfig, StreamEvent,
 };
 use serde_json::{json, Value};
 use tracing::warn;
@@ -15,6 +15,11 @@ use super::parse::{extract_content_text, first_str, parse_stream_json_value, par
 /// the spawn request or in the daemon's own environment. See [`is_confined`].
 pub const AGY_CONFINE_ENV: &str = "RLY_AGY_CONFINE";
 
+/// The value of [`AGY_CONFINE_ENV`] that [`with_repository_settings`] gives a spawn when
+/// `relay.toml` turns confinement off, so that the next spawn can tell it from what the operator
+/// set and ask `relay.toml` again.
+const OFF_BY_RELAY_TOML: &str = "off-by-relay-toml";
+
 #[derive(Debug, Default, Clone)]
 pub struct AntigravityAdapter;
 
@@ -24,19 +29,60 @@ pub struct AntigravityAdapter;
 /// version-controlled folder, the main checkout included, and approves its own requests to leave
 /// the terminal sandbox. Confinement is `accept-edits` plus the sandbox, set in the session
 /// settings by `materialize_ephemeral_configs`. It costs what the sandbox cannot do: commands
-/// have no network, and some build tools fail in it (`link.exe` on Windows), so the project's
-/// verification command alone may leave it.
+/// have no network, and some build tools fail in it (`link.exe` on Windows), so only the
+/// project's verification command and what `[agents.agy] sandbox_exempt` names may leave it.
+///
+/// `env` is that of a spawn that went through [`with_repository_settings`], which is where
+/// `[agents.agy] confine` of `relay.toml` comes in.
 pub(crate) fn is_confined(env: &BTreeMap<String, String>) -> bool {
     confinement_env_on(env)
 }
 
-/// How confined an agent on `cli` in `mode` is, started with `env` (a `SpawnConfig::env`; the
-/// daemon's own environment is read too). Only a headless `agy` is confined: a CLI in a
-/// terminal gets none of Relay's settings (`KNOWN-LIMITS.md` 6.1 b).
-pub fn confinement_of(cli: &str, mode: AdapterMode, env: &BTreeMap<String, String>) -> Confinement {
+/// `[agents.agy]` of the repository. Unreadable: the defaults, which confine.
+fn agy_config(repo_root: &Path) -> AgyConfig {
+    match load_config(repo_root) {
+        Ok(config) => config.agents.agy,
+        Err(err) => {
+            warn!(%err, "relay.toml is unreadable; agy agents are confined, with no command outside their sandbox");
+            AgyConfig::default()
+        }
+    }
+}
+
+/// `config` as the repository's `relay.toml` wants an agent started now: with
+/// [`AGY_CONFINE_ENV`] off when `[agents.agy] confine = false` and the spawn itself does not
+/// say. Asked again at every start, so the answer of an earlier one is dropped first.
+pub(crate) fn with_repository_settings(repo_root: &Path, mut config: SpawnConfig) -> SpawnConfig {
+    if config.env.get(AGY_CONFINE_ENV).map(String::as_str) == Some(OFF_BY_RELAY_TOML) {
+        config.env.remove(AGY_CONFINE_ENV);
+    }
+    if !config.env.contains_key(AGY_CONFINE_ENV) && !agy_config(repo_root).confine {
+        config
+            .env
+            .insert(AGY_CONFINE_ENV.to_string(), OFF_BY_RELAY_TOML.to_string());
+    }
+    config
+}
+
+/// How confined an agent on `cli` in `mode` is, started in the repository at `repo_root` with
+/// `env` (a `SpawnConfig::env`; the daemon's own environment and `[agents.agy] confine` are
+/// read too). Only a headless `agy` is confined: a CLI in a terminal gets none of Relay's
+/// settings (`KNOWN-LIMITS.md` 6.1 b).
+pub fn confinement_of(
+    repo_root: &Path,
+    cli: &str,
+    mode: AdapterMode,
+    env: &BTreeMap<String, String>,
+) -> Confinement {
     // The names under which `AntigravityAdapter`, and so its confinement, is picked.
     let agy = super::adapter_for_cli(cli).cli_name() == "agy";
-    if agy && mode == AdapterMode::StructuredStream && confinement_env_on(env) {
+    let headless = agy && mode == AdapterMode::StructuredStream;
+    // What the spawn says goes before `relay.toml`, as in `with_repository_settings`.
+    let on = match env.get(AGY_CONFINE_ENV).map(String::as_str) {
+        Some(value) if value != OFF_BY_RELAY_TOML => confinement_env_on(env),
+        _ => confinement_env_on(&BTreeMap::new()) && agy_config(repo_root).confine,
+    };
+    if headless && on {
         Confinement::Confined
     } else {
         Confinement::Unconfined
@@ -51,7 +97,7 @@ fn confinement_env_on(env: &BTreeMap<String, String>) -> bool {
     !value.is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "off" | "0" | "false"
+            "off" | "0" | "false" | OFF_BY_RELAY_TOML
         )
     })
 }
@@ -63,25 +109,39 @@ const RULE_SPECIALS: &[char] = &[
     '*', '?', '(', ')', ';', '&', '|', '<', '>', '$', '`', '{', '}', '\r', '\n',
 ];
 
-/// The `[verification] command` of the repository, if a confined agent may run it outside its
-/// sandbox: only when a rule can name it literally.
-pub(crate) fn verification_command(repo_root: &Path) -> Option<String> {
-    let config = match load_config(repo_root) {
-        Ok(config) => config,
-        Err(err) => {
-            warn!(%err, "relay.toml is unreadable; agy may not run the verification command outside its sandbox");
-            return None;
-        }
-    };
-    let command = config.verification.command.trim();
+/// `command` if a rule can name it literally.
+fn literal_command(command: &str, what: &str) -> Option<String> {
+    let command = command.trim();
     if command.contains(RULE_SPECIALS) || command.starts_with("regex:") {
         warn!(
             %command,
-            "no agy rule can name this verification command literally; agy agents will run it inside their sandbox"
+            "no agy rule can name this {what} literally; agy agents will run it inside their sandbox"
         );
         return None;
     }
     Some(command.to_string()).filter(|command| !command.is_empty())
+}
+
+/// The commands a confined agent may run outside its sandbox: the `[verification] command` of
+/// the repository, then what `[agents.agy] sandbox_exempt` names. Only those a rule can name
+/// literally.
+pub(crate) fn unsandboxed_commands(repo_root: &Path) -> Vec<String> {
+    let config = match load_config(repo_root) {
+        Ok(config) => config,
+        Err(err) => {
+            warn!(%err, "relay.toml is unreadable; agy may not run the verification command outside its sandbox");
+            return Vec::new();
+        }
+    };
+    let mut commands: Vec<String> =
+        literal_command(&config.verification.command, "verification command")
+            .into_iter()
+            .collect();
+    for command in &config.agents.agy.sandbox_exempt {
+        let command = literal_command(command, "`sandbox_exempt` command");
+        commands.extend(command.filter(|command| !commands.contains(command)));
+    }
+    commands
 }
 
 /// What goes in front of an `agy` agent's first turn, as `agy` has no system prompt flag.
@@ -102,11 +162,17 @@ pub(crate) fn agy_system_prompt(repo_root: &Path, config: &SpawnConfig) -> Optio
             config.workspace_path.display(),
             GUARDED_FOLDERS.join("`, `")
         );
-        if let Some(command) = verification_command(repo_root) {
-            note.push_str(&format!(
+        match unsandboxed_commands(repo_root).as_slice() {
+            [] => {}
+            [command] => note.push_str(&format!(
                 " One exception: you may run `{command}` with BypassSandbox set to true, exactly \
                  as written, with nothing added to it."
-            ));
+            )),
+            commands => note.push_str(&format!(
+                " The exceptions: you may run each of these with BypassSandbox set to true, \
+                 exactly as written, with nothing added to it: `{}`.",
+                commands.join("`, `")
+            )),
         }
         parts.push(note);
     }
@@ -704,6 +770,56 @@ mod tests {
         }
     }
 
+    /// `KNOWN-LIMITS.md` 6.3: the opt-out was only an environment variable of the daemon.
+    #[test]
+    fn relay_toml_turns_confinement_off_and_a_later_start_asks_it_again() {
+        use AdapterMode::StructuredStream;
+
+        let repo = tempfile::tempdir().unwrap();
+        let set = |confine: &str| {
+            let toml = format!("[agents.agy]\nconfine = {confine}\n");
+            std::fs::write(repo.path().join("relay.toml"), toml).unwrap();
+        };
+        let sandboxed = |config: &SpawnConfig| {
+            let args = AntigravityAdapter.build_command(config).unwrap().args;
+            args.iter().any(|arg| arg == "--sandbox")
+        };
+        let of = |config: &SpawnConfig| {
+            confinement_of(repo.path(), "agy", StructuredStream, &config.env)
+        };
+        let mut asked = config("agy", StructuredStream, "on");
+        asked.env.clear();
+
+        // No relay.toml, and one that does not say: confined.
+        let started = with_repository_settings(repo.path(), asked.clone());
+        assert!(sandboxed(&started) && of(&asked) == Confinement::Confined);
+        std::fs::write(repo.path().join("relay.toml"), "[verification]\n").unwrap();
+        let started = with_repository_settings(repo.path(), asked.clone());
+        assert!(sandboxed(&started) && of(&asked) == Confinement::Confined);
+
+        set("false");
+        let started = with_repository_settings(repo.path(), asked.clone());
+        assert!(!sandboxed(&started), "{:?}", started.env);
+        // The daemon asks with what the spawn request says, and gets the same answer.
+        assert_eq!(of(&asked), Confinement::Unconfined);
+        assert_eq!(of(&started), Confinement::Unconfined);
+
+        // A handoff starts the successor from the settings of the process before it.
+        set("true");
+        let successor = with_repository_settings(repo.path(), started.clone());
+        assert!(sandboxed(&successor), "{:?}", successor.env);
+        assert_eq!(of(&started), Confinement::Confined);
+
+        // What the operator sets for one spawn stands, whatever relay.toml says.
+        let off = config("agy", StructuredStream, "off");
+        let started = with_repository_settings(repo.path(), off.clone());
+        assert_eq!(started.env, off.env);
+        assert!(!sandboxed(&started) && of(&off) == Confinement::Unconfined);
+        // Only `agy` is confined at all.
+        let claude = confinement_of(repo.path(), "claude", StructuredStream, &asked.env);
+        assert_eq!(claude, Confinement::Unconfined);
+    }
+
     #[test]
     fn only_a_headless_agy_with_confinement_on_is_confined() {
         use AdapterMode::{InteractivePty, StructuredStream};
@@ -735,7 +851,7 @@ mod tests {
                         Confinement::Unconfined
                     };
                     assert_eq!(
-                        confinement_of(cli, mode, &config.env),
+                        confinement_of(Path::new("no-such-repository"), cli, mode, &config.env),
                         expected,
                         "{cli} {mode:?} {confine}"
                     );

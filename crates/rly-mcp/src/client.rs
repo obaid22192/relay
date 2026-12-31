@@ -658,9 +658,31 @@ fn read_daemon_lock_if_present(repo_root: &Path) -> Result<Option<DaemonLockInfo
         Err(err) => return Err(unusable(format!("cannot be read ({err})"))),
     };
     // Only the position: serde's own text can quote the file, which holds a token.
-    serde_json::from_str(&raw)
-        .map(Some)
-        .map_err(|err| unusable(format!("is not a daemon lock (line {})", err.line())))
+    let lock: DaemonLockInfo = serde_json::from_str(&raw)
+        .map_err(|err| unusable(format!("is not a daemon lock (line {})", err.line())))?;
+    if !is_this_machine(&lock.host) {
+        return Err(unusable(not_this_machine(&lock.host)));
+    }
+    Ok(Some(lock))
+}
+
+/// Whether `host` is an address of this machine alone. `rlyd` listens on `127.0.0.1` and writes
+/// that into its lock files. Agents can write `.relay/daemon.json`: a name or another address in
+/// it would send the tokens of everyone who reads the file to another machine
+/// (`KNOWN-LIMITS.md` 6.11 d). A name is refused too, `localhost` included: what it stands for is
+/// not decided here.
+fn is_this_machine(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
+fn not_this_machine(host: &str) -> String {
+    // The file is not the daemon's own word, so its text is shown cut and on one line.
+    let shown: String = host.chars().filter(|c| !c.is_control()).take(80).collect();
+    format!(
+        "names the host `{shown}`, and rlyd listens on this machine only (127.0.0.1): the file was \
+         not written by rlyd, and no token was sent there"
+    )
 }
 
 /// `lock`, read from `path`, must be of the daemon that serves `repo_root`. In a copy of a
@@ -716,6 +738,9 @@ fn follow_operator_lock(agent_lock: &DaemonLockInfo, repo_root: &Path) -> Result
     // Only the position: serde's own text can quote the file, which holds the token.
     let lock: DaemonLockInfo = serde_json::from_str(&raw)
         .map_err(|e| cannot_read(format!("not a daemon lock (line {})", e.line())))?;
+    if !is_this_machine(&lock.host) {
+        return Err(cannot_read(format!("it {}", not_this_machine(&lock.host))));
+    }
     if (lock.pid, lock.port) != (agent_lock.pid, agent_lock.port) {
         return Err(RlyError::Auth(format!(
             "the operator token at {} belongs to another rlyd (pid {}, port {}) than \
@@ -836,6 +861,55 @@ mod tests {
         let client = DaemonHttpClient::from_repo_root(dir.path()).unwrap();
         assert_eq!(client.lock_info(), &lock);
         assert_eq!(client.base_url(), "http://127.0.0.1:7501");
+    }
+
+    /// `KNOWN-LIMITS.md` 6.11 (d): whoever can write `.relay/daemon.json` chooses where the
+    /// tokens of its readers go.
+    #[tokio::test]
+    async fn a_lock_that_names_another_machine_gets_no_token() {
+        for host in ["192.0.2.7", "example.invalid", "localhost", "0.0.0.0", ""] {
+            let dir = tempdir().unwrap();
+            let lock = DaemonLockInfo {
+                host: host.to_string(),
+                ..sample_lock(7501, "shared")
+            };
+            write_agent_lock(dir.path(), &lock);
+
+            let refused = [
+                DaemonHttpClient::from_repo_root(dir.path()).map(|_| ()),
+                DaemonHttpClient::operator_from_repo_root(dir.path()).map(|_| ()),
+                DaemonHttpClient::operator_connect_if_live(dir.path())
+                    .await
+                    .map(|_| ()),
+                DaemonHttpClient::caller_connect_if_live(dir.path())
+                    .await
+                    .map(|_| ()),
+            ];
+            for result in refused {
+                let err = result.expect_err(host).to_string();
+                assert!(err.contains("this machine only"), "{host}: {err}");
+                assert!(!err.contains("shared"), "{host}: {err}");
+            }
+
+            // The operator's file is held to the same.
+            let home = lock_with_host("127.0.0.1");
+            let operator = lock_with_host(host);
+            write_locks(dir.path(), &home, &operator);
+            let err = DaemonHttpClient::operator_from_repo_root(dir.path()).unwrap_err();
+            assert!(err.to_string().contains("this machine only"), "{err}");
+        }
+        for host in ["127.0.0.1", "127.0.0.9", "::1"] {
+            let dir = tempdir().unwrap();
+            write_agent_lock(dir.path(), &lock_with_host(host));
+            DaemonHttpClient::from_repo_root(dir.path()).expect(host);
+        }
+    }
+
+    fn lock_with_host(host: &str) -> DaemonLockInfo {
+        DaemonLockInfo {
+            host: host.to_string(),
+            ..sample_lock(7501, "shared")
+        }
     }
 
     /// The body of `/health` of the daemon `sample_lock` names.
@@ -1064,9 +1138,10 @@ mod tests {
         assert_eq!(read.repo_root, dir.path());
         assert_eq!(read_daemon_lock(dir.path()).unwrap().token, "agent");
 
-        // Whoever rewrites the agent's file cannot choose where the operator's token goes.
+        // Whoever rewrites the agent's file cannot choose where the operator's token goes, also
+        // on this machine (another machine: `a_lock_that_names_another_machine_gets_no_token`).
         let rewritten = DaemonLockInfo {
-            host: "192.0.2.1".to_string(),
+            host: "127.0.0.9".to_string(),
             ..agent
         };
         write_locks(dir.path(), &rewritten, &operator);

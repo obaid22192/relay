@@ -25,13 +25,20 @@ pub const SELF_HEAL_PROMPT_PREFIX: &str = "SHADOW GATE FAILURE:";
 /// Maximum characters of compiler/test output embedded in a routed diagnostic.
 pub const MAX_GATE_DIAGNOSTIC_EXCERPT_CHARS: usize = 4096;
 
-/// Normalize a path to the canonical lease form: forward slashes, no leading `./`.
+/// Normalize a path to the canonical lease form: forward slashes, and no `.` or empty part
+/// (`./a//b/./c.rs/` is `a/b/c.rs`). `..` stays, and so do the slashes a path starts with.
+///
+/// The one normalizer: a lease, an index entry and an import are compared in this form, so two
+/// spellings of one file must not come out differently anywhere.
 pub fn normalize_rel_path(path: &str) -> String {
-    let mut out = path.trim().replace('\\', "/");
-    while let Some(rest) = out.strip_prefix("./") {
-        out = rest.to_string();
-    }
-    out
+    let norm = path.trim().replace('\\', "/");
+    let rest = norm.trim_start_matches('/');
+    let root = &norm[..norm.len() - rest.len()];
+    let parts: Vec<&str> = rest
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    format!("{root}{}", parts.join("/"))
 }
 
 /// Convert `path` (absolute or relative) into a normalized path relative to `root`.
@@ -84,15 +91,19 @@ pub enum SourceLanguage {
 impl SourceLanguage {
     /// Detect the language from a file extension (`.rs`, `.ts`/`.mts`/`.cts`, `.tsx`,
     /// `.js`/`.jsx`/`.mjs`/`.cjs`, `.py`, `.go`). Returns `None` for unsupported files.
+    ///
+    /// The case of the extension does not count, except for Go where file names keep their
+    /// case: Go's own tools take `x.go` and leave `x.GO` alone there, so Relay does too.
     pub fn from_path(path: &str) -> Option<Self> {
-        let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+        let written = Path::new(path).extension()?.to_str()?;
+        let ext = written.to_ascii_lowercase();
         match ext.as_str() {
             "rs" => Some(Self::Rust),
             "ts" | "mts" | "cts" => Some(Self::TypeScript),
             "tsx" => Some(Self::Tsx),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "py" => Some(Self::Python),
-            "go" => Some(Self::Go),
+            "go" if cfg!(windows) || written == "go" => Some(Self::Go),
             _ => None,
         }
     }
@@ -468,12 +479,29 @@ mod tests {
             Some(SourceLanguage::Python)
         );
         assert_eq!(SourceLanguage::from_path("m.go"), Some(SourceLanguage::Go));
+        // `KNOWN-LIMITS.md` 1.8: not a Go file to Go where names keep their case.
+        let upper = cfg!(windows).then_some(SourceLanguage::Go);
+        assert_eq!(SourceLanguage::from_path("m.GO"), upper);
+        assert_eq!(SourceLanguage::from_path("m.Go"), upper);
+        assert_eq!(
+            SourceLanguage::from_path("m.PY"),
+            Some(SourceLanguage::Python)
+        );
         assert_eq!(SourceLanguage::from_path("README.md"), None);
         assert_eq!(
             normalize_rel_path(".\\src\\auth\\session.ts"),
             "src/auth/session.ts"
         );
         assert_eq!(normalize_rel_path("./a/b.rs"), "a/b.rs");
+        // `KNOWN-LIMITS.md` 8.1: these were left as written, and were another file to a lease.
+        assert_eq!(normalize_rel_path("a//b/./c.rs"), "a/b/c.rs");
+        assert_eq!(normalize_rel_path("././/a/b.rs/"), "a/b.rs");
+        assert_eq!(normalize_rel_path(" a\\.\\b.rs "), "a/b.rs");
+        assert_eq!(normalize_rel_path("../a/../b.rs"), "../a/../b.rs");
+        assert_eq!(normalize_rel_path("/abs//x.rs"), "/abs/x.rs");
+        assert_eq!(normalize_rel_path("//server/share/./x"), "//server/share/x");
+        assert_eq!(normalize_rel_path("."), "");
+        assert_eq!(normalize_rel_path(""), "");
     }
 
     #[test]

@@ -66,7 +66,7 @@ use rly_core::{runtime_dir, AdapterMode, Result, SpawnConfig, ENV_AGENT_TOKEN};
 use serde_json::{json, Value};
 use tracing::warn;
 
-use super::agy::{is_confined, verification_command};
+use super::agy::{is_confined, unsandboxed_commands};
 
 /// Claude Code tools that modify files.
 const CLAUDE_EDIT_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit";
@@ -117,13 +117,18 @@ fn sanitize_agent_segment(agent_id: &str) -> String {
     }
     // Two names that differ only in what was replaced (`a b`, `a_b`) must not share a folder:
     // the later one's files, and its token, would replace the earlier one's. The hash is the
-    // one `rly-core` gives an index name.
+    // one `rly-core` gives an index name. It follows a character that no name keeps, so that no
+    // agent can be called what the folder of another one is called (`KNOWN-LIMITS.md` 6.15 h).
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in agent_id.bytes() {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
-    format!("{name}-{hash:016x}")
+    format!("{name}{HASH_SEPARATOR}{hash:016x}")
 }
+
+/// Before the hash in the folder name of an agent whose own name could not be one. Not among
+/// the characters [`sanitize_agent_segment`] keeps.
+const HASH_SEPARATOR: char = '~';
 
 /// Write ephemeral per-agent `mcp-config.json`, `settings.json` and (Antigravity only)
 /// `.agents/` (hooks and the MCP plugin) under `<repo_root>/.relay/runtime/<agent_id>/` without
@@ -221,7 +226,7 @@ fn materialize(
         let confinement = if is_confined(&config.env) {
             Some(AgyConfinement {
                 workspace: config.workspace_path.clone(),
-                verification_command: verification_command(repo_root),
+                unsandboxed: unsandboxed_commands(repo_root),
                 read_only: protect_config_paths(&dir, &config.workspace_path)?,
             })
         } else {
@@ -273,7 +278,7 @@ fn write_config(path: &Path, value: &Value, secret: bool) -> Result<()> {
 /// so that the next spawn can delete the file wherever the repository is.
 #[cfg(windows)]
 fn restrict_to_user(path: &Path) {
-    if let Err(error) = super::owner_only::set_owner_only(path) {
+    if let Err(error) = rly_core::restrict_to_owner(path) {
         warn!(path = %path.display(), %error, "cannot restrict a file with an agent token to the user");
     }
 }
@@ -374,8 +379,8 @@ fn read_agy_user_settings() -> Option<String> {
 struct AgyConfinement {
     /// The folder it is confined to.
     workspace: PathBuf,
-    /// The one command it may run outside the terminal sandbox.
-    verification_command: Option<String>,
+    /// The commands it may run outside the terminal sandbox.
+    unsandboxed: Vec<String>,
     /// Paths it may not write, so it cannot configure what a later session runs.
     read_only: Vec<PathBuf>,
 }
@@ -405,7 +410,7 @@ fn agy_settings_json(
     };
 
     let mut allow = vec![json!(AGY_RELAY_TOOLS)];
-    if let Some(command) = confinement.and_then(|c| c.verification_command.as_ref()) {
+    for command in confinement.iter().flat_map(|c| &c.unsandboxed) {
         allow.push(json!(format!("command({command})")));
     }
     let (kept, left_out): (Vec<Value>, Vec<Value>) =
@@ -947,7 +952,7 @@ mod tests {
             "toolPermission":"always-proceed","allowNonWorkspaceAccess":true}"#;
         let confinement = AgyConfinement {
             workspace: PathBuf::from("/repo/.relay/workspaces/w1"),
-            verification_command: Some("cargo check".to_string()),
+            unsandboxed: vec!["cargo check".to_string()],
             read_only: vec![PathBuf::from("/repo/.relay/runtime/w1")],
         };
         assert_eq!(
@@ -1033,7 +1038,7 @@ mod tests {
         let user = json!({ "permissions": { "allow": rules } }).to_string();
         let confinement = AgyConfinement {
             workspace: workspace.to_path_buf(),
-            verification_command: None,
+            unsandboxed: Vec::new(),
             read_only: Vec::new(),
         };
         let allow = |confinement: Option<&AgyConfinement>| {
@@ -1071,12 +1076,30 @@ mod tests {
             .unwrap()
             .contains(&json!("command(make check)")));
 
+        // `KNOWN-LIMITS.md` 6.3: more commands that may leave the sandbox, each literally.
+        fs::write(
+            repo.path().join("relay.toml"),
+            "[verification]\ncommand = \"make check\"\n[agents.agy]\nsandbox_exempt = \
+             [\"cargo build\", \"make check\", \"npm run build && npm test\", \"ls *\"]\n",
+        )
+        .unwrap();
+        let allow = settings(&config)["permissions"]["allow"].clone();
+        let commands: Vec<&str> = allow
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|rule| rule.as_str())
+            .filter(|rule| rule.starts_with("command("))
+            .collect();
+        assert_eq!(commands, ["command(make check)", "command(cargo build)"]);
+
         config
             .env
             .insert("RLY_AGY_CONFINE".to_string(), "off".to_string());
         let unconfined = settings(&config);
         assert_eq!(unconfined.as_object().unwrap().len(), 1, "{unconfined}");
         assert!(!unconfined.to_string().contains("make check"));
+        assert!(!unconfined.to_string().contains("cargo build"));
     }
 
     #[test]
@@ -1386,6 +1409,12 @@ mod tests {
         );
         // The same name, the same folder.
         assert_eq!(spawn("a b", "again").dir, dirs[1]);
+        // No agent can be called what the folder of another one is called (6.15 h).
+        for taken in &dirs[1..] {
+            let folder = taken.file_name().unwrap().to_str().unwrap();
+            let files = spawn(folder, "token-of-the-one-named-like-the-folder");
+            assert_ne!(&files.dir, taken, "an agent named `{folder}`");
+        }
         for odd in [".", "..", "../x", ""] {
             let segment = sanitize_agent_segment(odd);
             assert!(

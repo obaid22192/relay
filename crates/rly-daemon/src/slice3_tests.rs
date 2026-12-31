@@ -1366,8 +1366,8 @@ async fn queue_left_behind_by_an_aborted_run_is_retried() {
     store.insert_state_node(&broken).expect("insert node");
     drop(in_flight);
 
-    // The first run integrates worker-1 and stops at the broken candidate without an error.
-    // Only a follow-up run gets to retry, and finally report, the latter.
+    // The first run integrates worker-1 and says that it could not run the broken candidate.
+    // The runs after it are tried again, and finally reported, as any run that ends in an error.
     eventually("reported gate error", || async {
         fx.self_heal_events()
             .into_iter()

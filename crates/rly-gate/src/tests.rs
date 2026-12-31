@@ -118,7 +118,10 @@ impl StateStore for MockStateStore {
         match matches.len() {
             0 => Ok(None),
             1 => Ok(Some(matches.into_iter().next().unwrap())),
-            _ => Err(RlyError::AmbiguousStateNode(id_or_prefix.to_string())),
+            _ => Err(rly_core::ambiguous_state_node(
+                id_or_prefix,
+                matches.iter().map(|node| node.id.as_str()),
+            )),
         }
     }
 
@@ -685,8 +688,14 @@ fn fail_report(ws: &str, state: &str) -> VerificationReport {
     }
 }
 
-/// Record that a gate run passed on `tree`, for states built directly as `Integrated`.
+/// Record that a gate run passed on `tree`, for states built directly as `Integrated`. The run
+/// was of the command of `RelayConfig::default()`, which is none.
 fn record_green(store: &dyn StateStore, state_id: &str, tree: &str) {
+    record_green_of(store, state_id, tree, "");
+}
+
+/// [`record_green`] for a configuration that names `command`.
+fn record_green_of(store: &dyn StateStore, state_id: &str, tree: &str, command: &str) {
     store
         .record_verification_run(&VerificationRunRecord {
             id: format!("run-{state_id}-{tree}"),
@@ -695,7 +704,7 @@ fn record_green(store: &dyn StateStore, state_id: &str, tree: &str) {
             base_tree_sha: "tree_head_0".to_string(),
             merged_tree_sha: Some(tree.to_string()),
             status: "VERIFIED_INTEGRATED".to_string(),
-            report: ok_report("cargo check"),
+            report: ok_report(command),
             timestamp_ms: 1,
         })
         .unwrap();
@@ -1622,7 +1631,7 @@ fn promote_writes_all_five_trailers_syncs_current_branch_and_persists_promoted_i
         ))
         .unwrap();
 
-    record_green(store.as_ref(), "S1", "tree_shadow_final");
+    record_green_of(store.as_ref(), "S1", "tree_shadow_final", "cargo test");
 
     let mut config = RelayConfig::default();
     config.verification.command = "cargo test".to_string();
@@ -1685,6 +1694,64 @@ fn promote_writes_all_five_trailers_syncs_current_branch_and_persists_promoted_i
     // Re-running promote immediately MUST fail with NothingToPromote.
     let err = engine.promote(&PromoteRequest::default()).unwrap_err();
     assert!(matches!(err, RlyError::NothingToPromote(_)));
+}
+
+/// `KNOWN-LIMITS.md` 2.13: a store written before `shadow_base_tree` was recorded. The base is
+/// then taken from the oldest state's own green run, so a commit the user made since is still
+/// seen as a move of the branch and merged, not overwritten by the older shadow tree.
+#[test]
+fn a_store_without_a_recorded_shadow_base_still_sees_that_the_branch_moved() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(tmp.path().to_path_buf()));
+    git.update_ref(SHADOW_MAIN_REF, "tree_shadow_final")
+        .unwrap();
+    store
+        .insert_workspace(&make_workspace("ws-a", "ws-a", "tree_head_0"))
+        .unwrap();
+    store
+        .insert_state_node(&make_node(
+            "S1",
+            "ws-a",
+            "worker-backend",
+            "claude",
+            "tree_a",
+            vec![],
+            100,
+            true,
+            VerificationState::Integrated(ok_report("")),
+        ))
+        .unwrap();
+    // Its run was on `tree_head_0`, and that is all the store knows of the base.
+    record_green(store.as_ref(), "S1", "tree_shadow_final");
+    assert_eq!(
+        store
+            .get_meta(crate::promote::SHADOW_BASE_META_KEY)
+            .unwrap(),
+        None
+    );
+    // The user has committed since.
+    git.set_head("commit_head_1", "tree_head_1");
+
+    let engine = ShadowGateEngine::new(
+        tmp.path(),
+        store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+    let err = engine.promote(&PromoteRequest::default()).unwrap_err();
+    assert!(matches!(err, RlyError::PromoteConflict(_)), "got: {err:?}");
+    assert!(err.to_string().contains("rly gate run"), "{err}");
+    assert!(
+        git.commits().is_empty(),
+        "the older shadow tree was committed"
+    );
+    let merges = git.merge_calls();
+    assert!(
+        merges.iter().any(|call| call.base == "tree_head_0"
+            && [&call.ours, &call.theirs].contains(&&"tree_head_1".to_string())),
+        "no merge over the run's base: {merges:?}"
+    );
 }
 
 #[test]
@@ -1980,28 +2047,50 @@ fn run_queue_returns_partial_outcome_on_mid_queue_error_and_errs_when_nothing_pr
         .unwrap();
     git.set_merge_error("tree_err_mid", Some("mid-queue git failure"));
 
+    // `KNOWN-LIMITS.md` 6.22: the run goes on past the state it cannot run, and says so. It
+    // used to stop there, so a state whose error stayed held up every newer one, and the error
+    // was dropped.
     let partial = engine
         .run_queue()
-        .expect("mid-queue error after processing >=1 candidate must return Ok partial outcome");
-    assert_eq!(partial.processed.len(), 1);
-    assert_eq!(partial.processed[0].state_node_id, "S_first_err");
+        .expect("an error between verdicts is no reason to give none");
+    let verdicts: Vec<(&str, bool)> = partial
+        .processed
+        .iter()
+        .map(|r| (r.state_node_id.as_str(), r.state.is_integrated()))
+        .collect();
+    assert_eq!(verdicts, [("S_first_err", false), ("S_tail", true)]);
     assert!(matches!(
         partial.processed[0].state,
         VerificationState::Conflict(_)
     ));
+    assert_eq!(partial.not_run.len(), 1, "{:?}", partial.not_run);
+    assert_eq!(
+        partial.not_run[0].state_node_id.as_deref(),
+        Some("S_mid_err")
+    );
+    assert_eq!(partial.not_run[0].workspace_id.as_deref(), Some("ws-b"));
+    assert!(partial.not_run[0].error.contains("mid-queue git failure"));
+    let summary = partial.not_run_summary().expect("summary");
+    assert!(
+        summary.contains("state S_mid_err") && summary.contains("mid-queue"),
+        "{summary}"
+    );
 
-    // Unprocessed candidates stay pending in the queue for the next run.
-    // (The mock store returns the queue in arbitrary HashMap order, so sort before comparing.)
-    let mut remaining_ids: Vec<String> = store
+    // The state that was not run stays queued, alone.
+    let remaining_ids: Vec<String> = store
         .list_ready_queue()
         .unwrap()
         .into_iter()
         .map(|n| n.id)
         .collect();
-    remaining_ids.sort();
-    assert_eq!(remaining_ids, vec!["S_mid_err", "S_tail"]);
+    assert_eq!(remaining_ids, vec!["S_mid_err"]);
+    // Alone it reaches no verdict, and the run ends in the error itself.
+    assert!(matches!(
+        engine.run_queue().unwrap_err(),
+        RlyError::Git { .. }
+    ));
 
-    // Next run once the transient error clears processes both remaining candidates cleanly.
+    // Once the error clears, the next run takes it.
     git.set_merge_error("tree_err_mid", None);
     let follow_up = engine.run_queue().unwrap();
     let follow_up_ids: Vec<&str> = follow_up
@@ -2009,8 +2098,114 @@ fn run_queue_returns_partial_outcome_on_mid_queue_error_and_errs_when_nothing_pr
         .iter()
         .map(|r| r.state_node_id.as_str())
         .collect();
-    assert_eq!(follow_up_ids, vec!["S_mid_err", "S_tail"]);
+    assert_eq!(follow_up_ids, vec!["S_mid_err"]);
+    assert!(follow_up.not_run.is_empty());
+    assert_eq!(follow_up.not_run_summary(), None);
     assert!(store.list_ready_queue().unwrap().is_empty());
+}
+
+/// A workspace's states build on each other: behind one that the gate could not run, the later
+/// ones of that workspace wait, and the other workspaces go on (6.22).
+#[test]
+fn behind_a_state_that_cannot_be_run_only_its_own_workspace_waits() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(tmp.path().to_path_buf()));
+    for ws in ["ws-a", "ws-b"] {
+        store
+            .insert_workspace(&make_workspace(ws, ws, "tree_head_0"))
+            .unwrap();
+    }
+    let queued = |id: &str, ws: &str, tree: &str, parents: Vec<&str>, at: u64| {
+        let unverified = VerificationState::Unverified;
+        let node = make_node(
+            id, ws, ws, "claude", tree, parents, at as _, true, unverified,
+        );
+        store.insert_state_node(&node).unwrap();
+    };
+    queued("A1", "ws-a", "tree_a1", vec![], 100);
+    queued("A2", "ws-a", "tree_a2", vec!["A1"], 200);
+    // With this one there are as many as a run without a verdict gives up after, but two of them
+    // were not tried.
+    queued("A3", "ws-a", "tree_a3", vec!["A2"], 250);
+    queued("B1", "ws-b", "tree_b1", vec![], 300);
+    git.set_merge_error("tree_a1", Some("object is corrupt"));
+
+    let engine = ShadowGateEngine::new(
+        tmp.path(),
+        store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+    let run = engine.run_queue().unwrap();
+    let verdicts: Vec<&str> = run
+        .processed
+        .iter()
+        .map(|r| r.state_node_id.as_str())
+        .collect();
+    assert_eq!(verdicts, ["B1"]);
+    assert!(run.processed[0].state.is_integrated());
+    let not_run: Vec<(&str, &str)> = run
+        .not_run
+        .iter()
+        .map(|f| (f.state_node_id.as_deref().unwrap(), f.error.as_str()))
+        .collect();
+    assert_eq!(not_run.len(), 3, "{not_run:?}");
+    assert_eq!(not_run[0].0, "A1");
+    assert!(not_run[0].1.contains("object is corrupt"), "{not_run:?}");
+    for (waiting, id) in not_run[1..].iter().zip(["A2", "A3"]) {
+        assert_eq!(waiting.0, id);
+        assert!(waiting.1.contains("waits for state A1"), "{not_run:?}");
+    }
+    // Those two were not merged at all.
+    assert!(git
+        .merge_calls()
+        .iter()
+        .all(|call| call.theirs != "tree_a2" && call.theirs != "tree_a3"));
+    for id in ["A1", "A2", "A3"] {
+        let node = store.get_state_node(id).unwrap().unwrap();
+        assert!(node.verification.is_pending_gate(), "{id}: {node:?}");
+    }
+}
+
+/// When nothing runs, a run does not go through the whole queue to learn it again and again.
+#[test]
+fn a_run_without_a_verdict_stops_after_a_few_errors() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(MockStateStore::new());
+    let git = Arc::new(MockGitPlumbing::new(tmp.path().to_path_buf()));
+    for n in 0..6u64 {
+        let ws = format!("ws-{n}");
+        let tree = format!("tree_{n}");
+        store
+            .insert_workspace(&make_workspace(&ws, &ws, "tree_head_0"))
+            .unwrap();
+        let unverified = VerificationState::Unverified;
+        let at = (100 * (n + 1)) as _;
+        let node = make_node(
+            &format!("S{n}"),
+            &ws,
+            &ws,
+            "claude",
+            &tree,
+            vec![],
+            at,
+            true,
+            unverified,
+        );
+        store.insert_state_node(&node).unwrap();
+        git.set_merge_error(&tree, Some("disk is full"));
+    }
+    let engine = ShadowGateEngine::new(
+        tmp.path(),
+        store.clone(),
+        git.clone(),
+        RelayConfig::default(),
+    );
+    let err = engine.run_queue().unwrap_err();
+    assert!(err.to_string().contains("disk is full"), "{err}");
+    assert_eq!(git.merge_calls().len(), 3);
+    assert_eq!(store.list_ready_queue().unwrap().len(), 6);
 }
 
 // ---------------------------------------------------------------------------
@@ -2795,11 +2990,81 @@ fn run_git_cmd(repo: &Path, args: &[&str]) -> String {
 fn init_real_git_repo(repo: &Path, initial_check_txt: &str) {
     run_git_cmd(repo, &["init"]);
     run_git_cmd(repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    // The tests compare file contents byte for byte, whatever the machine's Git is set to.
+    run_git_cmd(repo, &["config", "core.autocrlf", "false"]);
     run_git_cmd(repo, &["config", "user.name", "Relay Test"]);
     run_git_cmd(repo, &["config", "user.email", "relay@test.local"]);
     fs::write(repo.join("check.txt"), initial_check_txt).unwrap();
     run_git_cmd(repo, &["add", "check.txt"]);
     run_git_cmd(repo, &["commit", "-m", "initial commit"]);
+}
+
+/// `KNOWN-LIMITS.md` 1.9: the Git queries of `ancestry.rs` with the repository root as
+/// `std::fs::canonicalize` gives it on Windows (`\\?\C:\...`), which Git refuses as a folder
+/// to work in.
+#[cfg(windows)]
+#[test]
+fn the_git_queries_of_the_gate_work_from_a_verbatim_repository_root() {
+    use crate::ancestry;
+
+    let tmp = TempDir::new().unwrap();
+    init_real_git_repo(tmp.path(), "GREEN 1\n");
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    assert!(root.to_string_lossy().starts_with(r"\\?\"), "{root:?}");
+    let plain = tmp.path();
+
+    let first = run_git_cmd(plain, &["rev-parse", "HEAD"]);
+    run_git_cmd(plain, &["checkout", "-q", "-b", "Side"]);
+    fs::write(plain.join("side.txt"), "side\n").unwrap();
+    run_git_cmd(plain, &["add", "side.txt"]);
+    run_git_cmd(plain, &["commit", "-q", "-m", "side"]);
+    let side = run_git_cmd(plain, &["rev-parse", "HEAD"]);
+    run_git_cmd(plain, &["checkout", "-q", "main"]);
+    fs::write(plain.join("main.txt"), "main\n").unwrap();
+    run_git_cmd(plain, &["add", "main.txt"]);
+    run_git_cmd(plain, &["commit", "-q", "-m", "main"]);
+    let main = run_git_cmd(plain, &["rev-parse", "HEAD"]);
+
+    assert!(ancestry::is_ancestor(&root, &first, &main).unwrap());
+    assert!(!ancestry::is_ancestor(&root, &side, &main).unwrap());
+    assert_eq!(
+        ancestry::commit_tree_sha(&root, &main).unwrap(),
+        Some(run_git_cmd(plain, &["rev-parse", "HEAD^{tree}"]))
+    );
+    let merged = ancestry::merge_commits(&root, &main, &side).unwrap();
+    let merged = merged.expect("the two branches merge");
+    let files = run_git_cmd(plain, &["ls-tree", "--name-only", &merged]);
+    assert_eq!(
+        files.lines().collect::<Vec<_>>(),
+        ["check.txt", "main.txt", "side.txt"]
+    );
+
+    assert!(ancestry::ignores_case(&root).unwrap());
+    assert_eq!(
+        ancestry::existing_branch_name(&root, "side", true).unwrap(),
+        "Side"
+    );
+    assert_eq!(
+        ancestry::checked_out_elsewhere(&root, "side", true).unwrap(),
+        None
+    );
+    let other = TempDir::new().unwrap();
+    let linked = other.path().join("linked");
+    run_git_cmd(
+        plain,
+        &["worktree", "add", "-q", &linked.to_string_lossy(), "Side"],
+    );
+    let elsewhere = ancestry::checked_out_elsewhere(&root, "side", true).unwrap();
+    let elsewhere = elsewhere.expect("the linked worktree has the branch");
+    assert_eq!(
+        fs::canonicalize(elsewhere).unwrap(),
+        fs::canonicalize(&linked).unwrap()
+    );
+    // This checkout itself has `main`: that is not "elsewhere", also when asked with this root.
+    assert_eq!(
+        ancestry::checked_out_elsewhere(&root, "main", true).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -3210,6 +3475,95 @@ impl RealRepo {
     }
 }
 
+/// `KNOWN-LIMITS.md` 2.6: "verified" used to mean any green run of the tree, whatever command
+/// was configured when it ran.
+#[test]
+fn a_green_run_of_another_command_does_not_verify_a_tree() {
+    let repo = RealRepo::new();
+    let verified = repo.integrate("ws-a", "a1", "feature.txt", "one\n");
+    assert!(verified.is_integrated(), "got: {verified:?}");
+
+    // `relay.toml` names another command now.
+    let mut config = RelayConfig::default();
+    config.verification.command = "echo checked".to_string();
+    let strict = ShadowGateEngine::new(&repo.root, repo.store.clone(), repo.git.clone(), config);
+    let request = PromoteRequest {
+        target_branch: Some("main".to_string()),
+        ..PromoteRequest::default()
+    };
+
+    let err = strict.promote(&request).unwrap_err();
+    assert!(matches!(err, RlyError::PromoteConflict(_)), "got: {err:?}");
+    let text = err.to_string();
+    assert!(text.contains("is another one now"), "{text}");
+    assert!(text.contains("rly gate run"), "{text}");
+    assert!(!repo.has_path("main", "feature.txt"));
+
+    let run = strict.run_queue().unwrap();
+    assert_eq!(run.processed.len(), 1, "got: {run:?}");
+    assert!(run.processed[0].state.is_integrated(), "got: {run:?}");
+    let report = run.processed[0].state.report().unwrap();
+    assert_eq!(report.command, "echo checked");
+
+    let promoted = strict.promote(&request).unwrap();
+    assert!(repo.has_path("main", "feature.txt"));
+    let verified_by = promoted
+        .trailers
+        .iter()
+        .find(|(key, _)| key == "Verified-By");
+    assert_eq!(verified_by.unwrap().1, "shadow-gate (echo checked)");
+}
+
+/// `KNOWN-LIMITS.md` 6.22: a state that the gate cannot run may stay queued for good. While it
+/// did, no refused promote was re-verified, so the `rly gate run` it asked for changed nothing.
+#[test]
+fn a_refused_promote_is_re_verified_beside_a_state_that_cannot_be_run() {
+    let repo = RealRepo::new();
+    let verified = repo.integrate("ws-a", "a1", "feature.txt", "one\n");
+    assert!(verified.is_integrated(), "got: {verified:?}");
+    // The tree of this one is not in the repository.
+    let base = repo.git.head_tree_sha().unwrap();
+    let other = make_workspace("ws-b", "ws-b", &base);
+    repo.store.insert_workspace(&other).unwrap();
+    let broken = make_node(
+        "b1",
+        "ws-b",
+        "ws-b",
+        "claude",
+        "1234567890123456789012345678901234567890",
+        vec![],
+        200,
+        true,
+        VerificationState::Queued,
+    );
+    repo.store.insert_state_node(&broken).unwrap();
+
+    // Refused because `relay.toml` names another command now (2.6).
+    let mut config = RelayConfig::default();
+    config.verification.command = "echo checked".to_string();
+    let strict = ShadowGateEngine::new(&repo.root, repo.store.clone(), repo.git.clone(), config);
+    let request = PromoteRequest {
+        workspace_id: Some("ws-a".to_string()),
+        target_branch: Some("main".to_string()),
+        ..PromoteRequest::default()
+    };
+    let err = strict.promote(&request).unwrap_err();
+    assert!(matches!(err, RlyError::PromoteConflict(_)), "got: {err:?}");
+    assert!(err.to_string().contains("rly gate run"), "{err}");
+
+    let run = strict.run_queue().unwrap();
+    assert_eq!(run.processed.len(), 1, "got: {run:?}");
+    assert_eq!(run.processed[0].reverify_target.as_deref(), Some("main"));
+    assert!(run.processed[0].state.is_integrated(), "got: {run:?}");
+    let not_run: Vec<_> = run.not_run.iter().map(|f| &f.state_node_id).collect();
+    assert_eq!(not_run, [&Some("b1".to_string())]);
+
+    strict.promote(&request).unwrap();
+    assert!(repo.has_path("main", "feature.txt"));
+    let left = repo.store.get_state_node("b1").unwrap().unwrap();
+    assert!(left.verification.is_pending_gate(), "got: {left:?}");
+}
+
 #[test]
 fn promoted_branch_work_survives_new_commits_on_the_checked_out_branch() {
     let repo = RealRepo::new();
@@ -3224,6 +3578,214 @@ fn promoted_branch_work_survives_new_commits_on_the_checked_out_branch() {
     assert!(state.is_integrated(), "got: {state:?}");
     assert_eq!(repo.shadow("check.txt").as_deref(), Some("GREEN 3\n"));
     assert_eq!(repo.shadow("docs.txt").as_deref(), Some("docs\n"));
+}
+
+/// `KNOWN-LIMITS.md` 2.14: with work promoted to a branch that is not checked out, every idle
+/// sync of shadow-main wrote a new commit that nothing refers to.
+#[test]
+fn an_idle_sync_keeps_the_commit_of_the_sync_before_it() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.promote(None, "release").unwrap();
+    let commits = || {
+        let all = run_git_cmd(
+            &repo.root,
+            &["cat-file", "--batch-all-objects", "--batch-check"],
+        );
+        all.lines().filter(|line| line.contains(" commit ")).count()
+    };
+
+    let sync = || {
+        repo.engine.ensure_shadow_workspace().unwrap();
+        repo.git.resolve_ref(SHADOW_MAIN_REF).unwrap().unwrap()
+    };
+    let first = sync();
+    let after_first = commits();
+    // A commit carries the second it was made in: let the clock pass one.
+    thread::sleep(Duration::from_millis(1100));
+    assert_eq!(sync(), first);
+    assert_eq!(commits(), after_first, "the second sync wrote a commit");
+    assert_eq!(repo.shadow("check.txt").as_deref(), Some("GREEN 2\n"));
+
+    // Another head is another merge: one new commit, and the one before it is let go.
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+    let before = commits();
+    sync();
+    assert_eq!(commits(), before + 1);
+    let kept = crate::promote::load_shadow_base_commits(repo.store.as_ref());
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(repo.shadow("docs.txt").as_deref(), Some("docs\n"));
+    assert_eq!(repo.shadow("check.txt").as_deref(), Some("GREEN 2\n"));
+}
+
+/// `KNOWN-LIMITS.md` 2.7 and 2.9: promoted work that shadow-main stops building on was dropped
+/// without a word: when it conflicts with the checked-out branch, when its branch was rewritten,
+/// when its branch is gone.
+#[test]
+fn promoted_work_that_the_shadow_base_leaves_out_is_said_once() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.promote(None, "release").unwrap();
+    let notes = || {
+        repo.engine.ensure_shadow_workspace().unwrap();
+        repo.engine.status().unwrap().shadow_base_notes
+    };
+    let said = || -> Vec<String> {
+        let events = repo.store.list_messages(Some(GATE_EVENTS_CHANNEL)).unwrap();
+        let ours = events.into_iter().map(|m| m.body);
+        ours.filter(|body| body.starts_with("[shadow-gate] "))
+            .collect()
+    };
+    assert_eq!(notes(), Vec::<String>::new());
+    assert_eq!(repo.shadow("check.txt").as_deref(), Some("GREEN 2\n"));
+
+    // 2.9: the user changes the same line on the checked-out branch.
+    repo.commit_on_current_branch("check.txt", "MINE\n");
+    let conflict = notes();
+    assert_eq!(conflict.len(), 1, "{conflict:?}");
+    for part in [
+        "promoted to `release`",
+        "conflicts with the checked-out branch in check.txt",
+    ] {
+        assert!(conflict[0].contains(part), "{part}: {conflict:?}");
+    }
+    assert_eq!(repo.shadow("check.txt").as_deref(), Some("MINE\n"));
+    // Said once, however often the sync runs.
+    assert_eq!(notes(), conflict);
+    assert_eq!(said(), [format!("[shadow-gate] {}", conflict[0])]);
+
+    // 2.7: the branch is reset to before the promote.
+    run_git_cmd(&repo.root, &["branch", "-f", "release", "main~1"]);
+    let rewritten = notes();
+    assert_eq!(rewritten.len(), 1, "{rewritten:?}");
+    assert!(
+        rewritten[0].contains("`release` no longer has the commit"),
+        "{rewritten:?}"
+    );
+    assert_eq!(said().len(), 2);
+
+    // And then deleted.
+    run_git_cmd(&repo.root, &["branch", "-D", "release"]);
+    let gone = notes();
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert!(gone[0].contains("Branch `release` is gone"), "{gone:?}");
+    assert_eq!(notes(), gone);
+    assert_eq!(said().len(), 3);
+}
+
+/// `KNOWN-LIMITS.md` 1.3: with `core.autocrlf=true`, the default of Git for Windows, a file goes
+/// through checkpoint, gate and promote with the line endings it is stored with, and the
+/// checked-out branch is clean afterwards. The other tests turn the setting off.
+#[test]
+fn checkpoint_gate_and_promote_keep_line_endings_under_autocrlf() {
+    let repo = RealRepo::new();
+    run_git_cmd(&repo.root, &["config", "core.autocrlf", "true"]);
+    // Checked out again, as Git does it for a user with the setting.
+    fs::remove_file(repo.root.join("check.txt")).unwrap();
+    run_git_cmd(&repo.root, &["checkout", "--", "check.txt"]);
+    let on_disk = || fs::read_to_string(repo.root.join("check.txt")).unwrap();
+    assert_eq!(on_disk(), "GREEN 1\r\n", "the setting is not in effect");
+    let clean = || run_git_cmd(&repo.root, &["status", "--porcelain", "-uno"]);
+    assert_eq!(clean(), "");
+    let stored = |spec: &str| {
+        let out = std::process::Command::new("git")
+            .args(["cat-file", "-p", spec])
+            .current_dir(&repo.root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{spec}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let state = repo.integrate_with("ws-1", "S1", |ws| {
+        // An agent on Windows: one file as its editor wrote it, one new with LF.
+        fs::write(ws.join("check.txt"), "GREEN 2\r\n").unwrap();
+        fs::write(ws.join("new.txt"), "one\ntwo\n").unwrap();
+    });
+    assert!(state.is_integrated(), "{state:?}");
+    repo.promote(None, "main").unwrap();
+
+    assert_eq!(stored("main:check.txt"), "GREEN 2\n");
+    assert_eq!(stored("main:new.txt"), "one\ntwo\n");
+    assert_eq!(clean(), "", "the checked-out branch after the promote");
+    assert_eq!(on_disk().replace("\r\n", "\n"), "GREEN 2\n");
+
+    // A second round on top, so that the workspace's own base is one Relay wrote.
+    let state = repo.integrate_with("ws-1", "S2", |ws| {
+        fs::write(ws.join("new.txt"), "one\ntwo\nthree\n").unwrap();
+    });
+    assert!(state.is_integrated(), "{state:?}");
+    repo.promote(None, "main").unwrap();
+    assert_eq!(stored("main:new.txt"), "one\ntwo\nthree\n");
+    assert_eq!(stored("main:check.txt"), "GREEN 2\n");
+    assert_eq!(clean(), "");
+}
+
+/// `KNOWN-LIMITS.md` 2.8: work that was squash-merged or cherry-picked into the checked-out
+/// branch and then reverted came back in shadow-main, because only ancestry was asked.
+#[test]
+fn promoted_work_that_was_squash_merged_and_reverted_does_not_come_back() {
+    for how in ["squash", "cherry-pick", "squash of two commits"] {
+        let repo = RealRepo::new();
+        assert!(repo
+            .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+            .is_integrated());
+        repo.promote(None, "release").unwrap();
+        if how == "squash of two commits" {
+            // No commit of `release` alone makes the change of the squash.
+            assert!(repo
+                .integrate("ws-1", "S2", "more.txt", "more\n")
+                .is_integrated());
+            repo.promote(None, "release").unwrap();
+        }
+        let notes = || {
+            repo.engine.ensure_shadow_workspace().unwrap();
+            repo.engine.status().unwrap().shadow_base_notes
+        };
+        assert_eq!(notes(), Vec::<String>::new(), "{how}");
+        assert_eq!(repo.shadow("check.txt").as_deref(), Some("GREEN 2\n"));
+
+        // Work of the user's own in between, so that the commits are not the promoted ones.
+        repo.commit_on_current_branch("mine.txt", "mine\n");
+        let git = |args: &[&str]| run_git_cmd(&repo.root, args);
+        let name = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+        match how {
+            "cherry-pick" => {
+                git(&[&name[..], &["cherry-pick", "release"]].concat());
+            }
+            _ => {
+                git(&["merge", "--squash", "release"]);
+                git(&[&name[..], &["commit", "-q", "-m", "release, squashed"]].concat());
+            }
+        }
+        assert_eq!(repo.show("main:check.txt"), "GREEN 2", "{how}");
+        // Applied and still there: nothing to say, nothing to merge.
+        assert_eq!(notes(), Vec::<String>::new(), "{how}");
+        assert_eq!(repo.shadow("check.txt").as_deref(), Some("GREEN 2\n"));
+
+        git(&[&name[..], &["revert", "--no-edit", "HEAD"]].concat());
+        assert_eq!(repo.show("main:check.txt"), "GREEN 1", "{how}");
+        let reverted = notes();
+        assert_eq!(
+            repo.shadow("check.txt").as_deref(),
+            Some("GREEN 1\n"),
+            "{how}: the reverted work is back in shadow-main"
+        );
+        assert_eq!(repo.shadow("mine.txt").as_deref(), Some("mine\n"));
+        assert_eq!(repo.shadow("more.txt"), None, "{how}");
+        assert_eq!(reverted.len(), 1, "{how}: {reverted:?}");
+        assert!(
+            reverted[0].contains("promoted to `release`")
+                && reverted[0].contains("reverted or changed there"),
+            "{how}: {reverted:?}"
+        );
+        // Said once, and Git is not asked again for the same two commits.
+        assert_eq!(notes(), reverted, "{how}");
+    }
 }
 
 #[test]
@@ -3827,6 +4389,41 @@ fn background_child_is_reaped_when_shell_exits_and_cannot_outlast_timeout() {
         assert!(exec.stdout.contains("shell-done"), "got: {:?}", exec.stdout);
         assert_reaped(wait_for_pid(&pid_file));
     }
+}
+
+/// `KNOWN-LIMITS.md` 3.1 (Windows): the shell ran before it was put into the job, so what it
+/// had started by then was outside the job and outlived the run.
+#[cfg(windows)]
+#[test]
+fn what_the_shell_starts_before_it_is_in_the_job_ends_with_the_run() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let pid_file = tmp.path().join("pids.txt");
+    // A process and one it starts, neither of which holds the output of the run.
+    let command = spawn_tree_sleeper_command(&pid_file);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let runner_cancel = Arc::clone(&cancel);
+    let dir = tmp.path().to_path_buf();
+    // Not confined: a confined shell was started suspended before this.
+    let plan = crate::sandbox::SandboxPlan {
+        mode: rly_core::GateSandbox::Off,
+        ..crate::sandbox::SandboxPlan::for_working_dir(&dir)
+    };
+    let handle = thread::spawn(move || {
+        // Wide enough for the shell to start both, if it runs at all before the job has it.
+        crate::runner::PAUSE_BEFORE_THE_JOB.with(|pause| pause.set(Duration::from_secs(2)));
+        let cancelled = || runner_cancel.load(Ordering::SeqCst);
+        crate::runner::run_in_sandbox(&dir, &command, 60, &Default::default(), &plan, cancelled)
+    });
+
+    let (started, by_it) = wait_for_pid_pair(&pid_file, Duration::from_secs(30));
+    cancel.store(true, Ordering::SeqCst);
+    let exec = handle.join().unwrap().unwrap();
+    assert!(exec.cancelled, "{exec:?}");
+    assert_reaped(started);
+    assert_reaped(by_it);
 }
 
 #[test]

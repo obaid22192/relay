@@ -158,6 +158,11 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
     exit_code == STILL_ACTIVE as u32
 }
 
+/// See [`crate::process::detach_from_terminal`]. Nothing on Windows: a process started from a
+/// console stays attached to it, and closing that console window ends it (`KNOWN-LIMITS.md`
+/// 6.18).
+pub(crate) fn detach_from_terminal(_cmd: &mut std::process::Command) {}
+
 /// Resolve bare CLI names on Windows (e.g., `claude` -> `claude.cmd` / `claude.exe`) when not
 /// passed as an explicit path.
 pub(crate) fn resolve_program(program: &str) -> std::path::PathBuf {

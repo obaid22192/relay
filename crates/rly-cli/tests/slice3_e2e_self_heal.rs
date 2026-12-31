@@ -383,7 +383,7 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
     // Verify DM to worker-checkout and #gate-events carry the routed diagnostic
     let dm_msgs: Vec<AgentMessage> = client
         .get(format!("{base}{ROUTE_BUS_MESSAGES}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .query(&[("channel", "dm:worker-checkout")])
         .send()
         .await
@@ -802,7 +802,7 @@ async fn slice3_self_heal_exhaustion_escalates_to_lead_and_stops_prompting() {
     // Lead escalation DM must exist on `dm:lead-architect`
     let lead_dms: Vec<AgentMessage> = client
         .get(format!("{base}{ROUTE_BUS_MESSAGES}"))
-        .bearer_auth(&lock.token)
+        .bearer_auth(&operator.token)
         .query(&[("channel", "dm:lead-architect")])
         .send()
         .await

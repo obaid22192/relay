@@ -13,7 +13,7 @@ mod workspace;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,9 +22,10 @@ use std::time::Instant;
 
 use rly_core::{
     new_ulid, now_ms, shadow_dir, AgentMessage, ConflictDetail, GateCandidateResult,
-    GateRunOutcome, GateSandbox, GateStatus, GitPlumbing, MergeTreeOutcome, PromoteCompiler,
-    PromoteRequest, PromoteResult, RelayConfig, Result, RlyError, ShadowGate, StateNode,
-    StateStore, VerificationReport, VerificationRunRecord, VerificationState, SHADOW_MAIN_REF,
+    GateRunFailure, GateRunOutcome, GateSandbox, GateStatus, GitPlumbing, MergeTreeOutcome,
+    PromoteCompiler, PromoteRequest, PromoteResult, RelayConfig, Result, RlyError, ShadowGate,
+    StateNode, StateStore, VerificationReport, VerificationRunRecord, VerificationState,
+    SHADOW_MAIN_REF,
 };
 
 pub use indexer::{TreeSitterIndexer, MAX_INDEXED_FILE_BYTES};
@@ -69,6 +70,9 @@ enum CandidateOutcome {
     Processed(Box<GateCandidateResult>),
     Cancelled,
 }
+
+/// How many queued states a run tries when each one ends in an error and none in a verdict.
+const MAX_ERRORS_BEFORE_A_VERDICT: usize = 3;
 
 impl ShadowGateEngine {
     pub fn new(
@@ -154,6 +158,7 @@ impl ShadowGateEngine {
             return Ok(GateRunOutcome {
                 processed: Vec::new(),
                 shadow_main_tree_sha: shadow_main,
+                not_run: Vec::new(),
             });
         }
 
@@ -164,6 +169,7 @@ impl ShadowGateEngine {
             return Ok(GateRunOutcome {
                 processed: Vec::new(),
                 shadow_main_tree_sha: shadow_main,
+                not_run: Vec::new(),
             });
         }
 
@@ -178,14 +184,38 @@ impl ShadowGateEngine {
         sort_chronologically(&mut queue);
 
         let mut processed = Vec::with_capacity(queue.len());
-        let mut queue_failed = false;
+        // The states the gate itself failed on, each with its error. A later state may run all
+        // the same, and then the error is that state's own, not what stops every run: a state
+        // whose error does not go away must not hold up every newer one.
+        let mut not_run: Vec<(GateRunFailure, RlyError)> = Vec::new();
+        // A workspace's states build on each other, so they keep their order: by the state
+        // that could not be run, the workspaces whose later states wait for it.
+        let mut waits_for: HashMap<String, String> = HashMap::new();
 
         for candidate in queue {
             if is_cancelled() {
                 break;
             }
+            // Nothing runs: no use in going through a long queue to learn it again and again. Only
+            // states that were tried say so (each has one entry here), not those that wait.
+            if processed.is_empty() && waits_for.len() >= MAX_ERRORS_BEFORE_A_VERDICT {
+                break;
+            }
+            let failure = |error: &RlyError| GateRunFailure {
+                state_node_id: Some(candidate.id.clone()),
+                workspace_id: Some(candidate.workspace_id.clone()),
+                error: error.to_string(),
+            };
+            if let Some(earlier) = waits_for.get(&candidate.workspace_id) {
+                let err = RlyError::Runtime(format!(
+                    "waits for state {earlier} of the same workspace, which the Shadow Gate \
+                     could not run"
+                ));
+                not_run.push((failure(&err), err));
+                continue;
+            }
             match self.process_queue_candidate(
-                candidate,
+                candidate.clone(),
                 &shadow_path,
                 &mut shadow_main,
                 &is_cancelled,
@@ -193,30 +223,43 @@ impl ShadowGateEngine {
                 Ok(CandidateOutcome::Processed(result)) => processed.push(*result),
                 Ok(CandidateOutcome::Cancelled) => break,
                 Err(err) => {
-                    if processed.is_empty() {
-                        return Err(err);
-                    }
-                    queue_failed = true;
-                    break;
+                    not_run.push((failure(&err), err));
+                    waits_for.insert(candidate.workspace_id, candidate.id);
                 }
             }
         }
 
-        // After the queue, so that fixes in it are part of what gets re-verified.
-        if !queue_failed && !is_cancelled() {
+        // After the queue, so that fixes in it are part of what gets re-verified. Also when the
+        // gate could not run a state of it: that one may stay queued for good, and is no part of
+        // what the promote commits.
+        if !is_cancelled() {
             match self.reverify_for_promote(&shadow_path, &mut shadow_main, &is_cancelled) {
                 // A pass goes first: listed last, it would read as healing a rejection above.
                 Ok(Some(result)) if result.state.is_integrated() => processed.insert(0, result),
                 Ok(result) => processed.extend(result),
-                Err(err) if processed.is_empty() => return Err(err),
-                // The request stays for the next run.
-                Err(_) => {}
+                Err(err) => {
+                    let failure = GateRunFailure {
+                        state_node_id: None,
+                        workspace_id: None,
+                        error: err.to_string(),
+                    };
+                    not_run.push((failure, err));
+                }
             }
+        }
+
+        // No verdict at all: the run ends in the error, as a run that cannot start does.
+        if processed.is_empty() {
+            if let Some((_, err)) = not_run.into_iter().next() {
+                return Err(err);
+            }
+            not_run = Vec::new();
         }
 
         Ok(GateRunOutcome {
             processed,
             shadow_main_tree_sha: shadow_main,
+            not_run: not_run.into_iter().map(|(failure, _)| failure).collect(),
         })
     }
 
@@ -242,29 +285,180 @@ impl ShadowGateEngine {
         let mut base_tree = self.git.head_tree_sha()?;
         let branches = promote::load_promoted_branches(self.store.as_ref())?;
         if branches.is_empty() {
+            self.note_shadow_base(Vec::new())?;
             return Ok(base_tree);
         }
+        // What is left out, and why: said in the gate status and once on the bus, because the
+        // next checkpoint that builds on that work is judged without it.
+        let mut notes = Vec::new();
+        let short = |commit: &str| commit.chars().take(10).collect::<String>();
 
         let root = self.git.repo_root();
-        let mut base_commit = self.git.head_commit_sha()?;
+        let head_commit = self.git.head_commit_sha()?;
+        let mut base_commit = head_commit.clone();
+        let asked = promote::load_shadow_base_applied(self.store.as_ref());
+        let mut applied = BTreeMap::new();
+        // The commits of the last sync, by the two commits each one merges. A commit carries
+        // the time it was made, so without these every sync would leave a new one behind.
+        let known = promote::load_shadow_base_commits(self.store.as_ref());
+        let mut used = BTreeMap::new();
         for (branch, promoted) in branches {
-            let Some(tip) = self.git.resolve_ref(&format!("refs/heads/{branch}"))? else {
-                continue;
-            };
-            if !ancestry::is_ancestor(root, &promoted, &tip)?
-                || ancestry::is_ancestor(root, &promoted, &base_commit)?
-            {
+            // In the checked-out branch already.
+            if ancestry::is_ancestor(root, &promoted, &base_commit)? {
                 continue;
             }
-            if let Some(tree) = ancestry::merge_commits(root, &base_commit, &promoted)? {
+            let Some(tip) = self.git.resolve_ref(&format!("refs/heads/{branch}"))? else {
+                notes.push(format!(
+                    "Branch `{branch}` is gone, and the checked-out branch does not have the \
+                     work Relay promoted to it (commit {}). New checkpoints are verified \
+                     without that work.",
+                    short(&promoted)
+                ));
+                continue;
+            };
+            if !ancestry::is_ancestor(root, &promoted, &tip)? {
+                notes.push(format!(
+                    "Branch `{branch}` no longer has the commit Relay promoted to it ({}): it \
+                     was rebased, amended or reset. New checkpoints are verified without that \
+                     work; promote it again or merge it if it should count.",
+                    short(&promoted)
+                ));
+                continue;
+            }
+            let merged = ancestry::merge_commits(root, &base_commit, &promoted)?;
+            // Cherry-picked or squash-merged there: the checked-out branch has had this work,
+            // and what it did with it since stands. Merging it again would bring back what a
+            // revert took out (`KNOWN-LIMITS.md` 2.8).
+            let pair = format!("{head_commit} {promoted}");
+            let there = match asked.get(&pair) {
+                Some(answer) => *answer,
+                None => {
+                    self.is_in_history_as_other_commits(&head_commit, &promoted, &known, &mut used)?
+                }
+            };
+            applied.insert(pair, there);
+            if there {
+                if merged.as_deref() != Some(base_tree.as_str()) {
+                    notes.push(format!(
+                        "The checked-out branch got the work Relay promoted to `{branch}` \
+                         (commit {}) as commits of its own (cherry-picked or squash-merged) and \
+                         does not have all of it now: it was reverted or changed there. New \
+                         checkpoints are verified without what is missing.",
+                        short(&promoted)
+                    ));
+                }
+                continue;
+            }
+            if merged.is_none() {
+                let files = ancestry::merge_conflict_files(root, &base_commit, &promoted)?;
+                let files = match files.is_empty() {
+                    true => String::new(),
+                    false => format!(" in {}", files.join(", ")),
+                };
+                notes.push(format!(
+                    "The work Relay promoted to `{branch}` (commit {}) conflicts with the \
+                     checked-out branch{files}. The checked-out branch wins: new checkpoints \
+                     are verified without that work, and an edit of the same lines conflicts \
+                     again until the two branches are merged.",
+                    short(&promoted)
+                ));
+            }
+            if let Some(tree) = merged {
+                let merges = format!("{base_commit} {promoted}");
+                let kept = match known.get(&merges) {
+                    // `git gc` may have taken it: nothing refers to it.
+                    Some(commit)
+                        if ancestry::commit_tree_sha(root, commit)?.as_deref()
+                            == Some(tree.as_str()) =>
+                    {
+                        Some(commit.clone())
+                    }
+                    _ => None,
+                };
                 // Unreferenced commit, so the next branch merges over a real merge base.
-                base_commit =
-                    self.git
-                        .commit_tree(&tree, &[base_commit, promoted], "relay: shadow base")?;
+                base_commit = match kept {
+                    Some(commit) => commit,
+                    None => self.git.commit_tree(
+                        &tree,
+                        &[base_commit, promoted],
+                        "relay: shadow base",
+                    )?,
+                };
+                used.insert(merges, base_commit.clone());
                 base_tree = tree;
             }
         }
+        if used != known {
+            promote::save_shadow_base_commits(self.store.as_ref(), &used)?;
+        }
+        if applied != asked {
+            promote::save_shadow_base_applied(self.store.as_ref(), &applied)?;
+        }
+        self.note_shadow_base(notes)?;
         Ok(base_tree)
+    }
+
+    /// Whether the history of `head` has the change that `promoted` makes since their merge
+    /// base, in commits that are not those of `promoted`: each one cherry-picked, or all of
+    /// them as one commit (a squash merge). Compared by patch id, so a revert after it, or
+    /// other work around it, does not hide it.
+    ///
+    /// `known` and `used` are the commits of the last sync and of this one, as in
+    /// [`Self::desired_idle_shadow_tree`].
+    fn is_in_history_as_other_commits(
+        &self,
+        head: &str,
+        promoted: &str,
+        known: &BTreeMap<String, String>,
+        used: &mut BTreeMap<String, String>,
+    ) -> Result<bool> {
+        let root = self.git.repo_root();
+        let Some((commits, same)) = ancestry::same_changes(root, head, promoted)? else {
+            return Ok(false);
+        };
+        if commits > 0 && same == commits {
+            return Ok(true);
+        }
+        // One commit is its own squash.
+        if commits < 2 {
+            return Ok(false);
+        }
+        let (Some(base), Some(tree)) = (
+            ancestry::merge_base(root, head, promoted)?,
+            ancestry::commit_tree_sha(root, promoted)?,
+        ) else {
+            return Ok(false);
+        };
+        // One commit that makes the whole change, as a squash merge does. Nothing refers to it.
+        let squash = format!("squash {base} {promoted}");
+        let squashed = match known.get(&squash) {
+            Some(commit)
+                if ancestry::commit_tree_sha(root, commit)?.as_deref() == Some(tree.as_str()) =>
+            {
+                commit.clone()
+            }
+            _ => self
+                .git
+                .commit_tree(&tree, &[base], "relay: a promoted branch as one commit")?,
+        };
+        used.insert(squash, squashed.clone());
+        let same = ancestry::same_changes(root, head, &squashed)?;
+        Ok(same == Some((1, 1)))
+    }
+
+    /// Keep `notes` for the gate status, and say on `#gate-events` what is new in them.
+    fn note_shadow_base(&self, notes: Vec<String>) -> Result<()> {
+        let known = rly_core::shadow_base_notes(self.store.as_ref());
+        if notes == known {
+            return Ok(());
+        }
+        let json = serde_json::to_string(&notes)?;
+        self.store
+            .set_meta(rly_core::SHADOW_BASE_NOTES_META_KEY, &json)?;
+        for note in notes.into_iter().filter(|note| !known.contains(note)) {
+            self.post_gate_event("", format!("[shadow-gate] {note}"))?;
+        }
+        Ok(())
     }
 
     /// Initialize (if missing) or fast-sync (when idle with no unpromoted integrated nodes)
@@ -678,6 +872,7 @@ impl ShadowGate for ShadowGateEngine {
             failed_nodes,
             conflict_nodes,
             run_error: None,
+            shadow_base_notes: rly_core::shadow_base_notes(self.store.as_ref()),
         })
     }
 

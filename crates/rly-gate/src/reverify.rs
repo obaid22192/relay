@@ -93,7 +93,7 @@ impl ShadowGateEngine {
                 (None, VerificationState::Conflict(report))
             }
             MergeTreeOutcome::Clean { tree_sha } => {
-                if promote::is_verified_tree(store, tree_sha)? {
+                if promote::is_verified_tree(store, tree_sha, &self.config.verification.command)? {
                     clear(store)?;
                     return Ok(None);
                 }

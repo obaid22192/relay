@@ -305,7 +305,7 @@ mod tests {
         let session = total(&[first, second].concat());
         assert_eq!(session.input_tokens, 8);
         assert_eq!(session.cache_read_tokens, 122_972);
-        assert_eq!(session.context_tokens(), 34_798);
+        assert_eq!(session.reported_context_tokens(), 34_798);
         close_to(session.cost_usd, 0.008_604_22);
     }
 

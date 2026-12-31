@@ -29,7 +29,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Expected on Windows: no differences, no warnings, 550 tests passed, 0 failed. The suites start real `rlyd` processes on random local ports and stop them again; they use mock CLIs, never the real `claude` or `agy`.
+Expected on Windows: no differences, no warnings, 692 tests passed, 0 failed. On a machine with little memory add `-j 3`. The suites start real `rlyd` processes on random local ports and stop them again; they use mock CLIs, never the real `claude` or `agy`.
 
 ### Live smoke test (Windows, no model tokens)
 
@@ -38,7 +38,7 @@ cargo build --workspace
 powershell -ExecutionPolicy Bypass -File scripts\smoke.ps1
 ```
 
-The script plays two workers itself against a real daemon in a temporary repo. It checks soft leases, hook warnings, the automatic gate failure, self-heal across a daemon restart, and promote. It prints one `CHECK` line per assertion and `Summary: 14 of 14 checks passed`; the exit code is 1 if any check fails.
+The script plays two workers itself against a real daemon in a temporary repo. It checks soft leases, hook warnings, the automatic gate failure, self-heal across a daemon restart, and promote. It prints one `CHECK` line per assertion and `Summary: 16 of 16 checks passed`; the exit code is 1 if any check fails.
 
 ### Live two-agent run (Windows, spends real model tokens)
 
@@ -47,7 +47,7 @@ powershell -ExecutionPolicy Bypass -File scripts\live-two-agent.ps1
 powershell -ExecutionPolicy Bypass -File scripts\live-two-agent.ps1 -CheckoutCli agy
 ```
 
-The first form uses two `claude` workers on Haiku; the second runs one worker on `agy` (`gemini-4-neon-low`). Each run takes a few minutes, prints `[PASS]`/`[FAIL]` per assertion, stops everything it started and leaves its temp repos for inspection. Last results: 21 of 21 with `-CheckoutCli agy` (2026-12-24).
+The first form uses two `claude` workers on Haiku; the second runs one worker on `agy` (`gemini-4-neon-low`). Each run takes a few minutes, prints `[PASS]`/`[FAIL]` per assertion, stops everything it started and leaves its temp repos for inspection. Last results: 21 of 21 with `-CheckoutCli agy` (2026-12-31).
 
 ### Test on Linux (WSL2)
 
@@ -67,7 +67,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Expected: no warnings, more than 530 tests passed, 0 failed (a few tests are Windows-only). The smoke test for Linux and macOS is `sh scripts/smoke.sh` (same 16 checks as the PowerShell one; it needs `curl`; it builds the binaries, or takes a folder that holds them as its argument).
+Expected: no warnings, more than 640 tests passed, 0 failed (a few tests are Windows-only). The smoke test for Linux and macOS is `sh scripts/smoke.sh` (same 16 checks as the PowerShell one; it needs `curl`; it builds the binaries, or takes a folder that holds them as its argument).
 
 ## Use
 
@@ -97,28 +97,30 @@ Other workspace commands: `rly ws list`, `rly rewind <ws> <state-id>`, `rly fork
 
 **Promote does not take changes to Relay's own configuration silently.** If the verified result changes `relay.toml` or a team blueprint under `.relay/teams/`, `rly promote` refuses, lists the paths and prints a `git diff` command to review them; `rly promote --allow-config-change` then lands it.
 
-**Promote commits only what the gate verified.** If the target branch received commits after the gate ran, `rly promote` refuses and changes nothing; run `rly gate run` (it re-verifies on top of the branch) and then the same `rly promote` again. A commit that lands on the branch during the promote itself is never dropped: the promote is refused the same way. When promoting onto the checked-out branch, files you edited meanwhile are not overwritten; if they are in the way, the branch still moves and promote tells you how to bring the checkout in line. `--branch <name>` promotes to another branch, `--ws <name>` promotes one workspace's work.
+**Promote commits only what the gate verified.** A green run counts only if it ran the verification command that `relay.toml` names now: after you edit the command, `rly promote` refuses once and asks for `rly gate run`. If the target branch received commits after the gate ran, `rly promote` refuses and changes nothing; run `rly gate run` (it re-verifies on top of the branch) and then the same `rly promote` again. A commit that lands on the branch during the promote itself is never dropped: the promote is refused the same way. When promoting onto the checked-out branch, files you edited meanwhile are not overwritten; if they are in the way, the branch still moves and promote tells you how to bring the checkout in line. The Git commands Relay runs on your repository run none of your Git hooks (`post-index-change`, `reference-transaction`) and no `fsmonitor` program, so that a hook file in a promoted tree is not run by Relay (a `reference-transaction` hook of yours that guards a branch does not stop a promote either); your own Git commands run them as before, and that includes a hook file a promote has just brought in (`KNOWN-LIMITS.md` 6.23). `--branch <name>` promotes to another branch, `--ws <name>` promotes one workspace's work. `rly gate status` says when work promoted to another branch is left out of what new checkpoints are verified against (the branch was rebased or deleted, or conflicts with the checked-out one).
 
 ### 3. Run agents through the daemon
 
 ```
-rly daemon serve --port 7501          # foreground; or let `rly up` / `rly run` start it
+rly daemon serve --port 7501          # foreground; `rly up --team <name>` starts one in the background
 rly run --cli claude --model haiku --name worker-a --permission-mode accept-edits "your task"
 rly run --cli agy --model gemini-4-neon-low --name worker-b "your task"
 rly daemon status                     # agents, context use, cost, pending approvals
 rly daemon stop
 ```
 
+`rly up --team <name>` starts `rlyd` in the background and keeps its output in `.relay\rlyd.log` (Relay keeps the file out of Git); on Linux and macOS that daemon survives closing the terminal. One repository has one daemon: a second `rlyd` is refused and names the pid and port of the first.
+
 - A headless `claude` agent **cannot edit files** unless you give it a permission mode (`accept-edits`, `auto` or `plan`): `--permission-mode` on `rly run`, or `permission_mode = "accept-edits"` in that agent's table of a team blueprint. Relay passes none by itself. A Lead agent that spawns workers through Relay's MCP tool can give them `accept-edits` or `plan`, never `auto`, and can only start `claude` or `agy`.
-- `agy` agents edit without that option. Relay **confines them to their workspace** by default (session settings plus `agy`'s terminal sandbox): they cannot write outside it, their commands run without network, and a command that would have to leave the sandbox is refused and ends the turn. The one exception is the exact `[verification] command`, which may run outside the sandbox when it contains no shell operators or wildcards. The folders `.agents`, `.agent`, `_agents`, `_agent`, `.gemini` and `.claude` and the file `.mcp.json` in an `agy` workspace are read-only for the agent (where the project has none, Relay creates an empty placeholder folder of that name, which checkpoints ignore), so `agy` workers cannot edit a project's own agent configuration. `RLY_AGY_CONFINE=off` in the daemon's environment turns all of this off.
+- `agy` agents edit without that option. Relay **confines them to their workspace** by default (session settings plus `agy`'s terminal sandbox): they cannot write outside it, their commands run without network, and a command that would have to leave the sandbox is refused and ends the turn. The one exception is the exact `[verification] command`, which may run outside the sandbox when it contains no shell operators or wildcards. The folders `.agents`, `.agent`, `_agents`, `_agent`, `.gemini` and `.claude` and the file `.mcp.json` in an `agy` workspace are read-only for the agent (where the project has none, Relay creates an empty placeholder folder of that name, which checkpoints ignore), so `agy` workers cannot edit a project's own agent configuration. `confine = false` in the `[agents.agy]` table of `relay.toml` (or `RLY_AGY_CONFINE=off` in the daemon's environment) turns all of this off; `sandbox_exempt = ["cargo build"]` in the same table names more commands that may leave the sandbox, each exactly as written, without shell operators or wildcards. Neither setting has been tried with a real `agy` yet.
 - **This confinement stops accidents, not a hostile model.** Code an agent writes is run unconfined when the agent itself runs the verification command, and an unconfined agent running as your user can read the operator token (see "Tokens" below). Checked live on Windows 11 only. See `KNOWN-LIMITS.md` 6.1, 6.3, 6.4, 6.11 and 6.14.
 - **The Shadow Gate runs the verification command in a sandbox on Windows** (low integrity): it cannot read Relay's token files and writes only the shadow workspace, a temp folder and caches of its own under `.relay\`. The first run is therefore a cold build, and dependencies must be there already (`cargo fetch`). A command that needs Git for Windows' `sh` or `bash`, or writes under your profile, fails with a hint; `sandbox = "off"` in the `[verification]` table of `relay.toml` turns the sandbox off. On Linux and macOS the command runs as you. `KNOWN-LIMITS.md` 6.21 has what it does and does not stop.
 - With the daemon running, a `--ready` checkpoint triggers the gate automatically. A failed change is sent back to its agent with the diagnostic, up to `[gate] max_self_heal_attempts` times, then escalated to the lead. Watch it with `rly gate heal`.
 - Agents get Relay's MCP tools (bus, checkpoint, team control) and edit hooks automatically for the session; nothing is written to your global Claude Code or Antigravity config.
-- **Tokens.** Each agent that `rlyd` starts gets a token of its own, which its MCP tools, hooks and `rly` commands use: bus, checkpoints, rewind, leases and alerts for its own workspace and under its own name, a fork, an unforced handoff of itself (a Lead: of any running agent), and team control within limits (only `claude` or `agy`, no own binary, environment or extra arguments, never under the name of a running agent). The token in `.relay/daemon.json` only reads. Everything else needs the *operator token*, which `rlyd` keeps in a file outside the repository (`%LOCALAPPDATA%\relay\operator` on Windows, `~/.local/state/relay/operator` elsewhere, or `RLY_OPERATOR_DIR`) and which every `rly` command you run reads by itself: spawning, stopping and prompting agents, approvals, promote, the gate, the TUI and the web page. An agent that asks for more gets a refusal that says which token it needs. In a supervised team (`mode = "supervised"` in the blueprint's `[team]` table) an agent's spawn, escalation or handoff waits for your approval. In an autonomous team it does not, with one exception: a confined agent (`agy`) that asks for an unconfined one (`claude`), or hands one off with instructions of its own, waits for you. This protects against accidents and confined agents, not against a hostile unconfined one: `KNOWN-LIMITS.md` 6.11 and 6.15.
+- **Tokens.** Each agent that `rlyd` starts gets a token of its own, which its MCP tools, hooks and `rly` commands use: bus, checkpoints, rewind, leases and alerts for its own workspace and under its own name, a fork, an unforced handoff of itself (a Lead: of any running agent), and team control within limits (only `claude` or `agy`, no own binary, environment or extra arguments, never under the name of a running agent). The token in `.relay/daemon.json` only reads. Everything else needs the *operator token*, which `rlyd` keeps in a file outside the repository (`%LOCALAPPDATA%\relay\operator` on Windows, `~/.local/state/relay/operator` elsewhere, or `RLY_OPERATOR_DIR`) and which every `rly` command you run reads by itself: spawning, stopping and prompting agents, approvals, promote, the gate, the TUI and the web page. An agent that asks for more gets a refusal that says which token it needs. In a supervised team (`mode = "supervised"` in the blueprint's `[team]` table) an agent's spawn, escalation or handoff waits for your approval. In an autonomous team it does not, with one exception: a confined agent (`agy`) that asks for an unconfined one (`claude`), or hands one off with instructions of its own, waits for you. In every mode two more things wait for you: a pinned message or a post to `#team-decisions` from a Worker or from a confined agent (the agent's tool answers `approval_required`; only you and an unconfined Lead pin directly; such a pin has at most 400 characters, so that you see all of what you approve), and a spawn that an agent asks for while `[team] max_agents` agents are running or being started (default 8). A Worker forks only its own workspace and rewinds it only to its own states or the ones it was forked from, and a direct channel (`dm:<agent>`) is read by that agent and by you only. This protects against accidents and confined agents, not against a hostile unconfined one: `KNOWN-LIMITS.md` 6.11 and 6.15.
 - Upgrading: stop a daemon from an older build before you install this one (`rly daemon stop` of the new build cannot stop it; end the process instead).
 
-Teams: `rly team` lists and creates blueprints in `.relay\teams\*.toml`; `rly up --team <name>` boots one. Commit a new blueprint before you promote onto the checked-out branch: promote refuses a dirty working tree. `rly handoff <agent>` and `rly compute <agent> ...` restart an agent with a fresh context or a different model, carrying a handoff brief. `rly compute` takes `--permission-mode` like `rly run`; without it the agent keeps its blueprint's mode, else its present one, in the new CLI's words.
+Teams: `rly team` lists and creates blueprints in `.relay\teams\*.toml`; `rly up --team <name>` boots one. Commit a new blueprint before you promote onto the checked-out branch: promote refuses a dirty working tree. `rly handoff <agent>` and `rly compute <agent> ...` restart an agent with a fresh context or a different model, carrying a handoff brief. `rly compute` takes `--permission-mode` like `rly run`; without it the agent keeps its blueprint's mode, else its present one, in the new CLI's words. A switch to the other CLI carries over only the permission modes both CLIs have; any other mode is dropped with a warning.
 
 ### 4. Watch and steer: `rly tui` and the web page
 
@@ -142,7 +144,9 @@ rly bus send "#team-decisions" "message"    # shared channels; dm:<agent> for di
 rly bus read --channel "#gate-events"
 ```
 
-When an agent is about to edit a file that depends on a symbol another agent is changing, Relay warns it. By default this is a warning that reaches the model with the edit; set `[semantic] block_on_collision = true` in `relay.toml` to block the edit instead.
+When an agent is about to edit a file that depends on a symbol another agent is changing, Relay warns it. By default this is a warning: Claude Code gets it together with the result of the edit, not before it, and an `agy` agent sees it only after its edit. Set `[semantic] block_on_collision = true` in `relay.toml` to block the edit instead; use that with `agy`.
+
+Messages on `#team-decisions` and pinned messages go into the prompt of every new agent process as rules. You and an unconfined Lead post them directly; from any other agent they wait for your approval and are posted as written, under the agent's name, once you approve. `rly daemon status` lists what waits; answer in `rly tui` with `y` or `n` (there is no `rly` command for it yet).
 
 ### 6. Useful settings in `relay.toml`
 
@@ -152,6 +156,8 @@ When an agent is about to edit a file that depends on a symbol another agent is 
 | `[verification] sandbox` | `auto` | `auto`: the gate confines the command on Windows; `off`: it runs as you |
 | `[semantic] block_on_collision` | `false` | Block edits on a soft-lease collision instead of warning |
 | `[gate] auto_run`, `self_heal`, `max_self_heal_attempts` | `true`, `true`, 3 | Automatic gate runs and the fix loop |
+| `[team] max_agents` | 8 | With this many agents running, a spawn that an agent asks for waits for your approval; `0`: no limit. Your own spawns are never held |
+| `[agents.agy] confine`, `sandbox_exempt` | `true`, empty | Confine `agy` agents to their workspace; more commands that may leave `agy`'s terminal sandbox |
 | `[telemetry] default_context_window` | 200000 | Context window for CLIs that do not report one |
 | `[telemetry.context_windows]` | empty | Window per model id or prefix, e.g. `"gemini-4" = 1000000` |
 
@@ -160,6 +166,7 @@ Set the context window for `agy` models here: `agy` does not report one, and con
 ## Where things are
 
 - `.relay\relay.db` — state history, leases, daemon state (not committed)
+- `.relay\rlyd.log` — the output of a daemon started by `rly up` (not committed)
 - `.relay\workspaces\<name>` — agent workspaces; `.relay\shadow` — the gate's merge workspace
 - `refs/relay/*` — Relay's Git refs; your branches are only touched by `rly promote`
 - `crates\` — `rly-core`, `rly-gate`, `rly-runtime`, `rly-daemon`, `rly-mcp`, `rly-cli`

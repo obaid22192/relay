@@ -41,7 +41,13 @@ impl Fixture {
     }
 
     /// `caller` gets the answer `other_agent` for `body`, in a text that names all of `named`.
-    async fn assert_other_agent(&self, caller: &Caller, route: &str, body: &Value, named: &[&str]) {
+    pub(crate) async fn assert_other_agent(
+        &self,
+        caller: &Caller,
+        route: &str,
+        body: &Value,
+        named: &[&str],
+    ) {
         let token = self.token(caller);
         let (status, text) = self.text_as(Some(&token), "POST", route, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {text}");
@@ -286,10 +292,10 @@ async fn an_agent_acts_under_its_own_name_and_in_its_own_workspace() {
         (ROUTE_LEASES_TOUCH, touch("worker-1")),
         (ROUTE_LEASES_RELEASE, release("worker-1")),
         (own_handoff.as_str(), json!({})),
-        // Any workspace may be the source of a fork.
+        // Its own workspace only: `wave8_tests` has the fork of another one (6.15 a).
         (
             ROUTE_FORK,
-            json!({ "workspace": "worker-2", "new_name": "side" }),
+            json!({ "workspace": "worker-1", "new_name": "side" }),
         ),
     ] {
         let answer = fx.post_as(agent, route, &body).await;

@@ -100,6 +100,7 @@ fn gate_status(state: &DaemonState, nodes: &[StateNode]) -> Result<GateStatus> {
         shadow_main_tree_sha: state.git.resolve_ref(SHADOW_MAIN_REF)?,
         shadow_workspace_path: shadow_dir(&state.repo_root),
         run_error: state.gate_run_error(&queued_nodes),
+        shadow_base_notes: rly_core::shadow_base_notes(state.store.as_ref()),
         queued_nodes,
         integrated_nodes: select(|n| n.verification.is_integrated()),
         failed_nodes: select(|n| matches!(n.verification, VerificationState::Failed(_))),

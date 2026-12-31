@@ -143,6 +143,9 @@ pub enum ApprovalKind {
     ContextHandoff,
     ComputeEscalation,
     WorkerSpawn,
+    /// An agent other than an unconfined Lead wants a message pinned: every agent is told to obey
+    /// what is pinned, so it would speak to all of them with the operator's weight.
+    DecisionPin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

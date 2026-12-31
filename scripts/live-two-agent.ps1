@@ -699,7 +699,7 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
         -Condition ($null -ne $awaiting -and $awaiting.last_failed_state_id -eq $brokenId) `
         -Detail ("phase=$($awaiting.phase) status=$($awaiting.last_diagnostic.status)")
 
-    $dmWorker = @(Invoke-DaemonApi -Daemon $d1 -Method Get -Path "/api/v1/bus/messages?channel=dm:worker-checkout")
+    $dmWorker = @(Invoke-DaemonApi -Daemon $d1 -Method Get -Path "/api/v1/bus/messages?channel=dm:worker-checkout" -Operator)
     $diagReached = ($null -ne $awaiting -and $awaiting.prompt_delivered) -and `
         (@($dmWorker | Where-Object { $_.body -like "SHADOW GATE FAILURE:*" -and ($_.body -match "E0061|verify_session") }).Count -gt 0)
     Assert-Check -Name "S1.7 Compiler diagnostic reached offending live worker-checkout" `
@@ -830,7 +830,7 @@ pub fn process_checkout(session: &UserSession, amount_cents: u64) -> Result<u64,
         -Condition ($null -ne $exhausted -and $exhausted.attempts -eq 2) `
         -Detail ("phase=$($exhausted.phase) attempts=$($exhausted.attempts)/$($exhausted.max_attempts)")
 
-    $leadDms = @(Invoke-DaemonApi -Daemon $d2 -Method Get -Path "/api/v1/bus/messages?channel=dm:lead-architect")
+    $leadDms = @(Invoke-DaemonApi -Daemon $d2 -Method Get -Path "/api/v1/bus/messages?channel=dm:lead-architect" -Operator)
     $hasEscalation = (@($leadDms | Where-Object { $_.body -like "*EXHAUSTED*" -and $_.body -like "*worker-checkout*" }).Count -gt 0)
     Assert-Check -Name "S2.5 Lead escalation DM posted to dm:lead-architect" `
         -Condition $hasEscalation `

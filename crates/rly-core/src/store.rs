@@ -332,6 +332,22 @@ fn row_to_workspace(row: &Row<'_>) -> rusqlite::Result<Result<WorkspaceRecord>> 
     Ok(parsed)
 }
 
+/// How many of the ids that a prefix matches the error names.
+const AMBIGUOUS_IDS_SHOWN: usize = 5;
+
+/// The error for `prefix`, which starts every id in `ids` (in order; one more than
+/// [`AMBIGUOUS_IDS_SHOWN`] says that there are more). It names the ids, so the next try can be
+/// right: ids made in one millisecond differ only near their end.
+pub fn ambiguous_state_node<'a>(prefix: &str, ids: impl Iterator<Item = &'a str>) -> RlyError {
+    let ids: Vec<&str> = ids.collect();
+    let shown = ids.len().min(AMBIGUOUS_IDS_SHOWN);
+    let more = if ids.len() > shown { ", and more" } else { "" };
+    RlyError::AmbiguousStateNode(format!(
+        "`{prefix}` is the start of more than one id: {}{more}. Give more of the id",
+        ids[..shown].join(", ")
+    ))
+}
+
 fn row_to_state_node(row: &Row<'_>) -> rusqlite::Result<Result<StateNode>> {
     let id: String = row.get(0)?;
     let git_tree_sha: String = row.get(1)?;
@@ -495,6 +511,32 @@ const STATE_NODE_SELECT_COLS: &str = "\
 /// (`KNOWN-LIMITS.md` 6.17), so the store treats them as one name everywhere.
 pub fn workspace_name_key(name: &str) -> String {
     name.trim_end_matches(['.', ' ']).to_lowercase()
+}
+
+/// Store key of [`shadow_base_notes`]: a JSON list of sentences.
+pub const SHADOW_BASE_NOTES_META_KEY: &str = "shadow_base_notes";
+
+/// What the gate last noted about promoted work that shadow-main does not build on
+/// (`GateStatus::shadow_base_notes`). Empty if there is nothing, or nothing readable.
+pub fn shadow_base_notes(store: &dyn StateStore) -> Vec<String> {
+    let raw = store.get_meta(SHADOW_BASE_NOTES_META_KEY).ok().flatten();
+    raw.and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// The stored workspace whose folder `path` is, under any name the file system has for it: on
+/// Windows a folder has a short name too (`WORKER~1`), and anywhere a link can lead to it. A new
+/// workspace must not be laid out there: that would lose the work in it. `None` when `path`
+/// does not exist yet.
+pub fn workspace_in_folder(
+    store: &dyn StateStore,
+    path: &std::path::Path,
+) -> Result<Option<WorkspaceRecord>> {
+    let Ok(real) = path.canonicalize() else {
+        return Ok(None);
+    };
+    let same = |ws: &WorkspaceRecord| ws.path.canonicalize().is_ok_and(|p| p == real);
+    Ok(store.list_workspaces()?.into_iter().find(same))
 }
 
 /// The stored workspace name with the key of `name`, if there is one.
@@ -702,7 +744,8 @@ impl StateStore for SqliteStateStore {
             "SELECT {STATE_NODE_SELECT_COLS} FROM state_nodes \
              WHERE substr(id, 1, length(?1)) = ?1 \
              ORDER BY id ASC \
-             LIMIT 2"
+             LIMIT {}",
+            AMBIGUOUS_IDS_SHOWN + 1
         );
         let mut stmt = conn.prepare(&prefix_sql)?;
         let rows = stmt.query_map(params![id_or_prefix], row_to_state_node)?;
@@ -713,7 +756,10 @@ impl StateStore for SqliteStateStore {
         match matches.len() {
             0 => Ok(None),
             1 => Ok(matches.into_iter().next()),
-            _ => Err(RlyError::AmbiguousStateNode(id_or_prefix.to_string())),
+            _ => Err(ambiguous_state_node(
+                id_or_prefix,
+                matches.iter().map(|node| node.id.as_str()),
+            )),
         }
     }
 
@@ -1459,11 +1505,28 @@ mod tests {
         assert_eq!(store.get_state_node("01JZZZ").unwrap(), None);
         assert_eq!(store.get_state_node("").unwrap(), None);
 
-        // Ambiguous prefix returns AmbiguousStateNode.
-        assert!(matches!(
-            store.get_state_node("01JAAA"),
-            Err(RlyError::AmbiguousStateNode(_))
-        ));
+        // Ambiguous prefix returns AmbiguousStateNode, which names the ids (8.2).
+        let err = store.get_state_node("01JAAA").unwrap_err();
+        assert!(matches!(err, RlyError::AmbiguousStateNode(_)), "{err:?}");
+        let text = err.to_string();
+        let named: Vec<&str> = [&n_a, &n_b, &n_not_ready, &n_done]
+            .into_iter()
+            .map(|node| node.id.as_str())
+            .filter(|id| text.contains(id))
+            .collect();
+        let starts: Vec<&str> = [&n_a, &n_b, &n_not_ready, &n_done]
+            .into_iter()
+            .map(|node| node.id.as_str())
+            .filter(|id| id.starts_with("01JAAA"))
+            .collect();
+        assert!(starts.len() > 1 && named == starts, "{text}");
+        assert!(text.contains("Give more of the id"), "{text}");
+        let many = ["a1", "a2", "a3", "a4", "a5", "a6"];
+        let text = ambiguous_state_node("a", many.into_iter()).to_string();
+        assert!(
+            text.contains("a5, and more") && !text.contains("a6"),
+            "{text}"
+        );
 
         // Ordering: timestamp_ms ASC, id ASC.
         let all = store.list_state_nodes(None).unwrap();

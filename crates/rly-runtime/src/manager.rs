@@ -107,6 +107,8 @@ impl RuntimeManager {
             ));
         }
         config.agent_id = agent_id.clone();
+        // `[agents.agy] confine` of relay.toml, as it is now.
+        let mut config = crate::adapters::with_repository_settings(&self.repo_root, config);
 
         // If an agent with the same ID already exists, stop it cleanly first.
         if self.agents.read().await.contains_key(&agent_id) {
@@ -584,7 +586,10 @@ impl RuntimeManager {
         let git_tree_sha = self
             .git
             .checkpoint_tree(&workspace.id, &workspace.path, &state_id)?;
-        let parents: Vec<String> = workspace.head_state_id.iter().cloned().collect();
+        // The head as it is now: the snapshot may have waited for one that the daemon took, and
+        // the state of that one is recorded by now (`KNOWN-LIMITS.md` 7.5).
+        let now = self.store.get_workspace(&workspace.id)?;
+        let parents: Vec<String> = now.and_then(|ws| ws.head_state_id).into_iter().collect();
         let intent = req
             .summary
             .as_deref()
@@ -791,6 +796,7 @@ mod tests {
         };
 
         run_git(&["init"]);
+        run_git(&["config", "core.autocrlf", "false"]);
         run_git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
         run_git(&["config", "user.name", "Relay Test"]);
         run_git(&["config", "user.email", "test@relay.local"]);
@@ -1138,6 +1144,84 @@ mod tests {
         assert_eq!(config.agent_token, Some(AgentToken::new("second")));
         assert_eq!(config.cli_binary_override, Some("mock-cli".into()));
         assert_eq!(config.extra_args, ["--permission-mode", "plan"]);
+    }
+
+    /// `KNOWN-LIMITS.md` 7.5: the handoff took its parent from before the snapshot, so a state
+    /// that the daemon recorded meanwhile was gone from the history of the workspace.
+    #[tokio::test]
+    async fn a_handoff_builds_on_the_state_recorded_during_its_snapshot() {
+        let dir = tempdir().expect("tempdir");
+        let (store, git, ws) = init_test_repo(dir.path());
+        // A filter that the snapshot waits in until the other state is recorded. It ends with
+        // the folder of its marks too, so a failed test leaves no process.
+        let marks = tempdir().expect("marks");
+        let (reached, go) = (marks.path().join("reached"), marks.path().join("go"));
+        let sh = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let clean = format!(
+            ": > '{0}'; while [ -e '{0}' ] && [ ! -e '{1}' ]; do sleep 0.05; done; cat",
+            sh(&reached),
+            sh(&go)
+        );
+        let set = Command::new("git")
+            .args(["config", "filter.hold.clean", &clean])
+            .current_dir(dir.path())
+            .status()
+            .expect("git config");
+        assert!(set.success());
+        fs::write(ws.path.join(".gitattributes"), "held.txt filter=hold\n").expect("attributes");
+        fs::write(ws.path.join("held.txt"), "held\n").expect("file");
+
+        let other = StateNode {
+            id: new_ulid(),
+            git_tree_sha: ws.base_tree_sha.clone(),
+            parents: Vec::new(),
+            workspace_id: ws.id.clone(),
+            agent_id: ws.agent_id.clone(),
+            role: ws.role,
+            compute: ws.compute.clone(),
+            timestamp_ms: now_ms(),
+            intent: "recorded meanwhile".to_string(),
+            handoff_id: None,
+            ready_for_gate: true,
+            touched_symbols: Vec::new(),
+            verification: VerificationState::Queued,
+        };
+        // A thread, because the snapshot blocks the one that this test runs on.
+        let recorder = std::thread::spawn({
+            let (store, other) = (Arc::clone(&store), other.clone());
+            move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !reached.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let in_snapshot = reached.exists();
+                let recorded = store.insert_state_node(&other).and_then(|()| {
+                    store.update_workspace_head(&other.workspace_id, Some(&other.id))
+                });
+                fs::write(go, "").expect("let the snapshot go on");
+                recorded.expect("record the other state");
+                assert!(in_snapshot, "the handoff's snapshot did not run the filter");
+            }
+        });
+
+        let mgr = RuntimeManager::new(dir.path(), Arc::clone(&store) as Arc<dyn StateStore>, git);
+        let request = HandoffRequest {
+            agent_id: ws.agent_id.clone(),
+            workspace_id: ws.id.clone(),
+            trigger: HandoffTrigger::ConsecutiveGateFailures,
+            pinned_objective: "Finish".to_string(),
+            summary: None,
+            ruled_out_paths: Vec::new(),
+            next_actions: Vec::new(),
+            target_compute: None,
+        };
+        let outcome = mgr.execute_handoff(request, None, true).await;
+        recorder.join().expect("recorder");
+
+        let anchored = outcome.expect("handoff").anchored_state_node;
+        assert_eq!(anchored.parents, [other.id]);
+        let head = store.get_workspace(&ws.id).expect("get ws").expect("ws");
+        assert_eq!(head.head_state_id, Some(anchored.id));
     }
 
     #[tokio::test]

@@ -256,6 +256,47 @@ fn check_edit_detects_all_three_collision_kinds_respects_imports_and_excludes_se
         .is_empty());
 }
 
+/// `KNOWN-LIMITS.md` 8.1: `src//auth/./session.ts` was another file than `src/auth/session.ts`
+/// to a lease, so the agent that wrote the path that way was told of no collision.
+#[test]
+fn a_path_with_doubled_slashes_or_dots_is_the_same_file_to_a_lease() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let base = "export interface UserSession {\n    id: string;\n}\n";
+    let changed = "export interface UserSession {\n    id: string;\n    orgId: string;\n}\n";
+    write_file(root, "src/auth/session.ts", changed);
+
+    let store = Arc::new(SqliteStateStore::open_in_memory().unwrap());
+    let engine = SoftLeaseEngine::new(store);
+    let ws_auth = make_workspace("ws-auth", "worker-auth", root.to_path_buf());
+    let recorded = engine
+        .record_file_change(
+            &ws_auth,
+            "src//auth/./session.ts",
+            Some(base),
+            Some(changed),
+        )
+        .unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].file_path, "src/auth/session.ts");
+
+    for spelling in [
+        "src/auth/session.ts",
+        "src//auth/session.ts",
+        ".\\src\\.\\auth\\session.ts",
+    ] {
+        let found = engine
+            .check_edit("worker-other", root, spelling, &["UserSession".to_string()])
+            .unwrap();
+        assert_eq!(found.len(), 1, "{spelling}: {found:?}");
+        assert_eq!(
+            found[0].kind,
+            LeaseCollisionKind::DirectSymbol,
+            "{spelling}"
+        );
+    }
+}
+
 #[test]
 fn rust_impl_method_lease_collides_with_imported_owner_type() {
     let dir = TempDir::new().unwrap();

@@ -993,6 +993,7 @@ fn approval_kind(kind: ApprovalKind) -> &'static str {
         ApprovalKind::ContextHandoff => "context handoff",
         ApprovalKind::ComputeEscalation => "compute escalation",
         ApprovalKind::WorkerSpawn => "worker spawn",
+        ApprovalKind::DecisionPin => "pinned decision",
     }
 }
 

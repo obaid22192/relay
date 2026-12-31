@@ -1,21 +1,22 @@
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rly_core::{
     default_workspace_driver, list_team_blueprints, load_team_blueprint, new_ulid, now_ms,
-    workspaces_dir, AdapterMode, AgentRole, AgentStatus, AgentTelemetry, ApiComputeRequest,
-    ApiHandoffRequest, ApprovalKind, Caller, CheckpointApiRequest, ComputeProfile, Confinement,
-    ContextPolicy, DaemonEvent, DaemonLockInfo, DaemonStatusResponse, EffortLevel, ForkApiRequest,
-    GateActivity, GateRunError, GateRunOutcome, GateStatus, GitPlumbing, GovernanceMode,
-    HandoffOutcome, HandoffRequest, HandoffTrigger, PendingApproval, PromoteApiRequest,
-    PromoteCompiler, PromoteRequest, PromoteResult, RelayConfig, ResolveApprovalResponse, Result,
-    RewindApiRequest, RewindApiResponse, RlyError, RuntimeAgentInfo, SelfHealStatus, ShadowGate,
-    SpawnAgentRequest, SpawnConfig, StateNode, StateStore, StreamEvent, TeamAgentSpec,
-    TeamBlueprint, TeamControlRequest, TeamControlResponse, TeamUpRequest, TeamUpResponse,
-    VerificationState, WorkspaceRecord, WorkspaceStatus, NODES_REF_PREFIX,
+    workspaces_dir, AdapterMode, AgentMessage, AgentRole, AgentStatus, AgentTelemetry,
+    ApiComputeRequest, ApiHandoffRequest, ApprovalKind, BusSendRequest, Caller,
+    CheckpointApiRequest, ComputeProfile, Confinement, ContextPolicy, DaemonEvent, DaemonLockInfo,
+    DaemonStatusResponse, EffortLevel, ForkApiRequest, GateActivity, GateRunError, GateRunOutcome,
+    GateStatus, GitPlumbing, GovernanceMode, HandoffOutcome, HandoffRequest, HandoffTrigger,
+    PendingApproval, PromoteApiRequest, PromoteCompiler, PromoteRequest, PromoteResult,
+    RelayConfig, ResolveApprovalResponse, Result, RewindApiRequest, RewindApiResponse, RlyError,
+    RuntimeAgentInfo, SelfHealStatus, ShadowGate, SpawnAgentRequest, SpawnConfig, StateNode,
+    StateStore, StreamEvent, TeamAgentSpec, TeamBlueprint, TeamControlRequest, TeamControlResponse,
+    TeamUpRequest, TeamUpResponse, VerificationState, WorkspaceRecord, WorkspaceStatus,
+    NODES_REF_PREFIX,
 };
 use rly_gate::{ShadowGateEngine, SoftLeaseEngine};
 use rly_runtime::{
@@ -47,6 +48,10 @@ pub enum DeferredApprovalAction {
     Fork {
         request: ForkApiRequest,
     },
+    /// Post a message that its sender may not pin by itself.
+    Pin {
+        request: BusSendRequest,
+    },
 }
 
 impl DeferredApprovalAction {
@@ -74,6 +79,20 @@ impl DeferredApprovalAction {
                 request.compute.clone(),
                 None,
             ),
+            Self::Pin { request } => {
+                let sender = request.from_agent.clone().unwrap_or_default();
+                return PendingApproval {
+                    id: new_ulid(),
+                    kind: ApprovalKind::DecisionPin,
+                    agent_id: sender,
+                    reason,
+                    requested_compute: None,
+                    trigger: None,
+                    created_at_ms: now_ms(),
+                    resolved: false,
+                    approved: None,
+                };
+            }
         };
         PendingApproval {
             id: new_ulid(),
@@ -97,6 +116,8 @@ pub struct ApprovalEntry {
     pub action: Option<DeferredApprovalAction>,
     /// The agent that asked, known by its token.
     pub asked_by: Option<String>,
+    /// Which token that was (`AgentTokens::number`): a later agent of the same name has another.
+    pub asked_with: Option<u64>,
 }
 
 /// How a handoff starts the agent's new process.
@@ -289,6 +310,9 @@ pub struct DaemonState {
     pub approvals: RwLock<BTreeMap<String, ApprovalEntry>>,
     /// Agents that are being started or handed off. See `starting`.
     pub in_start: RwLock<HashSet<String>>,
+    /// Names of the agents that agents are starting, from before `in_start` has them. See
+    /// `place_for`.
+    spawn_places: Mutex<Vec<Weak<str>>>,
     /// The agents' own tokens. Each is known while its agent is in `in_start` or running.
     pub(crate) tokens: AgentTokens,
     pub soft_leases: Arc<SoftLeaseEngine>,
@@ -305,7 +329,8 @@ pub struct DaemonState {
     pub self_heal: RwLock<BTreeMap<String, SelfHealStatus>>,
     /// Self-heal prompts still waiting for a fix, keyed by workspace id.
     pub open_prompts: RwLock<BTreeMap<String, OpenPrompt>>,
-    /// Serializes snapshotting a workspace and recording the resulting node.
+    /// Serializes snapshotting a workspace and recording the resulting node, and rewinds. The
+    /// snapshot of a handoff is taken in the runtime, without it.
     checkpoint_lock: std::sync::Mutex<()>,
 }
 
@@ -343,6 +368,7 @@ impl DaemonState {
             agent_policies: RwLock::new(BTreeMap::new()),
             approvals: RwLock::new(BTreeMap::new()),
             in_start: RwLock::new(HashSet::new()),
+            spawn_places: Mutex::new(Vec::new()),
             tokens: AgentTokens::default(),
             soft_leases,
             lease_tracker: LeaseTracker::default(),
@@ -522,10 +548,14 @@ impl DaemonState {
         if *caller != Caller::Operator {
             let approvals = self.approvals.read().await;
             status.pending_approvals.retain(|approval| {
-                let asked_by = approvals
-                    .get(&approval.id)
-                    .and_then(|e| e.asked_by.as_ref());
-                asked_by.is_some_and(|agent_id| caller.is(agent_id))
+                let entry = approvals.get(&approval.id);
+                let asked_by = entry.and_then(|e| e.asked_by.as_ref());
+                let asked_with = entry.and_then(|e| e.asked_with);
+                asked_by.is_some_and(|agent_id| {
+                    caller.is(agent_id)
+                        && asked_with.is_some()
+                        && asked_with == self.tokens.number(agent_id)
+                })
             });
         }
         Ok(status)
@@ -579,6 +609,9 @@ impl DaemonState {
             .iter()
             .map(blueprint_permission_args)
             .collect::<Result<Vec<_>>>()?;
+        for spec in &blueprint.agents {
+            self.check_case(spec.name.trim()).await?;
+        }
         *self.active_team.write().await = Some(blueprint.team.name.clone());
         *self.governance_mode.write().await = blueprint.team.mode;
 
@@ -652,6 +685,9 @@ impl DaemonState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(agent_name);
+        // First, so that a name that is the folder of another workspace is refused as that.
+        self.check_workspace_name(ws_name)?;
+        self.check_case(agent_name).await?;
         let objective = req
             .prompt
             .clone()
@@ -762,6 +798,27 @@ impl DaemonState {
         agents
             .iter()
             .any(|agent| is_running(agent) && agent.agent_id.to_lowercase() == name)
+    }
+
+    /// Refuses `name` when it is that of a running agent in another case (`KNOWN-LIMITS.md`
+    /// 6.15 e). One of exactly that name is replaced, as before.
+    async fn check_case(&self, name: &str) -> Result<()> {
+        let lower = name.to_lowercase();
+        let agents = self.runtime.list_agents().await;
+        let other = agents.into_iter().find(|agent| {
+            is_running(agent) && agent.agent_id != name && agent.agent_id.to_lowercase() == lower
+        });
+        let Some(RuntimeAgentInfo {
+            agent_id: other, ..
+        }) = other
+        else {
+            return Ok(());
+        };
+        Err(RlyError::InvalidArgument(format!(
+            "an agent `{other}` is running, and `{name}` differs from it only in upper and lower \
+             case: on Windows and macOS the two would share one folder under `.relay/runtime`, \
+             token included. Stop `{other}` first, or choose another name"
+        )))
     }
 
     pub async fn stop_agent(&self, agent_id: &str) -> Result<()> {
@@ -934,7 +991,7 @@ impl DaemonState {
             return Ok(None);
         }
         let (own_cli, own) = self.agent_confinement(caller).await?;
-        let less = confinement_of(cli, mode, env) < own;
+        let less = confinement_of(&self.repo_root, cli, mode, env) < own;
         Ok(less.then(|| approvals::confinement_note(caller, &own_cli, cli)))
     }
 
@@ -960,13 +1017,85 @@ impl DaemonState {
         Ok(less.then(|| approvals::foreign_text_note(caller, &own_cli, agent_id, &cli)))
     }
 
+    /// The place of agent `name`, which `caller` wants to start: hold it until that agent runs. The
+    /// error is why the operator has to approve the spawn, whatever the team mode: as many agents
+    /// run or are being started as agents may start by themselves (`[team] max_agents`,
+    /// `KNOWN-LIMITS.md` 6.11 e). There is always a place without a limit, and for the operator.
+    async fn place_for(
+        &self,
+        caller: &Caller,
+        name: &str,
+    ) -> std::result::Result<Arc<str>, String> {
+        let place: Arc<str> = name.trim().into();
+        let limit = self.config.team.max_agents;
+        if limit == 0 || caller.agent_id().is_none() {
+            return Ok(place);
+        }
+        // Held to the end: of two requests at the same time, the later one counts the earlier.
+        let mut places = self.spawn_places.lock().await;
+        places.retain(|place| place.strong_count() > 0);
+        let held = places.iter().filter_map(Weak::upgrade);
+        let mut agents: HashSet<String> = held.map(|place| place.to_string()).collect();
+        // Before the running ones: an agent is in at least one of the two while it starts.
+        agents.extend(self.in_start.read().await.iter().cloned());
+        let running = self.runtime.list_agents().await;
+        agents.extend(running.into_iter().filter(is_running).map(|a| a.agent_id));
+        if agents.len() >= limit as usize {
+            return Err(approvals::crowd_note(agents.len(), limit));
+        }
+        places.push(Arc::downgrade(&place));
+        Ok(place)
+    }
+
+    /// Post `req` for `caller`, whose name on it has been checked (`auth::check_bus_sender`).
+    ///
+    /// A pinned message is put before every agent as a decision it must obey, so through one a
+    /// confined agent could direct an unconfined one, and a worker the whole team
+    /// (`KNOWN-LIMITS.md` 6.11 c). The operator pins, and so does a Lead that is not confined. The
+    /// pin of any other agent waits for the operator, in every team mode, and nothing is posted
+    /// before the operator approves it.
+    pub async fn send_on_bus(&self, caller: &Caller, req: BusSendRequest) -> Result<AgentMessage> {
+        if bus::is_pin(&req) {
+            if let Some(agent_id) = caller.agent_id() {
+                if let Some(why) = self.why_not_pin(agent_id).await {
+                    approvals::check_pin_length(&req)?;
+                    let reason = approvals::pin_reason(agent_id, why, &req);
+                    let action = DeferredApprovalAction::Pin { request: req };
+                    return Err(self.approval_required(caller, reason, action).await);
+                }
+            }
+        }
+        bus::post_message(self, req)
+    }
+
+    /// Why agent `agent_id` may not pin a message by itself, in words that end the sentence "so
+    /// ...". `None` for a Lead that is not confined.
+    async fn why_not_pin(&self, agent_id: &str) -> Option<&'static str> {
+        const NOT_A_LEAD: &str = "only you and a Lead pin without asking";
+        let Ok((_, confinement)) = self.agent_confinement(agent_id).await else {
+            return Some(NOT_A_LEAD);
+        };
+        let role = self
+            .runtime
+            .get_agent(agent_id)
+            .await
+            .map(|agent| agent.role);
+        if confinement == Confinement::Confined {
+            Some("an agent that Relay confines to its workspace does not pin without asking")
+        } else if role != Some(AgentRole::Lead) {
+            Some(NOT_A_LEAD)
+        } else {
+            None
+        }
+    }
+
     /// The CLI that `agent_id` runs on, and how confined it is there.
     async fn agent_confinement(&self, agent_id: &str) -> Result<(String, Confinement)> {
         let agent = self.get_agent(agent_id).await?;
         let policies = self.agent_policies.read().await;
         let no_env = BTreeMap::new();
         let env = policies.get(agent_id).map_or(&no_env, |policy| &policy.env);
-        let confinement = confinement_of(&agent.compute.cli, agent.mode, env);
+        let confinement = confinement_of(&self.repo_root, &agent.compute.cli, agent.mode, env);
         Ok((agent.compute.cli, confinement))
     }
 
@@ -1106,6 +1235,7 @@ impl DaemonState {
             approval: approval.clone(),
             action: Some(action),
             asked_by: asked_by.map(str::to_string),
+            asked_with: asked_by.and_then(|agent_id| self.tokens.number(agent_id)),
         };
         self.approvals
             .write()
@@ -1205,6 +1335,9 @@ impl DaemonState {
                     self.spawn_agent_now(request).await.map(|_| None)
                 }
                 DeferredApprovalAction::Fork { request } => self.fork(request).map(|_| None),
+                DeferredApprovalAction::Pin { request } => {
+                    bus::post_message(self, request).map(|_| None)
+                }
             };
             match done {
                 Ok(outcome) => handoff = outcome,
@@ -1259,7 +1392,35 @@ impl DaemonState {
         let ws = self.checkpoint_workspace(&req)?;
         let state_id = new_ulid();
         let git_tree_sha = self.git.checkpoint_tree(&ws.id, &ws.path, &state_id)?;
+        self.say_what_was_left_out(&ws, &state_id, req.agent_id.as_deref());
         self.record_checkpoint(ws, state_id, git_tree_sha, req)
+    }
+
+    /// Tell the agent that made the checkpoint `state_id` of `ws` (`made_by`, else the one of the
+    /// workspace), on its direct channel, what the snapshot leaves out (`KNOWN-LIMITS.md` 6.14):
+    /// its work is verified without those files.
+    fn say_what_was_left_out(&self, ws: &WorkspaceRecord, state_id: &str, made_by: Option<&str>) {
+        let left_out = self.git.checkpoint_left_out(&ws.id);
+        if left_out.is_empty() {
+            return;
+        }
+        let body = format!(
+            "[checkpoint] The checkpoint {state_id} of workspace `{}` leaves out what is not the \
+             workspace's own:\n- {}",
+            ws.name,
+            left_out.join("\n- ")
+        );
+        let request = BusSendRequest {
+            channel: selfheal::direct_channel(made_by.unwrap_or(&ws.agent_id)),
+            body,
+            from_agent: Some(selfheal::SELF_HEAL_AGENT.to_string()),
+            // Self-heal would take it for its own message about a rejection of that state.
+            state_node_id: None,
+            pinned: false,
+        };
+        if let Err(err) = bus::post_message(self, request) {
+            warn!(workspace = %ws.name, error = %err, "cannot say what a checkpoint left out");
+        }
     }
 
     /// `checkpoint`, unless there is nothing new to verify since `failed_state_id` was rejected:
@@ -1281,6 +1442,7 @@ impl DaemonState {
 
         let state_id = new_ulid();
         let git_tree_sha = self.git.checkpoint_tree(&ws.id, &ws.path, &state_id)?;
+        self.say_what_was_left_out(&ws, &state_id, req.agent_id.as_deref());
         if git_tree_sha == failed.git_tree_sha {
             self.git
                 .delete_ref(&format!("{NODES_REF_PREFIX}{state_id}"))?;
@@ -1301,7 +1463,7 @@ impl DaemonState {
             .any(|node| node.ready_for_gate))
     }
 
-    fn lock_checkpoints(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn lock_checkpoints(&self) -> std::sync::MutexGuard<'_, ()> {
         self.checkpoint_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1320,7 +1482,10 @@ impl DaemonState {
         git_tree_sha: String,
         req: CheckpointApiRequest,
     ) -> Result<StateNode> {
-        let parents: Vec<String> = ws.head_state_id.into_iter().collect();
+        // The head as it is now: the snapshot may have waited for the one of a handoff, whose
+        // state is recorded by now (`KNOWN-LIMITS.md` 7.5).
+        let now = self.store.get_workspace(&ws.id)?;
+        let parents: Vec<String> = now.and_then(|ws| ws.head_state_id).into_iter().collect();
         let verification = if req.ready_for_gate {
             VerificationState::Queued
         } else {
@@ -1353,6 +1518,9 @@ impl DaemonState {
     }
 
     pub fn rewind(&self, req: RewindApiRequest) -> Result<RewindApiResponse> {
+        // It writes the head too: a checkpoint in between would get the head from before the
+        // rewind as its parent.
+        let _serial = self.lock_checkpoints();
         let ws = self
             .store
             .get_workspace(&req.workspace)?
@@ -1363,6 +1531,10 @@ impl DaemonState {
             .ok_or_else(|| RlyError::StateNodeNotFound(req.state_id.clone()))?;
 
         self.git.rewind_tree(&ws.id, &ws.path, &node.git_tree_sha)?;
+        // The rewind is done either way: a link that cannot be made is not a reason to say no.
+        if let Err(err) = rly_core::relink_dependencies(&self.repo_root, &ws.path, &self.config) {
+            warn!(workspace = %ws.name, error = %err, "cannot link dependencies after a rewind");
+        }
         self.store.update_workspace_head(&ws.id, Some(&node.id))?;
         self.broadcast_workspace(&ws.id);
 
@@ -1537,13 +1709,15 @@ impl DaemonState {
                 let note = self
                     .confinement_note(team_mode, caller, cli, mode, &spawn_req.env)
                     .await?;
-                if team_mode == GovernanceMode::Supervised || note.is_some() {
+                let place = self.place_for(caller, &spawn_req.name).await;
+                if team_mode == GovernanceMode::Supervised || note.is_some() || place.is_err() {
                     let mut reason = approvals::spawn_reason(
                         &req.caller_agent_id,
                         req.reason.as_deref(),
                         &spawn_req,
                     );
                     reason.push_str(&note.unwrap_or_default());
+                    reason.push_str(&place.err().unwrap_or_default());
                     let action = DeferredApprovalAction::Spawn {
                         request: spawn_req,
                         by_agent: *caller != Caller::Operator,
@@ -1560,7 +1734,13 @@ impl DaemonState {
                     });
                 }
 
-                let agent = self.spawn_agent(spawn_req).await?;
+                let state = Arc::clone(self);
+                let start = async move {
+                    let agent = state.spawn_agent_now(spawn_req).await;
+                    drop(place);
+                    agent
+                };
+                let agent = detached("spawn", start).await?;
                 Ok(TeamControlResponse {
                     action: "spawn".to_string(),
                     status: "spawned".to_string(),
@@ -1720,14 +1900,31 @@ impl DaemonState {
             return Err(RlyError::WorkspaceAlreadyExists(taken.name));
         }
         let path = workspaces_dir(&self.repo_root).join(name);
-        if let Ok(real) = path.canonicalize() {
-            let workspaces = self.store.list_workspaces()?;
-            let same = |ws: &WorkspaceRecord| ws.path.canonicalize().is_ok_and(|p| p == real);
-            if let Some(taken) = workspaces.into_iter().find(same) {
-                return Err(RlyError::WorkspaceAlreadyExists(taken.name));
-            }
+        if let Some(taken) = rly_core::workspace_in_folder(self.store.as_ref(), &path)? {
+            return Err(RlyError::WorkspaceAlreadyExists(taken.name));
         }
         Ok(path)
+    }
+
+    /// The workspace called `ws_name`, if there is one. An error for a name that cannot be a
+    /// workspace, or that is the folder of another one.
+    fn workspace_called(&self, ws_name: &str) -> Result<Option<WorkspaceRecord>> {
+        validate_workspace_name(ws_name)?;
+        match self.store.get_workspace(ws_name)? {
+            // Also found by a name that only is the same folder, such as in another case.
+            Some(existing) if existing.name != ws_name && existing.id != ws_name => {
+                Err(RlyError::WorkspaceAlreadyExists(existing.name))
+            }
+            existing => Ok(existing),
+        }
+    }
+
+    /// What [`Self::ensure_workspace`] refuses, before anything is made.
+    fn check_workspace_name(&self, ws_name: &str) -> Result<()> {
+        if self.workspace_called(ws_name)?.is_none() {
+            self.new_workspace_path(ws_name)?;
+        }
+        Ok(())
     }
 
     fn ensure_workspace(
@@ -1737,12 +1934,7 @@ impl DaemonState {
         role: AgentRole,
         compute: &ComputeProfile,
     ) -> Result<WorkspaceRecord> {
-        validate_workspace_name(ws_name)?;
-        if let Some(existing) = self.store.get_workspace(ws_name)? {
-            // Also found by a name that only is the same folder, such as in another case.
-            if existing.name != ws_name && existing.id != ws_name {
-                return Err(RlyError::WorkspaceAlreadyExists(existing.name));
-            }
+        if let Some(existing) = self.workspace_called(ws_name)? {
             return Ok(existing);
         }
         let ws_path = self.new_workspace_path(ws_name)?;

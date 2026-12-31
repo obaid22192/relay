@@ -17,6 +17,7 @@ const PROMOTED_BRANCHES_META_KEY: &str = "promoted_branches";
 /// Store metadata key: the tree shadow-main was built on, i.e. its last idle sync plus every
 /// workspace delta selectively promoted since.
 pub(crate) const SHADOW_BASE_META_KEY: &str = "shadow_base_tree";
+pub(crate) const SHADOW_BASE_COMMITS_META_KEY: &str = "shadow_base_commits";
 
 /// What a promote of `workspace_id` (everything when `None`) onto `target_branch` would commit.
 pub(crate) struct PromotePlan {
@@ -115,12 +116,19 @@ pub(crate) fn plan_promote(
     })
 }
 
-/// `true` when a verification run passed on exactly `tree_sha`.
-pub(crate) fn is_verified_tree(store: &dyn StateStore, tree_sha: &str) -> Result<bool> {
-    Ok(store
-        .list_verification_runs(None)?
-        .iter()
-        .any(|run| run.report.exit_code == 0 && run.merged_tree_sha.as_deref() == Some(tree_sha)))
+/// `true` when a run of `command`, the verification command configured now, passed on exactly
+/// `tree_sha`. A green run of another command says nothing about this one: the tree may never
+/// have been through the check that the configuration promises today.
+pub(crate) fn is_verified_tree(
+    store: &dyn StateStore,
+    tree_sha: &str,
+    command: &str,
+) -> Result<bool> {
+    Ok(store.list_verification_runs(None)?.iter().any(|run| {
+        run.report.exit_code == 0
+            && run.merged_tree_sha.as_deref() == Some(tree_sha)
+            && run.report.command.trim() == command.trim()
+    }))
 }
 
 /// The tree shadow-main was built on. Stores written before it was recorded fall back to the
@@ -188,7 +196,9 @@ pub fn execute_promote(
     }
 
     let tree_sha = match &plan.tree {
-        MergeTreeOutcome::Clean { tree_sha } if is_verified_tree(store, tree_sha)? => {
+        MergeTreeOutcome::Clean { tree_sha }
+            if is_verified_tree(store, tree_sha, &config.verification.command)? =>
+        {
             tree_sha.clone()
         }
         refused => {
@@ -202,9 +212,12 @@ pub fn execute_promote(
             };
             return Err(RlyError::PromoteConflict(match refused {
                 _ if !elsewhere.is_empty() => refusal.missing_branches_message(&plan, &elsewhere),
-                MergeTreeOutcome::Clean { .. } => {
-                    unverified_message(&plan, &target_branch, workspace_id.as_deref())
-                }
+                MergeTreeOutcome::Clean { tree_sha } => unverified_message(
+                    &plan,
+                    &target_branch,
+                    workspace_id.as_deref(),
+                    other_command(store, tree_sha, &config.verification.command)?,
+                ),
                 MergeTreeOutcome::Conflict {
                     conflicts,
                     raw_output,
@@ -570,8 +583,39 @@ fn raced_message(target: &str, workspace_id: Option<&str>) -> String {
     )
 }
 
-fn unverified_message(plan: &PromotePlan, target: &str, workspace_id: Option<&str>) -> String {
-    let why = if plan.moved && plan.branch_tip.is_none() {
+/// The command of a green run on exactly `tree_sha`, when no such run was of `command`: the
+/// verification command was changed since.
+fn other_command(store: &dyn StateStore, tree_sha: &str, command: &str) -> Result<Option<String>> {
+    let runs = store.list_verification_runs(None)?;
+    let green = |run: &&rly_core::VerificationRunRecord| {
+        run.report.exit_code == 0 && run.merged_tree_sha.as_deref() == Some(tree_sha)
+    };
+    let mut on_tree = runs.iter().filter(green);
+    if on_tree
+        .clone()
+        .any(|run| run.report.command.trim() == command.trim())
+    {
+        return Ok(None);
+    }
+    Ok(on_tree.next_back().map(|run| run.report.command.clone()))
+}
+
+fn unverified_message(
+    plan: &PromotePlan,
+    target: &str,
+    workspace_id: Option<&str>,
+    verified_with: Option<String>,
+) -> String {
+    let why = if let Some(old) = verified_with {
+        let old = match one_line(&old) {
+            old if old.trim().is_empty() => "no verification command".to_string(),
+            old => format!("`{old}`"),
+        };
+        format!(
+            "the Shadow Gate verified this tree with {old}, and the verification command in \
+             relay.toml is another one now"
+        )
+    } else if plan.moved && plan.branch_tip.is_none() {
         format!(
             "new branch `{target}` would start at `HEAD`, which is not what the Shadow Gate verified this work on"
         )
@@ -643,6 +687,41 @@ pub(crate) fn load_promoted_branches(store: &dyn StateStore) -> Result<BTreeMap<
         Some(raw) if !raw.trim().is_empty() => Ok(serde_json::from_str(&raw)?),
         _ => Ok(BTreeMap::new()),
     }
+}
+
+/// The commits that the last idle sync of shadow-main made or kept, each under the two commits
+/// it merges (`"<base> <promoted>"`). Nothing depends on the list: unreadable is empty.
+pub(crate) fn load_shadow_base_commits(store: &dyn StateStore) -> BTreeMap<String, String> {
+    let raw = store.get_meta(SHADOW_BASE_COMMITS_META_KEY).ok().flatten();
+    raw.and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_shadow_base_commits(
+    store: &dyn StateStore,
+    commits: &BTreeMap<String, String>,
+) -> Result<()> {
+    let json = serde_json::to_string(commits)?;
+    store.set_meta(SHADOW_BASE_COMMITS_META_KEY, &json)
+}
+
+/// Whether the checked-out branch has the change of a promoted commit as commits of its own, by
+/// the two commits asked about (`"<head> <promoted>"`). The answer never changes for a pair, and
+/// asking Git reads the history since their merge base. Unreadable is empty.
+const SHADOW_BASE_APPLIED_META_KEY: &str = "shadow_base_applied";
+
+pub(crate) fn load_shadow_base_applied(store: &dyn StateStore) -> BTreeMap<String, bool> {
+    let raw = store.get_meta(SHADOW_BASE_APPLIED_META_KEY).ok().flatten();
+    raw.and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_shadow_base_applied(
+    store: &dyn StateStore,
+    applied: &BTreeMap<String, bool>,
+) -> Result<()> {
+    let json = serde_json::to_string(applied)?;
+    store.set_meta(SHADOW_BASE_APPLIED_META_KEY, &json)
 }
 
 fn advance_shadow_base(
@@ -908,10 +987,12 @@ fn build_provenance_trailers(
             .map(|r| r.command.trim())
             .filter(|cmd| !cmd.is_empty()),
     );
-    let verified_by = if !report_commands.is_empty() {
-        format!("shadow-gate ({report_commands})")
-    } else if !config.verification.command.trim().is_empty() {
+    // The tree that is committed has a green run of the configured command, or it would not be
+    // promoted; the states' own runs can be of an older one.
+    let verified_by = if !config.verification.command.trim().is_empty() {
         format!("shadow-gate ({})", config.verification.command.trim())
+    } else if !report_commands.is_empty() {
+        format!("shadow-gate ({report_commands})")
     } else {
         "shadow-gate".to_string()
     };

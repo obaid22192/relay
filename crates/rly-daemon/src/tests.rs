@@ -272,6 +272,8 @@ pub(crate) fn init_test_git_repo() -> TestRepo {
     fs::create_dir(root).expect("create the repository folder");
 
     run_git(root, &["init"]);
+    // The tests compare file contents byte for byte, whatever the machine's Git is set to.
+    run_git(root, &["config", "core.autocrlf", "false"]);
     run_git(root, &["config", "user.email", "test@relay.local"]);
     run_git(root, &["config", "user.name", "Relay Test"]);
     fs::write(root.join("README.md"), "# Relay Test Repo\n").expect("write README");

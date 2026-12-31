@@ -349,7 +349,7 @@ fn refresh_utilization(state: &DaemonState, tel: &mut AgentTelemetry) -> u64 {
         context_window: tel.usage.context_window,
         ..TokenUsage::default()
     }
-    .utilization();
+    .reported_utilization();
     context_used
 }
 

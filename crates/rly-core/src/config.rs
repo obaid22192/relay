@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{Result, RlyError};
 use crate::git::ensure_git_info_excludes;
 use crate::traits::{
-    DAEMON_LOCK_FILE, INDEXES_SUBDIR, RELAY_CONFIG_FILE, RELAY_DB_FILE, RELAY_DIR, RUNTIME_SUBDIR,
-    SHADOW_SUBDIR, TEAMS_SUBDIR, WORKSPACES_SUBDIR,
+    DAEMON_LOCK_FILE, DAEMON_LOG_FILE, INDEXES_SUBDIR, RELAY_CONFIG_FILE, RELAY_DB_FILE, RELAY_DIR,
+    RUNTIME_SUBDIR, SHADOW_SUBDIR, TEAMS_SUBDIR, WORKSPACES_SUBDIR,
 };
 use crate::types::{RelayConfig, TeamBlueprint};
 use crate::workspace::to_fs_path;
@@ -28,6 +28,12 @@ pub fn shadow_dir(repo_root: &Path) -> PathBuf {
 
 pub fn daemon_lock_path(repo_root: &Path) -> PathBuf {
     relay_dir(repo_root).join(DAEMON_LOCK_FILE)
+}
+
+/// Where a `rlyd` that `rly up` starts in the background writes its log. A daemon in the
+/// foreground (`rlyd`, `rly daemon serve`, `rly up --foreground`) writes to its terminal.
+pub fn daemon_log_path(repo_root: &Path) -> PathBuf {
+    relay_dir(repo_root).join(DAEMON_LOG_FILE)
 }
 
 /// Whether a repository-relative path (forward or back slashes) is configuration that Relay

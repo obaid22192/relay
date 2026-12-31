@@ -8,8 +8,9 @@
 use std::fmt::Write;
 
 use rly_core::{
-    AdapterMode, ApiHandoffRequest, Caller, ComputeProfile, EffortLevel, ForkApiRequest,
-    GovernanceMode, HandoffRequest, HandoffTrigger, Result, RlyError, SpawnAgentRequest,
+    AdapterMode, ApiHandoffRequest, BusSendRequest, Caller, ComputeProfile, EffortLevel,
+    ForkApiRequest, GovernanceMode, HandoffRequest, HandoffTrigger, Result, RlyError,
+    SpawnAgentRequest,
 };
 
 use crate::text;
@@ -96,6 +97,41 @@ pub fn fork_reason(caller: &str, req: &ForkApiRequest) -> String {
         compute.map_or_else(String::new, |compute| {
             format!(" on {}", compute_text(compute, &[]))
         })
+    )
+}
+
+/// Added to the reason of an approval for a spawn that only this made necessary: `running` agents
+/// run already or are being started, and agents start no more than `limit` by themselves.
+pub fn crowd_note(running: usize, limit: u32) -> String {
+    format!(
+        "\n{RELAY_LINE} {running} agents are running or being started, and `[team] max_agents` in \
+         relay.toml is {limit}: beyond that, a spawn that an agent asks for waits for you."
+    )
+}
+
+/// Refuses a pin that [`pin_reason`] would show only the start of. All of it is posted when the
+/// operator approves it, and every agent is told to obey it.
+pub fn check_pin_length(req: &BusSendRequest) -> Result<()> {
+    let length = one_line(&req.body).chars().count();
+    if length <= MAX_AGENT_TEXT {
+        return Ok(());
+    }
+    Err(RlyError::InvalidArgument(format!(
+        "a pinned message that waits for the operator's approval has at most {MAX_AGENT_TEXT} \
+         characters, so that the operator sees all of it, and this one has {length}. Nothing was \
+         posted. Pin the decision in fewer words, and put the details in a message that is not pinned"
+    )))
+}
+
+/// Reason of the approval for the message `req` that agent `caller` wants pinned. `why` says what
+/// keeps it from pinning by itself.
+pub fn pin_reason(caller: &str, why: &str, req: &BusSendRequest) -> String {
+    format!(
+        "{RELAY_LINE} Agent `{}` asks to pin a message on `{}`. Every agent is told to obey what is \
+         pinned, also agents that are less confined, so {why}.\n{RELAY_LINE} The message: {}",
+        one_line(caller),
+        one_line(req.channel.trim()),
+        quote(&req.body)
     )
 }
 

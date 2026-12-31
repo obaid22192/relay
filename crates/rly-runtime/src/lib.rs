@@ -11,5 +11,6 @@ pub use adapters::{
 pub use handoff::{compile_handoff_brief, validate_handoff_brief};
 pub use manager::{RuntimeManager, Successor};
 pub use process::{
-    is_pid_alive, ChildLineReader, ChildStdinWriter, ManagedChild, ProcessTreeGuard,
+    detach_from_terminal, is_pid_alive, ChildLineReader, ChildStdinWriter, ManagedChild,
+    ProcessTreeGuard,
 };

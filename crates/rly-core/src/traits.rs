@@ -13,6 +13,8 @@ pub const RELAY_DIR: &str = ".relay";
 pub const RELAY_DB_FILE: &str = "relay.db";
 pub const RELAY_CONFIG_FILE: &str = "relay.toml";
 pub const DAEMON_LOCK_FILE: &str = "daemon.json";
+/// The log of a `rlyd` that `rly up` started in the background, in `.relay/`.
+pub const DAEMON_LOG_FILE: &str = "rlyd.log";
 pub const WORKSPACES_SUBDIR: &str = "workspaces";
 pub const SHADOW_SUBDIR: &str = "shadow";
 pub const INDEXES_SUBDIR: &str = "indexes";
@@ -162,6 +164,13 @@ pub trait GitPlumbing: Send + Sync {
         work_tree: &Path,
         state_id: &str,
     ) -> Result<String>;
+
+    /// What the last [`Self::checkpoint_tree`] of `workspace_id` left out of the snapshot, one
+    /// sentence each, if that is not what the checkpoint before it had left out already
+    /// (`KNOWN-LIMITS.md` 6.14). Asking takes them: the next call has none.
+    fn checkpoint_left_out(&self, _workspace_id: &str) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Restore tracked files in `work_tree` to `tree_sha` using a private index without
     /// disturbing ignored dependency or build caches.

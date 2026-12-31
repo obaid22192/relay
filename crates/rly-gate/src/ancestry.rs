@@ -24,11 +24,66 @@ pub(crate) fn commit_tree_sha(repo_root: &Path, commit: &str) -> Result<Option<S
     Ok(first_line(&output))
 }
 
+/// The merge base of two commits, if they have one.
+pub(crate) fn merge_base(repo_root: &Path, a: &str, b: &str) -> Result<Option<String>> {
+    let output = run(repo_root, &["merge-base", a, b])?;
+    Ok(first_line(&output))
+}
+
+/// How many commits `mine` has that are not in `upstream`, and for how many of them `upstream`
+/// has a commit of its own that makes the same change (`git cherry`, which compares patch ids):
+/// those were cherry-picked. `None` when Git does not say.
+pub(crate) fn same_changes(
+    repo_root: &Path,
+    upstream: &str,
+    mine: &str,
+) -> Result<Option<(usize, usize)>> {
+    let output = run(repo_root, &["cherry", upstream, mine])?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let commits = listed.lines().filter(|line| !line.trim().is_empty());
+    let (mut all, mut same) = (0, 0);
+    for line in commits {
+        all += 1;
+        same += usize::from(line.starts_with('-'));
+    }
+    Ok(Some((all, same)))
+}
+
 /// Tree produced by merging commits `ours` and `theirs` over their real merge base, or `None`
 /// when they conflict.
 pub(crate) fn merge_commits(repo_root: &Path, ours: &str, theirs: &str) -> Result<Option<String>> {
     let output = run(repo_root, &["merge-tree", "--write-tree", ours, theirs])?;
     Ok(first_line(&output))
+}
+
+/// The files in which merging commits `ours` and `theirs` conflicts. Empty if Git does not say.
+pub(crate) fn merge_conflict_files(
+    repo_root: &Path,
+    ours: &str,
+    theirs: &str,
+) -> Result<Vec<String>> {
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        ours,
+        theirs,
+    ];
+    let output = run(repo_root, &args)?;
+    // Exit code 1 is a conflict: the tree first, then one file a line.
+    if output.status.code() != Some(1) {
+        return Ok(Vec::new());
+    }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let files = listed.lines().skip(1).map(str::trim);
+    Ok(files
+        .filter(|f| !f.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// `true` when branch names that differ only in case name the same ref file (`core.ignorecase`,

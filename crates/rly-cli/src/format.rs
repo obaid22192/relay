@@ -355,6 +355,22 @@ pub fn format_gate_run(outcome: &GateRunOutcome) -> String {
             format_gate_candidate(&mut s, item);
         }
     }
+    if !outcome.not_run.is_empty() {
+        let _ = writeln!(
+            s,
+            "Not run ({}): the gate itself ended in an error here. This is no verdict; the \
+             states stay queued for the next run.",
+            outcome.not_run.len()
+        );
+        for failure in &outcome.not_run {
+            let what = match (&failure.state_node_id, &failure.workspace_id) {
+                (Some(id), Some(ws)) => format!("{id} ({ws})"),
+                (Some(id), None) => id.clone(),
+                (None, _) => "re-verification for a promote".to_string(),
+            };
+            let _ = writeln!(s, "  - {what}: {}", failure.error);
+        }
+    }
     s.trim_end().to_string()
 }
 
@@ -433,6 +449,15 @@ pub fn format_gate_status(status: &GateStatus) -> String {
     append_status_group(&mut s, "Integrated", &status.integrated_nodes, false);
     append_status_group(&mut s, "Failed", &status.failed_nodes, true);
     append_status_group(&mut s, "Conflict", &status.conflict_nodes, true);
+    if !status.shadow_base_notes.is_empty() {
+        let _ = writeln!(
+            s,
+            "Promoted work that new checkpoints are verified without:"
+        );
+        for note in &status.shadow_base_notes {
+            let _ = writeln!(s, "  - {note}");
+        }
+    }
     s.trim_end().to_string()
 }
 
@@ -765,7 +790,10 @@ pub fn format_team_up(resp: &TeamUpResponse) -> String {
             // rlyd drops `auto` for a confined agy agent, and only rlyd knows if it is confined.
             let agy = matches!(agent.compute.cli.as_str(), "agy" | "antigravity");
             let note = if agy && mode == "auto" {
-                format!(" (ignored unless rlyd runs with {AGY_CONFINE_ENV}=off)")
+                format!(
+                    " (ignored unless relay.toml has `[agents.agy] confine = false` or rlyd \
+                     runs with {AGY_CONFINE_ENV}=off)"
+                )
             } else {
                 String::new()
             };
@@ -1194,7 +1222,8 @@ mod tests {
         assert!(format_team_up(&auto).ends_with("permission mode: auto"));
         auto.agents[1].compute.cli = "agy".to_string();
         assert!(format_team_up(&auto).ends_with(
-            "permission mode: auto (ignored unless rlyd runs with RLY_AGY_CONFINE=off)"
+            "permission mode: auto (ignored unless relay.toml has `[agents.agy] confine = false` \
+             or rlyd runs with RLY_AGY_CONFINE=off)"
         ));
     }
 
@@ -1296,6 +1325,7 @@ mod tests {
                 },
             ],
             shadow_main_tree_sha: "9999aaaa0000bbbb".to_string(),
+            not_run: Vec::new(),
         };
 
         let text = format_gate_run(&outcome);
@@ -1306,6 +1336,27 @@ mod tests {
         assert!(text.contains("[CONFLICT] 01JCONF0000000000000000002"));
         assert!(text.contains("src/lib.rs: content conflict"));
         assert!(text.contains("[VERIFIED_INTEGRATED] 01JGOOD0000000000000000003"));
+        assert!(!text.contains("Not run"));
+
+        // What the run could not judge is said, apart from the verdicts (6.22).
+        let failure = |id: Option<&str>, error: &str| rly_core::GateRunFailure {
+            state_node_id: id.map(str::to_string),
+            workspace_id: id.map(|_| "ws-stuck".to_string()),
+            error: error.to_string(),
+        };
+        let outcome = GateRunOutcome {
+            not_run: vec![
+                failure(Some("01JSTUCK000000000000000004"), "git merge-tree failed"),
+                failure(None, "shadow workspace is locked"),
+            ],
+            ..outcome
+        };
+        let text = format_gate_run(&outcome);
+        assert!(text.contains("processed=3, integrated=1, failed=1, conflict=1"));
+        assert!(text.contains("Not run (2): the gate itself ended in an error here."));
+        assert!(text.contains("This is no verdict"));
+        assert!(text.contains("  - 01JSTUCK000000000000000004 (ws-stuck): git merge-tree failed"));
+        assert!(text.contains("  - re-verification for a promote: shadow workspace is locked"));
     }
 
     #[test]
@@ -1358,6 +1409,7 @@ mod tests {
             failed_nodes: Vec::new(),
             conflict_nodes: Vec::new(),
             run_error: None,
+            shadow_base_notes: Vec::new(),
         };
         let text = format_gate_status(&status);
         assert!(text.contains("Shadow main:      aaaabbbbccccdddd"));
@@ -1366,6 +1418,16 @@ mod tests {
         assert!(text.contains("Failed (0):"));
         assert!(text.contains("Conflict (0):"));
         assert!(!text.contains("No verdict"));
+        assert!(!text.contains("Promoted work"));
+
+        // 2.7, 2.9: what the shadow base leaves out is said.
+        let status = GateStatus {
+            shadow_base_notes: vec!["Branch `release` is gone.".to_string()],
+            ..status
+        };
+        let text = format_gate_status(&status);
+        let said = "Promoted work that new checkpoints are verified without:\n  - Branch `release` is gone.";
+        assert!(text.ends_with(said), "{text}");
     }
 
     #[test]
@@ -1381,6 +1443,7 @@ mod tests {
             integrated_nodes: Vec::new(),
             failed_nodes: Vec::new(),
             conflict_nodes: Vec::new(),
+            shadow_base_notes: Vec::new(),
             run_error: Some(GateRunError {
                 error: "Git error: first\nRelay: this command ran confined. Set `[verification] \
                         sandbox = \"off\"` in relay.toml.\n"

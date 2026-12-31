@@ -27,6 +27,8 @@ mod wave5_tests;
 mod wave6_tests;
 #[cfg(test)]
 mod wave7_tests;
+#[cfg(test)]
+mod wave8_tests;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -175,6 +177,11 @@ pub(crate) async fn start_daemon_with_git(
 ) -> Result<DaemonHandle> {
     // First of all: a daemon that cannot work must not leave anything behind.
     check_git()?;
+
+    // Next: nor may it take over the files of a daemon that runs.
+    if let Some(other) = lock::other_daemon(&config.repo_root)? {
+        return Err(lock::other_daemon_error(&other));
+    }
 
     let operator_dir = match &config.operator_dir {
         Some(dir) => dir.clone(),

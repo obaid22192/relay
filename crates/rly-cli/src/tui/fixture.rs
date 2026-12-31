@@ -91,6 +91,7 @@ pub fn empty_snapshot() -> DashboardSnapshot {
                 failed_nodes: Vec::new(),
                 conflict_nodes: Vec::new(),
                 run_error: None,
+                shadow_base_notes: Vec::new(),
             },
         },
         workspaces: Vec::new(),

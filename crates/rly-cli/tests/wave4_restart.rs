@@ -654,6 +654,22 @@ async fn restart_continues_self_heal_attempts_and_persists_exhausted_and_healed_
             "healed workspace must leave no `{namespace}` row: {rows:?}"
         );
     }
+    // Daemon #3 hands worker-b off after its third rejection, and that handoff makes a state of
+    // its own at about the moment of checkpoint 4 (seen on Linux). It may not take checkpoint 4
+    // out of the history of the workspace (`KNOWN-LIMITS.md` 7.5).
+    let head = store.get_workspace(&ws_b).expect("get workspace");
+    let mut next = head.expect("the workspace").head_state_id;
+    let mut history = Vec::new();
+    while let Some(id) = next {
+        let node = store.get_state_node(&id).expect("get state");
+        next = node.expect("a state").parents.first().cloned();
+        history.push(id);
+    }
+    assert!(
+        history.contains(&ckpt4.node.id),
+        "checkpoint 4 (`{}`) is not in {history:?}",
+        ckpt4.node.id
+    );
     drop(store);
     let daemon4 = RealDaemonProcess::start(&repo.root).await;
     let after_heal: SelfHealResponse = client

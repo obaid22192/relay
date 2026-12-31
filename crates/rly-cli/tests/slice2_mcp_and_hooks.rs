@@ -185,11 +185,39 @@ async fn mcp_stdio_tools_and_hook_pre_edit() {
         }),
     );
     let post_resp = read_mcp_response(&mut reader, 3);
+    // A Worker's pin waits for the operator (`KNOWN-LIMITS.md` 6.11 c): the tool says so, and
+    // the message is pinned when the operator approves.
+    let held = serde_json::to_string(&post_resp).unwrap();
     assert!(
-        post_resp.get("error").is_none()
-            && post_resp["result"].get("isError").and_then(|v| v.as_bool()) != Some(true),
-        "rly_bus_post failed: {post_resp}"
+        post_resp["result"].get("isError").and_then(|v| v.as_bool()) == Some(true)
+            && held.contains("approval_required"),
+        "a Worker's pin must wait for the operator: {post_resp}"
     );
+    let http = reqwest::Client::new();
+    let pending: Vec<rly_core::PendingApproval> = http
+        .get(format!("{}{}", lock.base_url(), rly_core::ROUTE_APPROVALS))
+        .bearer_auth(&operator.token)
+        .send()
+        .await
+        .expect("GET approvals")
+        .json()
+        .await
+        .expect("approvals");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let resolve = format!(
+        "{}{}/{}/resolve",
+        lock.base_url(),
+        rly_core::ROUTE_APPROVALS,
+        pending[0].id
+    );
+    let approved = http
+        .post(resolve)
+        .bearer_auth(&operator.token)
+        .json(&json!({ "approve": true }))
+        .send()
+        .await
+        .expect("resolve");
+    assert!(approved.status().is_success(), "{:?}", approved.status());
 
     // 5. tools/call -> rly_bus_read (#team-decisions)
     send_mcp_line(

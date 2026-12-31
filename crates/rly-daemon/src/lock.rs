@@ -39,8 +39,8 @@ pub fn is_daemon_pid_alive(pid: u32) -> bool {
 /// Atomically write `.relay/daemon.json` with user-only permissions.
 ///
 /// On Unix, the temporary file is created with mode `0600` prior to atomic rename.
-/// On Windows, the file is written to a sibling temporary file, moved into place, and
-/// best-effort restricted to the current user without requiring Administrator privileges.
+/// On Windows, the file is written to a sibling temporary file that is left to the current user
+/// alone while it is still empty (best effort: the token in it only reads), then moved into place.
 pub fn write_lock_file(repo_root: &Path, info: &DaemonLockInfo) -> Result<PathBuf> {
     let dir = relay_dir(repo_root);
     fs::create_dir_all(&dir)?;
@@ -75,7 +75,6 @@ pub fn write_lock_file(repo_root: &Path, info: &DaemonLockInfo) -> Result<PathBu
             let _ = fs::remove_file(&tmp_path);
             return Err(RlyError::Io(err));
         }
-        best_effort_windows_owner_only(&final_path);
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -107,6 +106,10 @@ fn write_temp_file_restricted(tmp_path: &Path, payload: &[u8]) -> Result<()> {
             .write(true)
             .create_new(true)
             .open(tmp_path)?;
+        // The repository can be on a volume without access lists; the daemon still starts there.
+        if let Err(error) = rly_core::restrict_to_owner(tmp_path) {
+            warn!(path = %tmp_path.display(), %error, "cannot restrict daemon.json to the user");
+        }
         file.write_all(payload)?;
         file.sync_all()?;
         Ok(())
@@ -152,8 +155,9 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         builder.mode(0o700);
     }
     builder.create(dir)?;
+    // Whatever the folder above passes on, and whatever the account gives a new folder.
     #[cfg(windows)]
-    windows_owner_only(dir, "(OI)(CI)F");
+    rly_core::restrict_to_owner(dir)?;
     Ok(())
 }
 
@@ -180,7 +184,8 @@ pub fn create_operator_lock(dir: &Path, info: &mut DaemonLockInfo) -> Result<Pat
     }
 }
 
-/// Create `path`, readable by the user only before it has any content.
+/// Create `path`, readable by the user only before it has any content. A file that cannot be
+/// restricted is not written: it would hold the operator token.
 fn create_restricted(path: &Path, payload: &[u8]) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -191,8 +196,12 @@ fn create_restricted(path: &Path, payload: &[u8]) -> std::io::Result<()> {
     }
     let mut file = options.open(path)?;
     #[cfg(windows)]
-    best_effort_windows_owner_only(path);
-    let written = file.write_all(payload).and_then(|()| file.sync_all());
+    let restricted = rly_core::restrict_to_owner(path);
+    #[cfg(not(windows))]
+    let restricted = Ok(());
+    let written = restricted
+        .and_then(|()| file.write_all(payload))
+        .and_then(|()| file.sync_all());
     if written.is_err() {
         drop(file);
         let _ = fs::remove_file(path);
@@ -229,33 +238,6 @@ fn operator_lock_pid(file_name: &str) -> Option<u32> {
     let (pid, started_at_ms) = ids.split_once('-')?;
     started_at_ms.parse::<u64>().ok()?;
     pid.parse().ok()
-}
-
-#[cfg(windows)]
-fn best_effort_windows_owner_only(path: &Path) {
-    windows_owner_only(path, "(R,W)");
-}
-
-/// Leave `path` with nothing but `rights` for the current user.
-#[cfg(windows)]
-fn windows_owner_only(path: &Path, rights: &str) {
-    // Best-effort owner-only ACL using built-in `icacls` without requiring Admin.
-    // Never fail daemon startup if `USERNAME` or `icacls` is unavailable in a sandbox.
-    let Ok(username) = std::env::var("USERNAME") else {
-        return;
-    };
-    if username.trim().is_empty() {
-        return;
-    }
-    let grant_arg = format!("{username}:{rights}");
-    let _ = std::process::Command::new("icacls")
-        .arg(path)
-        .arg("/inheritance:r")
-        .arg("/grant:r")
-        .arg(grant_arg)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
 }
 
 /// Remove `.relay/daemon.json` if it exists.
@@ -316,6 +298,37 @@ pub fn read_live_daemon_lock(repo_root: &Path) -> Result<Option<DaemonLockInfo>>
     }
 }
 
+/// The daemon that serves `repo_root` already, if there is one: `.relay/daemon.json` names a
+/// process that is alive and a port that somebody listens on. A second `rlyd` would write its
+/// own `daemon.json` over that one, and the two would share the store, the gate and the agents'
+/// workspaces without knowing of each other (`KNOWN-LIMITS.md` 6.18).
+///
+/// The port is asked too because a process id comes back: after a crash, the id in the file can
+/// belong to any program. `rlyd` has its port before it writes the file, so one that is still
+/// starting is seen.
+pub fn other_daemon(repo_root: &Path) -> Result<Option<DaemonLockInfo>> {
+    let Some(info) = read_live_daemon_lock(repo_root)? else {
+        return Ok(None);
+    };
+    let Ok(ip) = info.host.parse::<std::net::IpAddr>() else {
+        return Ok(None);
+    };
+    let addr = std::net::SocketAddr::new(ip, info.port);
+    let listens =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).is_ok();
+    Ok(listens.then_some(info))
+}
+
+/// Why a second `rlyd` does not start, for the user.
+pub fn other_daemon_error(info: &DaemonLockInfo) -> RlyError {
+    RlyError::Daemon(format!(
+        "rlyd already runs for this repository (pid {}, port {}), and two would share one \
+         store without knowing of each other. Nothing was started. Next: use the one that \
+         runs (`rly daemon status`), or stop it first (`rly daemon stop`)",
+        info.pid, info.port
+    ))
+}
+
 /// Inspect `.relay/daemon.json` and remove it if it belongs to a dead PID or is unreadable JSON.
 ///
 /// Returns `Ok(true)` if a stale lockfile was reaped, or `Ok(false)` if no lockfile existed
@@ -345,5 +358,110 @@ pub fn reap_stale_lock(repo_root: &Path) -> Result<bool> {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(RlyError::Io(err)),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod access_tests {
+    use super::*;
+
+    /// The entries of the access list of `path`, as `icacls` prints them, in lower case.
+    fn entries(path: &Path) -> Vec<String> {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .expect("icacls");
+        let listed = String::from_utf8_lossy(&output.stdout).to_lowercase();
+        listed
+            .lines()
+            .take_while(|line| !line.trim().is_empty())
+            .filter_map(|line| line.rfind(' ').map(|at| line[at + 1..].to_string()))
+            .filter(|entry| entry.contains(":("))
+            .collect()
+    }
+
+    /// A folder that passes nothing on, like the one a CI runner's files start in: what is made
+    /// in it gets the account's default list, entries of its own that are not inherited.
+    fn folder_that_passes_nothing_on(parent: &Path, name: &str) -> PathBuf {
+        let folder = parent.join(name);
+        fs::create_dir_all(&folder).expect("folder");
+        let user = std::env::var("USERNAME").expect("USERNAME");
+        let done = std::process::Command::new("icacls")
+            .arg(&folder)
+            .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
+            .output()
+            .expect("icacls");
+        assert!(done.status.success(), "{done:?}");
+        let probe = folder.join("probe");
+        fs::write(&probe, "").expect("probe");
+        let started_with = entries(&probe);
+        assert!(
+            started_with.len() > 1 && started_with.iter().all(|e| !e.contains("(i)")),
+            "the test needs a file that starts with entries of its own: {started_with:?}"
+        );
+        fs::remove_file(&probe).expect("remove probe");
+        folder
+    }
+
+    fn assert_user_alone(path: &Path, rights: &str) {
+        let user = std::env::var("USERNAME").expect("USERNAME").to_lowercase();
+        let left = entries(path);
+        assert_eq!(left.len(), 1, "{}: {left:?}", path.display());
+        assert!(
+            left[0].ends_with(&format!("{user}:{rights}")),
+            "{}: {left:?}",
+            path.display()
+        );
+    }
+
+    fn info(repo_root: &Path) -> DaemonLockInfo {
+        DaemonLockInfo {
+            pid: std::process::id(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            token: "token".to_string(),
+            repo_root: repo_root.to_path_buf(),
+            started_at_ms: 1,
+            version: "test".to_string(),
+            operator_lock: None,
+        }
+    }
+
+    #[test]
+    fn daemon_json_keeps_no_entry_it_started_with() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        folder_that_passes_nothing_on(repo.path(), ".relay");
+
+        let path = write_lock_file(repo.path(), &info(repo.path())).expect("write");
+
+        assert_user_alone(&path, "(f)");
+        // Still the daemon's to read and remove.
+        assert!(read_live_daemon_lock(repo.path()).expect("read").is_some());
+        assert!(remove_lock_file(repo.path(), None).expect("remove"));
+    }
+
+    #[test]
+    fn the_operator_file_keeps_no_entry_it_started_with() {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let folder = folder_that_passes_nothing_on(scratch.path(), "operator");
+
+        let path = create_operator_lock(&folder, &mut info(scratch.path())).expect("create");
+
+        assert_user_alone(&path, "(f)");
+        assert!(fs::read_to_string(&path).expect("read").contains("token"));
+        remove_operator_lock(&path).expect("remove");
+    }
+
+    #[test]
+    fn a_new_operator_folder_keeps_no_entry_it_started_with() {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let repo = tempfile::tempdir().expect("tempdir");
+        let parent = folder_that_passes_nothing_on(scratch.path(), "state");
+
+        let folder = prepare_operator_dir(&parent.join("operator"), repo.path()).expect("prepare");
+
+        assert_user_alone(&folder, "(oi)(ci)(f)");
+        let path = create_operator_lock(&folder, &mut info(repo.path())).expect("create");
+        assert_user_alone(&path, "(f)");
     }
 }

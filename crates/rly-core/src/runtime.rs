@@ -115,10 +115,14 @@ impl TokenUsage {
             .saturating_add(self.output_tokens)
     }
 
-    /// Tokens currently occupying the context window: the `context_used` gauge when the CLI
-    /// reported one, otherwise the legacy fallback of summing the billing counters (which
-    /// over-counts multi-call turns and is only kept for CLIs that report nothing better).
-    pub fn context_tokens(&self) -> u64 {
+    /// Tokens in the context window according to this one report: the `context_used` gauge when
+    /// the CLI gave one, otherwise the billing counters summed (which over-counts a turn of
+    /// several calls, and is kept for CLIs that report nothing better).
+    ///
+    /// Only for the usage of one process. On an agent's running total, which outlives a handoff,
+    /// the fallback is everything the agent was ever billed: use `AgentTelemetry.utilization`
+    /// there, which `rlyd` works out per process.
+    pub fn reported_context_tokens(&self) -> u64 {
         if self.context_used > 0 {
             self.context_used
         } else {
@@ -140,12 +144,13 @@ impl TokenUsage {
             .saturating_add(output_tokens)
     }
 
-    /// Context window utilization ratio in `[0.0, +inf)`.
-    pub fn utilization(&self) -> f64 {
+    /// Share of the context window in `[0.0, +inf)` according to this one report. See
+    /// [`TokenUsage::reported_context_tokens`] for where not to use it.
+    pub fn reported_utilization(&self) -> f64 {
         if self.context_window == 0 {
             0.0
         } else {
-            self.context_tokens() as f64 / self.context_window as f64
+            self.reported_context_tokens() as f64 / self.context_window as f64
         }
     }
 
@@ -623,16 +628,16 @@ mod tests {
         }
         assert_eq!(total.billed_tokens(), 62_136);
         assert_eq!(total.context_used, 21_236);
-        assert_eq!(total.context_tokens(), 21_236);
+        assert_eq!(total.reported_context_tokens(), 21_236);
         // A delta without a gauge keeps the previous gauge.
         total.accumulate(&TokenUsage {
             output_tokens: 10,
             context_window: 200_000,
             ..TokenUsage::default()
         });
-        assert_eq!(total.context_tokens(), 21_236);
+        assert_eq!(total.reported_context_tokens(), 21_236);
         assert_eq!(total.context_window, 200_000);
-        assert!((total.utilization() - 0.10618).abs() < 1e-6);
+        assert!((total.reported_utilization() - 0.10618).abs() < 1e-6);
     }
 
     #[test]
@@ -646,9 +651,9 @@ mod tests {
             ..TokenUsage::default()
         };
         assert_eq!(TokenUsage::default().context_window, 0);
-        assert_eq!(TokenUsage::default().utilization(), 0.0);
-        assert_eq!(usage.context_tokens(), 200);
-        assert!((usage.utilization() - 0.001).abs() < 1e-9);
+        assert_eq!(TokenUsage::default().reported_utilization(), 0.0);
+        assert_eq!(usage.reported_context_tokens(), 200);
+        assert!((usage.reported_utilization() - 0.001).abs() < 1e-9);
     }
 
     #[test]

@@ -7,19 +7,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rly_core::{
-    daemon_lock_path, default_workspace_driver, ensure_relay_dirs, ensure_supported_git,
-    find_repo_root, list_team_blueprints, load_config, load_team_blueprint, new_ulid, now_ms,
-    relay_db_path, relay_dir, save_team_blueprint, workspaces_dir, write_default_config,
-    AdapterMode, AgentMessage, AgentRole, AlertsQuery, ApiComputeRequest, ApiHandoffRequest,
-    BusMessagesQuery, BusSendRequest, CheckpointApiRequest, ComputeProfile, ContextPolicy,
-    DaemonLockInfo, EffortLevel, ForkApiRequest, GateRunOutcome, GateStatus, GitCliPlumbing,
-    GitPlumbing, GovernanceMode, HandoffTrigger, HookPreEditRequest, HookPreEditResponse,
-    LeaseReleaseRequest, LeaseTouchRequest, LeasesQuery, PromoteApiRequest, PromoteCompiler,
-    PromoteRequest, PromoteResult, RelayConfig, Result, RewindApiRequest, RlyError, ShadowGate,
-    SpawnAgentRequest, SqliteStateStore, StateNode, StateStore, TeamAgentSpec, TeamBlueprint,
-    TeamMeta, TeamUpRequest, VerificationState, WorkspaceDriver, WorkspaceEnv, WorkspaceRecord,
-    WorkspaceStatus, CHANNEL_TEAM_DECISIONS, DEFAULT_DAEMON_HOST, ENV_AGENT_TOKEN,
-    RELAY_CONFIG_FILE, ROUTE_UI, SHADOW_MAIN_REF,
+    daemon_lock_path, daemon_log_path, default_workspace_driver, ensure_relay_dirs,
+    ensure_supported_git, find_repo_root, list_team_blueprints, load_config, load_team_blueprint,
+    new_ulid, now_ms, relay_db_path, relay_dir, save_team_blueprint, workspaces_dir,
+    write_default_config, AdapterMode, AgentMessage, AgentRole, AlertsQuery, ApiComputeRequest,
+    ApiHandoffRequest, BusMessagesQuery, BusSendRequest, CheckpointApiRequest, ComputeProfile,
+    ContextPolicy, DaemonLockInfo, EffortLevel, ForkApiRequest, GateRunOutcome, GateStatus,
+    GitCliPlumbing, GitPlumbing, GovernanceMode, HandoffTrigger, HookPreEditRequest,
+    HookPreEditResponse, LeaseReleaseRequest, LeaseTouchRequest, LeasesQuery, PromoteApiRequest,
+    PromoteCompiler, PromoteRequest, PromoteResult, RelayConfig, Result, RewindApiRequest,
+    RlyError, ShadowGate, SpawnAgentRequest, SqliteStateStore, StateNode, StateStore,
+    TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest, VerificationState, WorkspaceDriver,
+    WorkspaceEnv, WorkspaceRecord, WorkspaceStatus, CHANNEL_TEAM_DECISIONS, DEFAULT_DAEMON_HOST,
+    ENV_AGENT_TOKEN, RELAY_CONFIG_FILE, ROUTE_UI, SHADOW_MAIN_REF,
 };
 use rly_daemon::DaemonConfig;
 use rly_gate::ShadowGateEngine;
@@ -337,6 +337,16 @@ pub fn init_shadow_main_ref(git: &dyn GitPlumbing, force: bool) -> Result<String
     Ok(head_tree)
 }
 
+/// Where the new workspace `name` goes. Not into the folder of another one, which the store
+/// does not see when the name is one that only the file system knows the folder by.
+fn new_workspace_path(repo_root: &Path, store: &dyn StateStore, name: &str) -> Result<PathBuf> {
+    let path = workspaces_dir(repo_root).join(name);
+    match rly_core::workspace_in_folder(store, &path)? {
+        Some(taken) => Err(RlyError::WorkspaceAlreadyExists(taken.name)),
+        None => Ok(path),
+    }
+}
+
 pub fn ws_create_with(
     repo_root: &Path,
     args: &WsCreateArgs,
@@ -356,7 +366,7 @@ pub fn ws_create_with(
         config.workspace.port_offset_step,
     )?;
     let base_tree_sha = git.head_tree_sha()?;
-    let ws_path = workspaces_dir(repo_root).join(&args.name);
+    let ws_path = new_workspace_path(repo_root, store, &args.name)?;
 
     driver.materialize(repo_root, &ws_path, &base_tree_sha, git, config)?;
 
@@ -465,6 +475,10 @@ pub fn checkpoint_with(
 
     let state_id = new_ulid();
     let git_tree_sha = git.checkpoint_tree(&ws.id, &ws.path, &state_id)?;
+    // `KNOWN-LIMITS.md` 6.14: the checkpoint is verified without these.
+    for left_out in git.checkpoint_left_out(&ws.id) {
+        eprintln!("warning: left out of the checkpoint: {left_out}");
+    }
     let parents: Vec<String> = ws.head_state_id.into_iter().collect();
     let verification = if args.ready {
         VerificationState::Queued
@@ -530,6 +544,12 @@ pub fn rewind_with(
 ) -> Result<RewindOutput> {
     let (ws, node) = rewind_target(args, store)?;
     git.rewind_tree(&ws.id, &ws.path, &node.git_tree_sha)?;
+    // `KNOWN-LIMITS.md` 6.14 (d). The rewind is done either way.
+    let relinked = rly_core::load_config(git.repo_root())
+        .and_then(|config| rly_core::relink_dependencies(git.repo_root(), &ws.path, &config));
+    if let Err(err) = relinked {
+        eprintln!("warning: cannot link dependencies after the rewind: {err}");
+    }
     store.update_workspace_head(&ws.id, Some(&node.id))?;
     Ok(rewind_output(ws, node))
 }
@@ -620,7 +640,7 @@ pub fn fork_with(
         config.workspace.port_offset_base,
         config.workspace.port_offset_step,
     )?;
-    let new_path = workspaces_dir(repo_root).join(&args.new_name);
+    let new_path = new_workspace_path(repo_root, store, &args.new_name)?;
 
     driver.materialize(repo_root, &new_path, &tree_sha, git, config)?;
 
@@ -869,9 +889,18 @@ async fn spawn_background_daemon_and_wait(repo_root: &Path, port: u16) -> Result
 
     // It serves every agent, so it must not pass on the token of the one that started it.
     cmd.env_remove(ENV_AGENT_TOKEN)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null());
+    let log_path = daemon_log_path(repo_root);
+    let log = open_daemon_log(&log_path);
+    for stream in [Command::stdout, Command::stderr] {
+        let to = log.as_ref().and_then(|file| file.try_clone().ok());
+        stream(
+            &mut cmd,
+            to.map_or_else(std::process::Stdio::null, Into::into),
+        );
+    }
+    // The terminal that `rly up` was typed in may close; `rlyd` stops on `SIGHUP`.
+    rly_runtime::detach_from_terminal(&mut cmd);
 
     cmd.spawn()
         .map_err(|e| RlyError::Daemon(format!("failed to launch background `rlyd`: {e}")))?;
@@ -888,10 +917,35 @@ async fn spawn_background_daemon_and_wait(repo_root: &Path, port: u16) -> Result
 
     // It runs, but this process cannot use it: that says more than the time that passed.
     Err(last_error.unwrap_or_else(|| {
+        let see = match log {
+            Some(_) => format!(". Its output is in {}", log_path.display()),
+            None => String::new(),
+        };
         RlyError::Daemon(format!(
-            "timed out waiting for `rlyd` to become healthy on port {port}"
+            "timed out waiting for `rlyd` to become healthy on port {port}{see}"
         ))
     }))
+}
+
+/// A log is not worth more than this; the file before it is kept once, as `rlyd.log.old`.
+const DAEMON_LOG_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The file a background `rlyd` appends its output to, for the user alone. `None` if it cannot
+/// be had: the daemon starts all the same, with its output discarded as before.
+fn open_daemon_log(path: &Path) -> Option<std::fs::File> {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > DAEMON_LOG_MAX_BYTES) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".old");
+        let _ = std::fs::rename(path, old);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()?;
+    // What agents say and do is in it.
+    rly_core::restrict_to_owner(path).ok()?;
+    Some(file)
 }
 
 async fn cmd_daemon(repo_root: &Path, command: DaemonCommand, json: bool) -> Result<String> {
@@ -987,7 +1041,8 @@ const BLUEPRINT_NOTE: &str = "\
 # [[agents]] table (values: accept-edits, auto, plan):
 # permission_mode = \"accept-edits\"
 # An `agy` agent can edit files without it, but only in its workspace. `auto` is ignored for `agy`
-# unless rlyd was started with RLY_AGY_CONFINE=off.
+# unless relay.toml has `confine = false` under [agents.agy], or rlyd was started with
+# RLY_AGY_CONFINE=off.
 ";
 
 pub fn team_create_local(repo_root: &Path, args: &TeamCreateArgs) -> Result<TeamCreateOutput> {
@@ -1710,7 +1765,10 @@ mod tests {
             match matches.len() {
                 0 => Ok(None),
                 1 => Ok(Some(matches[0].clone())),
-                _ => Err(RlyError::AmbiguousStateNode(id_or_prefix.to_string())),
+                _ => Err(rly_core::ambiguous_state_node(
+                    id_or_prefix,
+                    matches.iter().map(|node| node.id.as_str()),
+                )),
             }
         }
 
@@ -2038,6 +2096,7 @@ mod tests {
                 failed_nodes: Vec::new(),
                 conflict_nodes: Vec::new(),
                 run_error: None,
+                shadow_base_notes: Vec::new(),
             })
         }
 
@@ -2045,6 +2104,7 @@ mod tests {
             Ok(GateRunOutcome {
                 processed: Vec::new(),
                 shadow_main_tree_sha: "headtree0000".to_string(),
+                not_run: Vec::new(),
             })
         }
     }
@@ -2527,6 +2587,58 @@ mod tests {
         let (client, _server) = one_answer("403 Forbidden", refusal).await;
         let err = fork_by_daemon(&taken, &store, &client).await.unwrap_err();
         assert!(matches!(err, RlyError::WorkspaceAlreadyExists(_)), "{err}");
+    }
+
+    /// `KNOWN-LIMITS.md` 6.17: without a daemon, a name that only the file system knows another
+    /// workspace's folder by (a short name on Windows) was laid out over that workspace.
+    #[test]
+    fn a_name_that_means_the_folder_of_another_workspace_is_taken_without_a_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_path_buf();
+        let store = MockStore::default();
+        let git = MockGit::new(repo.clone(), "base000011112222333344445555666677778888");
+        let driver = MockDriver::default();
+        let config = RelayConfig::default();
+        let create = |name: &str| WsCreateArgs {
+            name: name.to_string(),
+            agent: None,
+            cli: None,
+            model: None,
+            effort: None,
+            role: None,
+        };
+        let first = ws_create_with(&repo, &create("worker-1"), &store, &git, &driver, &config);
+        let first = first.unwrap();
+        std::fs::create_dir_all(&first.path).unwrap();
+        // Another name for the same folder, as a short name is on Windows.
+        let alias = first.path.with_file_name("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&first.path, &alias).unwrap();
+        #[cfg(windows)]
+        junction::create(&first.path, &alias).unwrap();
+
+        let made = ws_create_with(&repo, &create("alias"), &store, &git, &driver, &config);
+        assert!(
+            matches!(&made, Err(RlyError::WorkspaceAlreadyExists(name)) if name == "worker-1"),
+            "{made:?}"
+        );
+        let fork = ForkArgs {
+            ws: "worker-1".to_string(),
+            new_name: "alias".to_string(),
+            agent: None,
+            cli: None,
+            model: None,
+            effort: None,
+            role: None,
+        };
+        let forked = fork_with(&repo, &fork, &store, &git, &driver, &config);
+        assert!(
+            matches!(&forked, Err(RlyError::WorkspaceAlreadyExists(name)) if name == "worker-1"),
+            "{forked:?}"
+        );
+        // Nothing was laid out in the folder, and the store has the one workspace.
+        assert_eq!(driver.materialized.lock().unwrap().len(), 1);
+        assert_eq!(store.list_workspaces().unwrap(), [first]);
     }
 
     #[test]

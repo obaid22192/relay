@@ -2,8 +2,6 @@ mod agy;
 mod claude;
 mod decoder;
 mod ephemeral;
-#[cfg(windows)]
-mod owner_only;
 mod parse;
 mod permission;
 mod pty;
@@ -14,6 +12,7 @@ use rly_core::{AgentAdapter, SpawnConfig, ENV_AGENT_TOKEN};
 
 pub(crate) use agy::{agy_system_prompt, fold_system_prompt};
 
+pub(crate) use agy::with_repository_settings;
 pub use agy::{confinement_of, AntigravityAdapter, AGY_CONFINE_ENV};
 pub use claude::ClaudeAdapter;
 pub(crate) use decoder::StreamDecoder;

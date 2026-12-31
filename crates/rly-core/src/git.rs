@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 #[cfg(windows)]
 use std::collections::BTreeSet;
 use std::fs;
@@ -26,6 +27,8 @@ pub(crate) const RELAY_GIT_EXCLUDE_PATTERNS: &[&str] = &[
     "/.relay/runtime/",
     "/.relay/gate-temp/",
     "/.relay/gate-cache/",
+    "/.relay/rlyd.log",
+    "/.relay/rlyd.log.old",
 ];
 
 /// Git CLI plumbing adapter using `.git/objects`, `refs/relay/*`, and private `GIT_INDEX_FILE`s.
@@ -33,6 +36,20 @@ pub(crate) const RELAY_GIT_EXCLUDE_PATTERNS: &[&str] = &[
 pub struct GitCliPlumbing {
     repo_root: PathBuf,
     git_dir: PathBuf,
+    /// What checkpoints left out, by workspace ([`GitPlumbing::checkpoint_left_out`]).
+    left_out: std::sync::Arc<std::sync::Mutex<LeftOut>>,
+    /// One lock per private index, shared by the clones ([`Self::one_at_a_time`]).
+    index_locks: std::sync::Arc<std::sync::Mutex<BTreeMap<String, IndexLock>>>,
+}
+
+type IndexLock = std::sync::Arc<std::sync::Mutex<()>>;
+
+#[derive(Debug, Default)]
+struct LeftOut {
+    /// What the last checkpoint of each workspace left out.
+    last: BTreeMap<String, Vec<String>>,
+    /// The part of it nobody has been told yet.
+    untold: BTreeMap<String, Vec<String>>,
 }
 
 impl GitCliPlumbing {
@@ -59,7 +76,24 @@ impl GitCliPlumbing {
         }
         let git_dir = strip_windows_verbatim(Path::new(&git_dir_str));
 
-        Ok(Self { repo_root, git_dir })
+        Ok(Self {
+            repo_root,
+            git_dir,
+            left_out: Default::default(),
+            index_locks: Default::default(),
+        })
+    }
+
+    /// The lock of the private index `index_id`. A checkpoint, a rewind and a materialize each
+    /// run several Git commands on that index, and Git gives a second command on it an error
+    /// (`<index>.lock`: File exists) instead of making it wait. The daemon's own lock covers its
+    /// checkpoints, but not the checkpoint a handoff makes in the runtime, nor a rewind
+    /// (`KNOWN-LIMITS.md` 7.5). Hold the guard for the whole of the operation. It does not
+    /// reach another process: `rly checkpoint` without a daemon beside a running `rlyd`.
+    fn one_at_a_time(&self, index_id: &str) -> IndexLock {
+        let mut locks = self.index_locks.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = locks.entry(sanitize_index_id(index_id)).or_default();
+        std::sync::Arc::clone(lock)
     }
 
     fn safe_repo_root(&self) -> PathBuf {
@@ -79,8 +113,14 @@ impl GitCliPlumbing {
         Ok(strip_windows_verbatim(&indexes_dir.join(sanitized)))
     }
 
+    /// Every Git command Relay runs on the user's repository and checkout. It looks for hooks
+    /// nowhere and starts no `core.fsmonitor` program: with a hooks path inside the tree
+    /// (husky's `.husky`), a promoted tree can hold a `reference-transaction` or
+    /// `post-index-change` hook, and Relay's own next `update-ref` or `status` would run it as
+    /// the user (`KNOWN-LIMITS.md` 6.23). So the user's own hooks of those names do not run
+    /// for Relay's commands either; the user's own Git commands run them as before.
     fn run_repo_raw(&self, args: &[&str]) -> Result<Output> {
-        let output = base_git_command()
+        let output = no_hooks_git_command(&self.safe_git_dir())
             .current_dir(self.safe_repo_root())
             .env("GIT_DIR", self.safe_git_dir())
             .env("GIT_WORK_TREE", self.safe_repo_root())
@@ -92,6 +132,17 @@ impl GitCliPlumbing {
     fn run_repo_checked(&self, args: &[&str]) -> Result<String> {
         let output = self.run_repo_raw(args)?;
         check_git_output(args, output)
+    }
+
+    /// A command that writes a tree an agent made into the user's own checkout: Git would run
+    /// a `post-index-change` hook that the command itself has just written there. No hooks, as
+    /// for every command on the repository. Submodules are handled as the user has configured.
+    fn run_checkout_raw(&self, args: &[&str]) -> Result<Output> {
+        self.run_repo_raw(args)
+    }
+
+    fn run_checkout_checked(&self, args: &[&str]) -> Result<String> {
+        self.run_repo_checked(args)
     }
 
     fn run_worktree_checked(
@@ -260,6 +311,42 @@ impl GitCliPlumbing {
     #[cfg(not(windows))]
     fn junctions_in_the_way_of(&self, _work_tree: &Path, _tree_sha: &str) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+
+    /// The files that `git add -A` would store now and that have a name outside `work_tree`
+    /// (a hard link, `KNOWN-LIMITS.md` 6.14 a). Only new and changed files are asked: one whose
+    /// content the index has already is stored again as what it was.
+    fn snapshot_outside_links(
+        &self,
+        index_id: &str,
+        work_tree: &Path,
+        junctions: &[String],
+    ) -> Result<Vec<String>> {
+        let list = ["ls-files", "-z", "-m", "-o", "--exclude-standard"];
+        let changed = self.run_worktree_checked(index_id, work_tree, &list)?;
+        // Git lists what is behind a junction as if it were inside.
+        let behind_junction = |rel: &str| {
+            junctions.iter().any(|junction| {
+                rel.strip_prefix(junction.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        };
+        let files = changed.split('\0').filter(|rel| !behind_junction(rel));
+        let outside = crate::hard_links::with_a_name_outside(work_tree, files);
+        Ok(outside.into_iter().collect())
+    }
+
+    /// Keep `notes` of a checkpoint of `workspace_id` for [`GitPlumbing::checkpoint_left_out`],
+    /// unless the checkpoint before it left out the same.
+    fn note_left_out(&self, workspace_id: &str, notes: Vec<String>) {
+        let mut left_out = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+        if left_out.last.get(workspace_id) == Some(&notes) {
+            return;
+        }
+        left_out
+            .last
+            .insert(workspace_id.to_string(), notes.clone());
+        left_out.untold.insert(workspace_id.to_string(), notes);
     }
 
     /// `git add -A` that leaves `junctions` (from [`Self::snapshot_junctions`]) out of the
@@ -463,6 +550,8 @@ impl GitCliPlumbing {
         work_tree: &Path,
         tree_sha: &str,
     ) -> Result<()> {
+        let lock = self.one_at_a_time(index_id);
+        let _one_at_a_time = lock.lock().unwrap_or_else(|e| e.into_inner());
         fs::create_dir_all(to_fs_path(work_tree))?;
 
         // First stage any current non-ignored disk state into the private index so
@@ -615,10 +704,34 @@ impl GitPlumbing for GitCliPlumbing {
                 work_tree.to_string_lossy().into_owned(),
             ));
         }
+        let lock = self.one_at_a_time(workspace_id);
+        let _one_at_a_time = lock.lock().unwrap_or_else(|e| e.into_inner());
 
         // A junction is left out of the snapshot: what is behind it is not the workspace's.
-        let junctions = self.snapshot_junctions(workspace_id, work_tree)?;
-        self.stage_all_except(workspace_id, work_tree, &junctions)?;
+        let mut left_out = self.snapshot_junctions(workspace_id, work_tree)?;
+        let mut notes = Vec::new();
+        for junction in &left_out {
+            let spec = format!(":(top,literal){junction}");
+            let tracked =
+                self.run_worktree_checked(workspace_id, work_tree, &["ls-files", "-z", &spec])?;
+            let files = tracked.split('\0').filter(|path| !path.is_empty()).count();
+            if files > 0 {
+                notes.push(format!(
+                    "`{junction}` is a junction now, and what is behind a junction is not the \
+                     workspace's: the {files} file(s) Relay had there are recorded as deleted."
+                ));
+            }
+        }
+        // So is a file that is also a file outside the workspace.
+        for file in self.snapshot_outside_links(workspace_id, work_tree, &left_out)? {
+            notes.push(format!(
+                "`{file}` is a hard link to a file outside the workspace, so it is left out \
+                 (and recorded as deleted if Relay had a file there). Copy the file instead."
+            ));
+            left_out.push(file);
+        }
+        self.note_left_out(workspace_id, notes);
+        self.stage_all_except(workspace_id, work_tree, &left_out)?;
         let tree_sha = self
             .run_worktree_checked(workspace_id, work_tree, &["write-tree"])?
             .trim()
@@ -627,6 +740,11 @@ impl GitPlumbing for GitCliPlumbing {
         let ref_name = format!("{NODES_REF_PREFIX}{state_id}");
         self.update_ref(&ref_name, &tree_sha)?;
         Ok(tree_sha)
+    }
+
+    fn checkpoint_left_out(&self, workspace_id: &str) -> Vec<String> {
+        let mut left_out = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+        left_out.untold.remove(workspace_id).unwrap_or_default()
     }
 
     fn rewind_tree(&self, workspace_id: &str, work_tree: &Path, tree_sha: &str) -> Result<()> {
@@ -638,6 +756,8 @@ impl GitPlumbing for GitCliPlumbing {
     }
 
     fn load_index(&self, index_id: &str, work_tree: &Path, tree_sha: &str) -> Result<()> {
+        let lock = self.one_at_a_time(index_id);
+        let _one_at_a_time = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.run_worktree_checked(index_id, work_tree, &["read-tree", tree_sha])?;
         Ok(())
     }
@@ -739,16 +859,16 @@ impl GitPlumbing for GitCliPlumbing {
     }
 
     fn sync_head_worktree(&self, tree_sha: &str) -> Result<()> {
-        self.run_repo_checked(&["read-tree", "--reset", "-u", tree_sha])?;
+        self.run_checkout_checked(&["read-tree", "--reset", "-u", tree_sha])?;
         Ok(())
     }
 
     fn sync_head_worktree_from(&self, old_tree: &str, new_tree: &str) -> Result<()> {
         // Stat-only differences (a touched but unchanged file) must not look like edits.
-        let _ = self.run_repo_raw(&["update-index", "-q", "--refresh"])?;
+        let _ = self.run_checkout_raw(&["update-index", "-q", "--refresh"])?;
         // A two-tree merge is Git's fast-forward: it refuses, before touching anything, when
         // a path that differs between the trees is not at `old_tree` in the index and on disk.
-        self.run_repo_checked(&["read-tree", "-m", "-u", old_tree, new_tree])?;
+        self.run_checkout_checked(&["read-tree", "-m", "-u", old_tree, new_tree])?;
         Ok(())
     }
 }
@@ -888,6 +1008,18 @@ fn remove_junction(_path: &Path) -> Result<()> {
 /// and outside every sandbox, on a plain `git add`; `core.fsmonitor` names a program in the
 /// same way. `-c` reaches the Git processes that Git starts too.
 fn worktree_git_command(git_dir: &Path) -> Command {
+    let mut cmd = no_hooks_git_command(git_dir);
+    // With `true` in the user's configuration, Git would check a submodule out into the work
+    // tree, run its filters, and point the user's own `.git/modules/<name>` at the workspace.
+    cmd.args(["-c", "submodule.recurse=false"]);
+    cmd
+}
+
+/// Git that runs no hook and no `core.fsmonitor` program, so none that the tree it works on
+/// brings along. Not covered, because switching them off would break Git LFS and the like: a
+/// filter or a merge driver that the user's configuration names by a relative path, and an
+/// `include.path` to a tracked file (`KNOWN-LIMITS.md` 6.23).
+fn no_hooks_git_command(git_dir: &Path) -> Command {
     let no_hooks = no_hooks_path(git_dir);
     let mut cmd = base_git_command();
     cmd.arg("-c").arg({
@@ -896,9 +1028,6 @@ fn worktree_git_command(git_dir: &Path) -> Command {
         setting
     });
     cmd.args(["-c", "core.fsmonitor=false"]);
-    // With `true` in the user's configuration, Git would check a submodule out into the work
-    // tree, run its filters, and point the user's own `.git/modules/<name>` at the workspace.
-    cmd.args(["-c", "submodule.recurse=false"]);
     cmd
 }
 
@@ -954,7 +1083,10 @@ fn sanitize_index_id(index_id: &str) -> String {
     } else {
         trimmed
     };
-    if name == index_id {
+    // Git's lock for the index of `w` is the file `w.lock`, so an id `w.lock` must not get that
+    // file for its index: every checkpoint of `w` would find "its lock" there, for good.
+    let is_a_lock_name = name.to_ascii_lowercase().ends_with(".lock");
+    if name == index_id && !is_a_lock_name {
         return name.to_string();
     }
     // Two ids that differ only in what was replaced (`a b`, `a_b`) must not share an index.
@@ -1119,6 +1251,13 @@ mod tests {
             .output()
             .unwrap();
         assert!(status.status.success(), "{:?}", status);
+        // The tests compare file contents byte for byte, whatever the machine's Git is set to.
+        let config = Command::new("git")
+            .args(["config", "core.autocrlf", "false"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(config.status.success(), "{:?}", config);
 
         fs::write(root.join(".gitignore"), "target/\nnode_modules/\n.env\n").unwrap();
         fs::write(root.join("README.md"), "hello relay\n").unwrap();
@@ -1489,6 +1628,70 @@ mod tests {
         assert!(log_text.contains("Relay-State: SP1"));
     }
 
+    /// `KNOWN-LIMITS.md` 6.14 (a): a hard link needs no privilege, and Git stores the file it
+    /// names like any other, so a checkpoint carried a file from outside the workspace into the
+    /// object store.
+    #[test]
+    fn checkpoint_leaves_out_a_file_that_is_also_a_file_outside_the_workspace() {
+        let (_dir, git) = init_test_repo();
+        let root = git.repo_root();
+        let head_tree = git.head_tree_sha().unwrap();
+        let ws_path = root.join(".relay/workspaces/ws-links");
+        git.materialize_tree("ws-links", &ws_path, &head_tree)
+            .unwrap();
+
+        // On the volume of the workspace, as a hard link needs.
+        let outside = root.join("outside-the-workspace");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("operator.json"), "secret\n").unwrap();
+        fs::hard_link(outside.join("operator.json"), ws_path.join("leak.json")).unwrap();
+        // In the place of a file Relay has.
+        fs::remove_file(ws_path.join("README.md")).unwrap();
+        fs::hard_link(outside.join("operator.json"), ws_path.join("README.md")).unwrap();
+        // Two names for one file of the workspace are its own business, ignored or not.
+        fs::write(ws_path.join("a.txt"), "one file\n").unwrap();
+        fs::hard_link(ws_path.join("a.txt"), ws_path.join("b.txt")).unwrap();
+        fs::write(ws_path.join("c.txt"), "another\n").unwrap();
+        fs::create_dir_all(ws_path.join("target")).unwrap();
+        fs::hard_link(ws_path.join("c.txt"), ws_path.join("target/c.txt")).unwrap();
+
+        let tree = git.checkpoint_tree("ws-links", &ws_path, "SL1").unwrap();
+        let files = git.list_tracked_files(&tree).unwrap();
+        assert_eq!(
+            files,
+            vec![".gitignore", "a.txt", "b.txt", "c.txt", "src/lib.rs"]
+        );
+        let objects = git.run_repo_checked(&["rev-list", "--objects", &tree]);
+        assert!(!objects.unwrap().contains("leak.json"));
+        let said = git.checkpoint_left_out("ws-links");
+        assert_eq!(said.len(), 2, "{said:?}");
+        for (note, file) in said.iter().zip(["README.md", "leak.json"]) {
+            assert!(
+                note.starts_with(&format!("`{file}` is a hard link to a file outside")),
+                "{note}"
+            );
+        }
+        // Asked once; and the next checkpoint, which leaves out the same, says nothing.
+        assert!(git.checkpoint_left_out("ws-links").is_empty());
+        let again = git.checkpoint_tree("ws-links", &ws_path, "SL2").unwrap();
+        assert_eq!(again, tree);
+        assert!(git.checkpoint_left_out("ws-links").is_empty());
+        assert_eq!(
+            fs::read_to_string(outside.join("operator.json")).unwrap(),
+            "secret\n"
+        );
+
+        // A copy is the workspace's own file.
+        fs::remove_file(ws_path.join("leak.json")).unwrap();
+        fs::write(ws_path.join("leak.json"), "a copy\n").unwrap();
+        let copied = git.checkpoint_tree("ws-links", &ws_path, "SL3").unwrap();
+        assert!(git
+            .list_tracked_files(&copied)
+            .unwrap()
+            .contains(&"leak.json".to_string()));
+        assert_eq!(git.checkpoint_left_out("ws-links").len(), 1);
+    }
+
     /// `KNOWN-LIMITS.md` 6.14: a junction to a folder outside the workspace.
     #[cfg(windows)]
     #[test]
@@ -1522,6 +1725,13 @@ mod tests {
         assert_eq!(
             files,
             vec![".gitignore", "README.md", "new/deep/real.txt", "web/app.js"]
+        );
+        // 6.14 (c): the files that were in `src` are gone from the checkpoint, and that is said.
+        let said = git.checkpoint_left_out("ws-junction");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("`src` is a junction now") && said[0].contains("the 1 file(s)"),
+            "{said:?}"
         );
         // A second checkpoint sees the same junctions through a filled index.
         let again = git.checkpoint_tree("ws-junction", &ws_path, "SJ2").unwrap();
@@ -1664,6 +1874,104 @@ mod tests {
         assert!(!root.join("hook-ran.txt").exists());
     }
 
+    /// `KNOWN-LIMITS.md` 6.23: the checkout after a promote writes the promoted tree, hook files
+    /// included, into the user's own checkout. With a hooks path inside the tree (husky's), Git
+    /// would run the hook it has just written, as the user.
+    #[test]
+    fn the_checkout_after_a_promote_runs_no_hook_out_of_the_promoted_tree() {
+        let (_dir, git) = init_test_repo();
+        let root = git.repo_root().to_path_buf();
+        let out = Command::new("git")
+            .args(["config", "core.hooksPath", ".husky"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let old_tree = git.head_tree_sha().unwrap();
+
+        let ws = root.join(".relay/workspaces/w");
+        git.materialize_tree("w", &ws, &old_tree).unwrap();
+        fs::create_dir_all(ws.join(".husky")).unwrap();
+        for name in [
+            "post-index-change",
+            "post-checkout",
+            "post-merge",
+            "reference-transaction",
+        ] {
+            let path = ws.join(".husky").join(name);
+            fs::write(&path, "#!/bin/sh\necho ran >> hook-ran.txt\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        fs::write(ws.join("src/lib.rs"), "pub fn a() -> i32 { 7 }\n").unwrap();
+        let new_tree = git.checkpoint_tree("w", &ws, "01HOOK").unwrap();
+
+        git.sync_head_worktree_from(&old_tree, &new_tree).unwrap();
+        assert!(root.join(".husky/post-index-change").exists());
+        assert!(
+            !root.join("hook-ran.txt").exists(),
+            "after the fast-forward"
+        );
+
+        // The form for a branch that had no commit, with the hook in place already.
+        git.sync_head_worktree(&old_tree).unwrap();
+        fs::create_dir_all(root.join(".husky")).unwrap();
+        fs::copy(
+            ws.join(".husky/post-index-change"),
+            root.join(".husky/post-index-change"),
+        )
+        .unwrap();
+        git.sync_head_worktree(&new_tree).unwrap();
+        assert!(!root.join("hook-ran.txt").exists(), "after the reset");
+
+        // The hook files are in the checkout now. Relay's own next commands there (a ref for
+        // every checkpoint, the status before a promote) must not run them either.
+        let hooks_ran =
+            || root.join("hook-ran.txt").exists() || root.join(".git/hook-ran.txt").exists();
+        let commit = git.resolve_ref("HEAD").unwrap().unwrap();
+        git.update_ref("refs/relay/nodes/01HOOK-A", &commit)
+            .unwrap();
+        assert!(!hooks_ran(), "after update_ref");
+        assert!(git
+            .update_ref_if("refs/relay/nodes/01HOOK-B", &commit, None)
+            .unwrap());
+        assert!(!hooks_ran(), "after update_ref_if");
+        git.delete_ref("refs/relay/nodes/01HOOK-A").unwrap();
+        assert!(!hooks_ran(), "after delete_ref");
+        let _ = git.is_working_tree_clean().unwrap();
+        assert!(!hooks_ran(), "after status");
+    }
+
+    /// A handoff's checkpoint and one asked for at the same moment use the same private index
+    /// (`KNOWN-LIMITS.md` 7.5): the second `git add` found the lock file of the first and the
+    /// checkpoint failed. Clones of the plumbing count as one, as the daemon and the runtime
+    /// each hold one.
+    #[test]
+    fn checkpoints_of_one_workspace_at_the_same_time_wait_for_each_other() {
+        let (_dir, git) = init_test_repo();
+        let head_tree = git.head_tree_sha().unwrap();
+        let ws = git.repo_root().join(".relay/workspaces/w");
+        git.materialize_tree("w", &ws, &head_tree).unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let (git, ws, head_tree) = (git.clone(), ws.clone(), head_tree.clone());
+                scope.spawn(move || {
+                    for round in 0..8 {
+                        fs::write(ws.join(format!("t{thread}.txt")), format!("{round}")).unwrap();
+                        let state_id = format!("01LOCK{thread}X{round}");
+                        git.checkpoint_tree("w", &ws, &state_id).unwrap();
+                        if round == 4 {
+                            git.rewind_tree("w", &ws, &head_tree).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     #[test]
     fn checkpoint_and_rewind_run_no_filter_of_a_nested_repository() {
         let (dir, git) = init_test_repo();
@@ -1795,6 +2103,28 @@ mod tests {
         assert!(sanitize_index_id("a b").starts_with("a_b~"));
         let hashed = sanitize_index_id("a b");
         assert_ne!(sanitize_index_id(&hashed), hashed);
+    }
+
+    /// Git locks the index of workspace `w` with the file `w.lock` beside it. A workspace
+    /// named `w.lock` must not have that file as its index.
+    #[test]
+    fn a_workspace_named_like_a_lock_file_does_not_stop_the_checkpoints_of_another() {
+        assert_ne!(sanitize_index_id("w.lock"), "w.lock");
+        assert_ne!(sanitize_index_id("w.LOCK"), "w.LOCK");
+        assert_ne!(sanitize_index_id("w.lock"), sanitize_index_id("w.LOCK"));
+        assert!(!sanitize_index_id("w.lock").ends_with(".lock"));
+
+        let (_dir, git) = init_test_repo();
+        let head_tree = git.head_tree_sha().unwrap();
+        let ws = git.repo_root().join(".relay/workspaces/w");
+        let other = git.repo_root().join(".relay/workspaces/w.lock");
+        git.materialize_tree("w", &ws, &head_tree).unwrap();
+        git.materialize_tree("w.lock", &other, &head_tree).unwrap();
+        fs::write(other.join("o.txt"), "1").unwrap();
+        git.checkpoint_tree("w.lock", &other, "01LOCKNAME-A")
+            .unwrap();
+        fs::write(ws.join("w.txt"), "1").unwrap();
+        git.checkpoint_tree("w", &ws, "01LOCKNAME-B").unwrap();
     }
 
     #[test]

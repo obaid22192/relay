@@ -964,7 +964,9 @@ pub(super) fn same_rel_path(a: &str, b: &str) -> bool {
 /// Normalize a forward-slash relative path, resolving `.` and `..` without allowing escapes
 /// outside `root`, leading `/`, or Windows drive prefixes (`C:...`).
 pub(super) fn clean_rel_path(rel: &str) -> Option<String> {
-    let norm = rel.trim().replace('\\', "/");
+    // Slashes, `.` and empty parts as everywhere else; what is added here is `..` and the
+    // refusal of a path that is not relative.
+    let norm = normalize_rel_path(rel);
     if norm.is_empty() || norm.starts_with('/') {
         return None;
     }

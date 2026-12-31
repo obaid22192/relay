@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -38,6 +39,8 @@ async fn run() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_target(false)
+        // No colour codes in `.relay/rlyd.log`, where `rly up` sends this.
+        .with_ansi(std::io::stdout().is_terminal())
         .try_init();
 
     let args = DaemonCli::parse();

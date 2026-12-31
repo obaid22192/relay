@@ -13,6 +13,13 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitSta
 use rly_core::{CommandSpec, Result, RlyError, ENV_AGENT_TOKEN};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 
+/// Make `cmd` start a process that outlives the terminal of this one: on Unix it gets a session
+/// of its own, so closing the terminal or ending the shell's job sends it no `SIGHUP`. For a
+/// background `rlyd`, which treats `SIGHUP` as a request to stop.
+pub fn detach_from_terminal(cmd: &mut Command) {
+    platform::detach_from_terminal(cmd);
+}
+
 /// Cross-platform OS handle ensuring all spawned descendant processes are terminated together
 /// (Windows Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; Unix process groups).
 #[derive(Debug)]

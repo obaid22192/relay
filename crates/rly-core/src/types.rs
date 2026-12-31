@@ -627,6 +627,62 @@ pub struct RelayConfig {
     pub gate: GateAutomationConfig,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    #[serde(default)]
+    pub team: TeamLimitsConfig,
+    #[serde(default)]
+    pub agents: AgentsConfig,
+}
+
+/// `[agents]` — settings for one agent CLI each.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsConfig {
+    #[serde(default)]
+    pub agy: AgyConfig,
+}
+
+/// `[agents.agy]` — how Relay confines headless `agy` agents (`KNOWN-LIMITS.md` 6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyConfig {
+    /// `false`: Relay does not confine `agy` agents to their workspace, as with
+    /// `RLY_AGY_CONFINE=off` in the daemon's environment. They then write wherever `agy` lets
+    /// them, the main checkout included.
+    #[serde(default = "default_true")]
+    pub confine: bool,
+    /// Commands a confined agent may run outside its terminal sandbox, besides the
+    /// verification command: each exactly as written here. One with a wildcard, a pipe, a chain
+    /// or another shell operator cannot be named by a rule and is left out, with a warning.
+    #[serde(default)]
+    pub sandbox_exempt: Vec<String>,
+}
+
+impl Default for AgyConfig {
+    fn default() -> Self {
+        Self {
+            confine: true,
+            sandbox_exempt: Vec::new(),
+        }
+    }
+}
+
+/// `[team]` — limits on what agents start by themselves (`rlyd` only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamLimitsConfig {
+    /// With this many agents running, a spawn that an agent asks for waits for the operator, in
+    /// every team mode. `0`: no limit. What the operator starts is never held.
+    #[serde(default = "default_max_agents")]
+    pub max_agents: u32,
+}
+
+fn default_max_agents() -> u32 {
+    8
+}
+
+impl Default for TeamLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_agents: default_max_agents(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -711,6 +767,40 @@ pub struct GateCandidateResult {
 pub struct GateRunOutcome {
     pub processed: Vec<GateCandidateResult>,
     pub shadow_main_tree_sha: String,
+    /// What this run did not judge because the gate itself ended in an error there, while it
+    /// reached a verdict on something else. None of it is a verdict: the states stay queued. A
+    /// run that reaches no verdict at all ends in the error itself, not in this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<GateRunFailure>,
+}
+
+/// One thing a gate run could not judge, and why. See [`GateRunOutcome::not_run`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateRunFailure {
+    /// The queued state. `None`: the re-verification that a refused promote asked for.
+    pub state_node_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub error: String,
+}
+
+impl GateRunOutcome {
+    /// One line on what the run could not judge, for a log or a status. `None` if there is
+    /// nothing of the kind.
+    pub fn not_run_summary(&self) -> Option<String> {
+        let first = self.not_run.first()?;
+        let what = match &first.state_node_id {
+            Some(id) => format!("state {id}"),
+            None => "the re-verification for a promote".to_string(),
+        };
+        let more = match self.not_run.len() {
+            1 => String::new(),
+            n => format!(" (and {} more)", n - 1),
+        };
+        Some(format!(
+            "the Shadow Gate could not run {what}{more}: {}",
+            first.error
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -724,6 +814,11 @@ pub struct GateStatus {
     /// Why `queued_nodes` have no verdict, if the last run ended in an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_error: Option<GateRunError>,
+    /// Work that Relay promoted to a branch and that shadow-main does not build on, each with
+    /// the reason, as the last sync of an idle shadow-main found it: the branch is gone or was
+    /// rewritten, or the work conflicts with the checked-out branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadow_base_notes: Vec<String>,
 }
 
 /// A gate run that ended in an error instead of verdicts. It says nothing about the states' code.

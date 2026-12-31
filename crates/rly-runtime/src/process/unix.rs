@@ -112,6 +112,21 @@ pub(crate) fn resolve_program(program: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(program)
 }
 
+/// See [`crate::process::detach_from_terminal`]: a session of its own, so no controlling
+/// terminal and no place in the process group that the terminal signals.
+pub(crate) fn detach_from_terminal(cmd: &mut Command) {
+    // SAFETY: `libc::setsid` is async-signal-safe and called before exec. The child of a fork
+    // leads no process group, so it may start a session.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 pub(crate) fn prepare_args(_program: &std::path::Path, args: &[String]) -> Vec<String> {
     args.to_vec()
 }
