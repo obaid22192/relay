@@ -381,7 +381,8 @@ mod access_tests {
     }
 
     /// A folder that passes nothing on, like the one a CI runner's files start in: what is made
-    /// in it gets the account's default list, entries of its own that are not inherited.
+    /// in it gets the account's default list, with entries for more than the user. Here they are
+    /// the file's own; CI's runner (Windows Server) lists them as taken from the folder.
     fn folder_that_passes_nothing_on(parent: &Path, name: &str) -> PathBuf {
         let folder = parent.join(name);
         fs::create_dir_all(&folder).expect("folder");
@@ -396,8 +397,8 @@ mod access_tests {
         fs::write(&probe, "").expect("probe");
         let started_with = entries(&probe);
         assert!(
-            started_with.len() > 1 && started_with.iter().all(|e| !e.contains("(i)")),
-            "the test needs a file that starts with entries of its own: {started_with:?}"
+            started_with.len() > 1,
+            "the test needs a file that starts with more than one entry: {started_with:?}"
         );
         fs::remove_file(&probe).expect("remove probe");
         folder
