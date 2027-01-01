@@ -272,7 +272,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "effort": {
                         "type": "string",
                         "enum": ["none", "low", "medium", "high", "xhigh", "max"],
-                        "description": "Target reasoning effort level."
+                        "description": "Target reasoning effort level. Without it an escalated agent keeps the effort it has."
                     },
                     "name": {
                         "type": "string",

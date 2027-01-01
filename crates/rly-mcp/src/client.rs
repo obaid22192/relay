@@ -15,13 +15,14 @@ use rly_core::{
     RuntimeAgentInfo, SelfHealResponse, SemanticAlert, SpawnAgentRequest, StateNode, StatesQuery,
     StatesResponse, TeamBlueprint, TeamControlRequest, TeamControlResponse, TeamUpRequest,
     TeamUpResponse, TelemetryIngestRequest, TelemetryIngestResponse, WorkspaceRecord,
-    API_CODE_AGENT_TOKEN_REQUIRED, API_CODE_OPERATOR_REQUIRED, API_CODE_OTHER_AGENT,
-    ENV_AGENT_TOKEN, ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS,
-    ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK,
-    ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT,
-    ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC,
-    ROUTE_SHUTDOWN, ROUTE_STATES, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL,
-    ROUTE_WORKSPACES, RPC_ERROR_AGENT_TOKEN_REQUIRED, RPC_ERROR_OPERATOR_REQUIRED,
+    WorkspaceSyncRequest, WorkspaceSyncResponse, API_CODE_AGENT_TOKEN_REQUIRED,
+    API_CODE_OPERATOR_REQUIRED, API_CODE_OTHER_AGENT, ENV_AGENT_TOKEN, ROUTE_AGENTS,
+    ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES, ROUTE_BUS_SEND,
+    ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK, ROUTE_GATE_HEAL, ROUTE_GATE_RUN,
+    ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_LEASES_RELEASE,
+    ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN, ROUTE_STATES,
+    ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WORKSPACES,
+    ROUTE_WORKSPACES_SYNC, RPC_ERROR_AGENT_TOKEN_REQUIRED, RPC_ERROR_OPERATOR_REQUIRED,
     RPC_ERROR_OTHER_AGENT,
 };
 use rly_runtime::is_pid_alive;
@@ -35,14 +36,31 @@ const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `rly daemon stop` until its process ends.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE_POLL: Duration = Duration::from_millis(100);
-/// Snapshotting or writing a large workspace can outlast the default; giving up early invites a
-/// duplicate.
+/// Snapshotting or writing a large workspace can outlast the default, and a handoff waits for the
+/// old process to end as well; giving up early invites a duplicate.
 const WORKSPACE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A gate run lasts as long as the verification command, which has no time limit by default.
 /// A promote waits for a run in progress.
 const GATE_RUN_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// `code` of the `409` that stands for [`RlyError::PromoteConfigChange`].
 const CODE_PROMOTE_CONFIG_CHANGE: &str = "promote_config_change";
+
+/// Why a request failed, for callers to whom it matters whether the daemon decided that.
+#[derive(Debug)]
+pub enum RequestError {
+    /// The daemon answered, with an error.
+    Refused(RlyError),
+    /// No answer came, or none that can be read. The daemon may have done what was asked.
+    Unanswered(RlyError),
+}
+
+impl From<RequestError> for RlyError {
+    fn from(err: RequestError) -> Self {
+        match err {
+            RequestError::Refused(err) | RequestError::Unanswered(err) => err,
+        }
+    }
+}
 
 /// Thin authenticated HTTP client communicating with `rlyd` over `127.0.0.1:<port>`.
 ///
@@ -278,6 +296,15 @@ impl DaemonHttpClient {
         route: &str,
         body: &B,
     ) -> Result<T> {
+        Ok(self.request_workspace_json(route, body).await?)
+    }
+
+    /// [`Self::post_workspace_json`] that tells a refusal from a request without an answer.
+    async fn request_workspace_json<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        route: &str,
+        body: &B,
+    ) -> std::result::Result<T, RequestError> {
         let resp = self
             .http
             .post(self.url(route))
@@ -286,8 +313,15 @@ impl DaemonHttpClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| RlyError::Daemon(format!("POST {route} failed: {e}")))?;
-        self.parse_json_response(resp, route).await
+            .map_err(|e| {
+                RequestError::Unanswered(RlyError::Daemon(format!("POST {route} failed: {e}")))
+            })?;
+        // The status is an answer already. A success that cannot be read says too little.
+        let error = match resp.status().is_success() {
+            true => RequestError::Unanswered,
+            false => RequestError::Refused,
+        };
+        self.parse_json_response(resp, route).await.map_err(error)
     }
 
     async fn post_json_or_empty<B: Serialize + ?Sized>(
@@ -358,8 +392,17 @@ impl DaemonHttpClient {
         agent_id: &str,
         req: &ApiHandoffRequest,
     ) -> Result<HandoffOutcome> {
+        Ok(self.request_handoff(agent_id, req).await?)
+    }
+
+    /// [`Self::handoff_agent`] that tells a refusal from a request without an answer.
+    pub async fn request_handoff(
+        &self,
+        agent_id: &str,
+        req: &ApiHandoffRequest,
+    ) -> std::result::Result<HandoffOutcome, RequestError> {
         let route = format!("{ROUTE_AGENTS}/{}/handoff", encode_path_segment(agent_id));
-        self.post_json(&route, req).await
+        self.request_workspace_json(&route, req).await
     }
 
     pub async fn compute_agent(
@@ -367,8 +410,17 @@ impl DaemonHttpClient {
         agent_id: &str,
         req: &ApiComputeRequest,
     ) -> Result<HandoffOutcome> {
+        Ok(self.request_compute(agent_id, req).await?)
+    }
+
+    /// [`Self::compute_agent`] that tells a refusal from a request without an answer.
+    pub async fn request_compute(
+        &self,
+        agent_id: &str,
+        req: &ApiComputeRequest,
+    ) -> std::result::Result<HandoffOutcome, RequestError> {
         let route = format!("{ROUTE_AGENTS}/{}/compute", encode_path_segment(agent_id));
-        self.post_json(&route, req).await
+        self.request_workspace_json(&route, req).await
     }
 
     pub async fn ingest_telemetry(
@@ -384,6 +436,7 @@ impl DaemonHttpClient {
         self.get_json(ROUTE_APPROVALS).await
     }
 
+    /// Approving carries the request out, which can be a handoff or a new workspace.
     pub async fn resolve_approval(
         &self,
         approval_id: &str,
@@ -393,7 +446,7 @@ impl DaemonHttpClient {
             "{ROUTE_APPROVALS}/{}/resolve",
             encode_path_segment(approval_id)
         );
-        self.post_json(&route, req).await
+        self.post_workspace_json(&route, req).await
     }
 
     pub async fn bus_send(&self, req: &BusSendRequest) -> Result<AgentMessage> {
@@ -441,6 +494,25 @@ impl DaemonHttpClient {
             .map_err(|e| RlyError::Daemon(format!("POST {ROUTE_PROMOTE} failed: {e}")))?;
         self.reject_unknown_route(&resp, "cannot promote yet")?;
         self.parse_json_response(resp, ROUTE_PROMOTE).await
+    }
+
+    /// Bring a branch's commits into a workspace (`POST /api/v1/workspaces/sync`).
+    pub async fn sync_workspace(
+        &self,
+        req: &WorkspaceSyncRequest,
+    ) -> Result<WorkspaceSyncResponse> {
+        let route = ROUTE_WORKSPACES_SYNC;
+        let resp = self
+            .http
+            .post(self.url(route))
+            .header(header::AUTHORIZATION, self.auth_header_value())
+            .timeout(WORKSPACE_TIMEOUT)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| RlyError::Daemon(format!("POST {route} failed: {e}")))?;
+        self.reject_unknown_route(&resp, "cannot sync workspaces yet")?;
+        self.parse_json_response(resp, route).await
     }
 
     /// Tell an rlyd without the route from a 404 about its contents: an unknown workspace is a
@@ -828,6 +900,120 @@ mod tests {
             req_text
         });
         (port, handle)
+    }
+
+    /// `KNOWN-LIMITS.md` 9.8: the daemon finishes what it has begun, so giving up on the answer
+    /// shows an error for something that worked.
+    #[tokio::test]
+    async fn a_handoff_a_compute_switch_and_an_approval_outlast_the_default_timeout() {
+        let default = Duration::from_millis(50);
+        for what in ["handoff", "compute", "approval", "status"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let slow = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::time::sleep(default * 10).await;
+                let body = r#"{"error":"the daemon's own answer"}"#;
+                let answer = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+            let client = DaemonHttpClient::from_lock_with_timeout(sample_lock(port, "t"), default);
+            let compute = json!({ "cli": "claude", "model": "haiku" });
+            let err = match what {
+                "handoff" => {
+                    let request = serde_json::from_value(json!({})).unwrap();
+                    client.handoff_agent("a", &request).await.map(|_| ())
+                }
+                "compute" => {
+                    let request = serde_json::from_value(compute).unwrap();
+                    client.compute_agent("a", &request).await.map(|_| ())
+                }
+                "approval" => {
+                    let request = ResolveApprovalRequest { approve: true };
+                    client.resolve_approval("a", &request).await.map(|_| ())
+                }
+                _ => client.status().await.map(|_| ()),
+            }
+            .unwrap_err()
+            .to_string();
+            let answered = err.contains("the daemon's own answer");
+            assert_eq!(answered, what != "status", "{what}: {err}");
+            slow.abort();
+        }
+    }
+
+    /// What the daemon says decides, unless it says nothing.
+    #[tokio::test]
+    async fn a_refusal_is_told_from_a_request_without_an_answer() {
+        let refusal = r#"{"error":"no"}"#;
+        let answers = [
+            ("HTTP/1.1 409 Conflict\r\nContent-Length: 14\r\n\r\n", true),
+            // The connection ends before the text does.
+            ("HTTP/1.1 409 Conflict\r\nContent-Length: 99\r\n\r\n", true),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n", false),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n", false),
+            ("", false),
+        ];
+        for (head, refused) in answers {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 8192];
+                let _ = socket.read(&mut request).await.unwrap();
+                if !head.is_empty() {
+                    let answer = format!("{head}{refusal}");
+                    socket.write_all(answer.as_bytes()).await.unwrap();
+                }
+                let _ = socket.shutdown().await;
+            });
+            let client = DaemonHttpClient::from_lock(sample_lock(port, "t"));
+            let request = serde_json::from_value(json!({})).unwrap();
+            let err = client.request_handoff("a", &request).await.unwrap_err();
+            let said = matches!(err, RequestError::Refused(_));
+            assert_eq!(said, refused, "{head:?}: {err:?}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sync_says_when_rlyd_is_too_old_for_it_and_why_it_was_refused() {
+        let refusal =
+            format!(r#"{{"error":"`ws-b` is not yours","code":"{API_CODE_OTHER_AGENT}"}}"#);
+        let synced = r#"{"workspace_id":"i","workspace_name":"ws-a","onto_branch":"main",
+                         "onto_commit":"c","up_to_date":true}"#;
+        for (status, body, expected) in [
+            (
+                "404 Not Found",
+                "",
+                "cannot sync workspaces yet; restart it",
+            ),
+            (
+                "404 Not Found",
+                r#"{"error":"Workspace not found: ws-a"}"#,
+                "Workspace not found: ws-a",
+            ),
+            ("403 Forbidden", &refusal, "`ws-b` is not yours"),
+            ("200 OK", synced, "main"),
+        ] {
+            let (port, server) = spawn_mock_http_server(status, body.to_string()).await;
+            let client = DaemonHttpClient::from_lock(sample_lock(port, "t"));
+            let request = WorkspaceSyncRequest {
+                workspace: "ws-a".to_string(),
+                onto: None,
+            };
+            let said = match client.sync_workspace(&request).await {
+                Ok(synced) => synced.onto_branch,
+                Err(err) => err.to_string(),
+            };
+            assert!(said.contains(expected), "{status}: {said}");
+            let sent = server.await.unwrap();
+            assert!(sent.starts_with("POST /api/v1/workspaces/sync "), "{sent}");
+        }
     }
 
     /// Above what any system hands out.

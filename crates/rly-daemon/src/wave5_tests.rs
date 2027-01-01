@@ -564,7 +564,8 @@ async fn telemetry_goes_on_after_a_restart_except_for_the_gauge() {
     assert_eq!(spawned.usage, restored.usage);
     assert_eq!(spawned.utilization, 0.0);
     assert_eq!(spawned.handoff_count, 1);
-    assert_eq!(spawned.consecutive_gate_failures, 1);
+    // Those were of the process before (`KNOWN-LIMITS.md` 4.6).
+    assert_eq!(spawned.consecutive_gate_failures, 0);
     let usage = call(20_000, 1_000);
     fx.stream("worker-1", [StreamEvent::Usage { usage }]).await;
     let after = fx.telemetry("worker-1").await;

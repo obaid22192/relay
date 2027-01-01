@@ -95,6 +95,12 @@ rly promote -m "commit message"                       # write the verified resul
 
 Other workspace commands: `rly ws list`, `rly rewind <ws> <state-id>`, `rly fork <ws> <new-ws>`.
 
+**When the branch moved on: `rly ws sync <ws> [--onto <branch>]`.** It merges the commits of the branch (by default the one `rly promote` commits to) into the workspace, three-way, and records one checkpoint that is not queued for the gate. Files that both sides changed are left with conflict markers and listed; resolve them, then `rly checkpoint --ready`. It refuses while the workspace has edits that no checkpoint holds, or an ignored file or folder where the branch has something. An agent may sync its own workspace. Do not edit the workspace while a sync runs: an edit made in that moment can be overwritten.
+
+**When a promote could not update your checkout: `rly sync`.** `rly promote` then says `CheckoutNotSynced` (local changes to the same files, or a locked index) and leaves your files as they were; `rly sync` brings the checkout in line once the cause is gone, and the next promote tries the same first.
+
+**`rly gate run --forget-reverify`** drops the re-verifications that refused promotes asked for (one per target branch and workspace), without running anything.
+
 **Promote does not take changes to Relay's own configuration silently.** If the verified result changes `relay.toml` or a team blueprint under `.relay/teams/`, `rly promote` refuses, lists the paths and prints a `git diff` command to review them; `rly promote --allow-config-change` then lands it.
 
 **Promote commits only what the gate verified.** A green run counts only if it ran the verification command that `relay.toml` names now: after you edit the command, `rly promote` refuses once and asks for `rly gate run`. If the target branch received commits after the gate ran, `rly promote` refuses and changes nothing; run `rly gate run` (it re-verifies on top of the branch) and then the same `rly promote` again. A commit that lands on the branch during the promote itself is never dropped: the promote is refused the same way. When promoting onto the checked-out branch, files you edited meanwhile are not overwritten; if they are in the way, the branch still moves and promote tells you how to bring the checkout in line. The Git commands Relay runs on your repository run none of your Git hooks (`post-index-change`, `reference-transaction`) and no `fsmonitor` program, so that a hook file in a promoted tree is not run by Relay (a `reference-transaction` hook of yours that guards a branch does not stop a promote either); your own Git commands run them as before, and that includes a hook file a promote has just brought in (`KNOWN-LIMITS.md` 6.23). `--branch <name>` promotes to another branch, `--ws <name>` promotes one workspace's work. `rly gate status` says when work promoted to another branch is left out of what new checkpoints are verified against (the branch was rebased or deleted, or conflicts with the checked-out one).
@@ -132,6 +138,8 @@ rly ui                  # print the link to the read-only web page; --open opens
 
 Both need a running daemon and read everything from it.
 
+Without the TUI: `rly approvals` lists what waits for you (a Worker's pin, a spawn past `[team] max_agents`, a handoff or switch in supervised mode), and `rly approvals approve <id>` or `reject <id>` answers one; the start of the id is enough. `rly handoff`, `rly compute` and `rly approvals approve` wait for the outcome, up to 10 minutes, and say what they wait for. `rly compute` without `--effort` keeps the agent's effort.
+
 - **`rly tui`** shows the agents with their context gauges, tokens and cost, the state history as a graph, the Shadow Gate queue, pending approvals and soft-lease alerts. Keys: `h` hand off the selected agent, `e` switch its CLI, model or effort, `p` promote, `g` run the gate, `y` / `n` answer an approval, `a` attach to the agent, `Enter` details, `Tab` next panel. Every change asks for Enter first. `--ascii` draws without box characters; `NO_COLOR` is honoured. After a daemon restart it reconnects by itself.
 - **The web page** (`http://127.0.0.1:<port>/ui`) shows the same and changes nothing. The link from `rly ui` carries the operator token in its fragment; the page removes it from the address and keeps it in memory only. Treat the link like a password. After a daemon restart or a reload of the tab, get a new link. `rlyd` listens on `127.0.0.1` only; to look at it from another device, put your own authenticated proxy in front (for example `tailscale serve`), which has not been tried yet.
 
@@ -157,6 +165,7 @@ Messages on `#team-decisions` and pinned messages go into the prompt of every ne
 | `[semantic] block_on_collision` | `false` | Block edits on a soft-lease collision instead of warning |
 | `[gate] auto_run`, `self_heal`, `max_self_heal_attempts` | `true`, `true`, 3 | Automatic gate runs and the fix loop |
 | `[team] max_agents` | 8 | With this many agents running, a spawn that an agent asks for waits for your approval; `0`: no limit. Your own spawns are never held |
+| `[agents] guard` | none | More file or folder names, besides the agent-configuration names Relay knows (`.claude`, `.gemini`, `.agents`, `.mcp.json`, ...), that a spawn moves out of a workspace to `.relay/quarantine/<agent>/` when they stand below the top level and the project does not have them |
 | `[agents.agy] confine`, `sandbox_exempt` | `true`, empty | Confine `agy` agents to their workspace; more commands that may leave `agy`'s terminal sandbox |
 | `[telemetry] default_context_window` | 200000 | Context window for CLIs that do not report one |
 | `[telemetry.context_windows]` | empty | Window per model id or prefix, e.g. `"gemini-4" = 1000000` |
@@ -170,3 +179,7 @@ Set the context window for `agy` models here: `agy` does not report one, and con
 - `.relay\workspaces\<name>` — agent workspaces; `.relay\shadow` — the gate's merge workspace
 - `refs/relay/*` — Relay's Git refs; your branches are only touched by `rly promote`
 - `crates\` — `rly-core`, `rly-gate`, `rly-runtime`, `rly-daemon`, `rly-mcp`, `rly-cli`
+
+## Licence
+
+Apache-2.0, see `LICENSE`.

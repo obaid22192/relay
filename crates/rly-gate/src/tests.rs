@@ -7,17 +7,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rly_core::{
-    AgentMessage, AgentRole, ComputeEvent, ComputeProfile, ConflictDetail, EffortLevel,
-    GitPlumbing, HandoffBrief, MergeTreeOutcome, PromoteCompiler, PromoteRequest, RelayConfig,
-    Result, RlyError, SemanticLease, ShadowGate, StateNode, StateStore, VerificationReport,
-    VerificationRunRecord, VerificationState, WorkspaceDriverKind, WorkspaceRecord,
-    WorkspaceStatus, CHANNEL_TEAM_DECISIONS, SHADOW_MAIN_REF,
+    AgentMessage, AgentRole, ChangedEntry, ComputeEvent, ComputeProfile, ConflictDetail,
+    EffortLevel, GitPlumbing, HandoffBrief, MergeTreeOutcome, PromoteCompiler, PromoteRequest,
+    RelayConfig, Result, RlyError, SemanticLease, ShadowGate, StateNode, StateStore,
+    VerificationReport, VerificationRunRecord, VerificationState, WorkspaceDriverKind,
+    WorkspaceRecord, WorkspaceStatus, WorkspaceSyncRequest, WorkspaceSyncResponse,
+    CHANNEL_TEAM_DECISIONS, SHADOW_MAIN_REF,
 };
 use tempfile::TempDir;
 
 use crate::{
-    default_promote_branch, shadow_lock, ShadowGateEngine, GATE_EVENTS_CHANNEL,
-    PROMOTED_STATE_IDS_META_KEY, SHADOW_INDEX_ID,
+    default_promote_branch, shadow_lock, sync_checkout_again, sync_workspace, CheckoutRetry,
+    ShadowGateEngine, GATE_EVENTS_CHANNEL, PROMOTED_STATE_IDS_META_KEY, SHADOW_INDEX_ID,
 };
 
 // ---------------------------------------------------------------------------
@@ -479,6 +480,31 @@ impl GitPlumbing for MockGitPlumbing {
             .get(tree_sha)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default())
+    }
+
+    /// The stand-in knows no modes and no links: a file is `100644`, its content its id.
+    fn changed_entries(&self, old_tree: &str, new_tree: &str) -> Result<Vec<ChangedEntry>> {
+        let g = self.inner.lock().unwrap();
+        let old = g.tree_files.get(old_tree).cloned().unwrap_or_default();
+        let new = g.tree_files.get(new_tree).cloned().unwrap_or_default();
+        let mode = |side: Option<&String>| match side {
+            Some(_) => "100644".to_string(),
+            None => "000000".to_string(),
+        };
+        let mut paths: Vec<&String> = old.keys().chain(new.keys()).collect();
+        paths.sort();
+        paths.dedup();
+        Ok(paths
+            .into_iter()
+            .filter(|path| old.get(*path) != new.get(*path))
+            .map(|path| ChangedEntry {
+                path: path.clone(),
+                old_mode: mode(old.get(path)),
+                new_mode: mode(new.get(path)),
+                old_id: old.get(path).cloned().unwrap_or_default(),
+                new_id: new.get(path).cloned().unwrap_or_default(),
+            })
+            .collect())
     }
 
     fn read_tree_file(&self, tree_sha: &str, file_path: &str) -> Result<Option<String>> {
@@ -3819,10 +3845,59 @@ fn later_promote_to_checked_out_branch_neither_leaks_nor_forgets_release_work() 
             .contains("depends on work promoted to `release`"),
         "{err}"
     );
-    // `release` lacks what `main` gained, so the same work there is a tree of its own.
-    repo.reverify_and_promote("release");
+    // `release` lacks what `main` gained, so the same work there is a tree of its own. The
+    // request for `main` is still open and is answered in the same run (2.11).
+    repo.refused(None, "release");
+    let run = repo.engine.run_queue().unwrap();
+    let verdicts: Vec<_> = run
+        .processed
+        .iter()
+        .map(|r| (r.reverify_target.as_deref(), r.state.is_integrated()))
+        .collect();
+    assert_eq!(
+        verdicts,
+        [(Some("release"), true), (Some("main"), false)],
+        "got: {run:?}"
+    );
+    repo.promote(None, "release").unwrap();
     assert_eq!(repo.show("release:check.txt"), "GREEN 3");
     assert!(!repo.has_path("release", "b.txt"));
+}
+
+/// `KNOWN-LIMITS.md` 2.4: where work on one branch builds on work promoted to another, the
+/// refusal names the merge that ends it, and after that merge a promote goes through at once.
+#[test]
+fn the_merge_that_a_dependent_promote_names_ends_the_rounds() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.promote(None, "release").unwrap();
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "from ws-2\n")
+        .is_integrated());
+    repo.reverify_and_promote("main");
+    assert!(repo
+        .integrate("ws-1", "S3", "check.txt", "GREEN 3\n")
+        .is_integrated());
+
+    let message = repo.refused(None, "main");
+    assert!(
+        message.contains("depends on work promoted to `release`"),
+        "{message}"
+    );
+    assert!(message.contains("`git merge release`"), "{message}");
+
+    run_git_cmd(&repo.root, &["merge", "--no-edit", "release"]);
+    repo.promote(None, "main").unwrap();
+    assert_eq!(repo.show("main:check.txt"), "GREEN 3");
+    assert_eq!(repo.show("main:b.txt"), "from ws-2");
+    // And the next checkpoint needs no round either.
+    assert!(repo
+        .integrate("ws-1", "S4", "check.txt", "GREEN 4\n")
+        .is_integrated());
+    repo.promote(None, "main").unwrap();
+    assert_eq!(repo.show("main:check.txt"), "GREEN 4");
 }
 
 #[test]
@@ -4155,6 +4230,154 @@ fn failed_reverification_changes_nothing_and_a_fix_gets_through() {
     assert_eq!(repo.show("main:veto.txt"), "veto");
     assert_eq!(repo.show("main:check.txt"), "GREEN 2");
     assert_eq!(repo.show("main:ok.txt"), "ok");
+}
+
+/// `KNOWN-LIMITS.md` 2.12: a re-verification was filed under a state whose stored verification
+/// stays green, so the gate status did not show a red one.
+#[test]
+fn the_gate_status_shows_the_last_reverification_of_each_target() {
+    let repo = RealRepo::with_command(VETO_COMMAND);
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.commit_on_current_branch("veto.txt", "veto\n");
+    let notes = || repo.engine.status().unwrap().reverifications;
+    repo.refused(None, "main");
+    assert_eq!(notes(), []);
+
+    assert!(!repo.reverification().state.is_integrated());
+    let red = notes();
+    assert_eq!(red.len(), 1, "{red:?}");
+    assert_eq!(red[0].target_branch, "main");
+    assert_eq!(red[0].state_ids, ["S1"]);
+    assert!(!red[0].passed, "{red:?}");
+    assert!(red[0].summary.starts_with("REVERIFY FAILED"), "{red:?}");
+    assert!(!red[0].summary.contains('\n'), "{red:?}");
+
+    // The fix is verified by the queue, so the re-verification in that run has nothing to do
+    // but say that the target is fine now.
+    repo.refused(None, "main");
+    assert!(repo
+        .integrate("ws-1", "S2", "ok.txt", "ok\n")
+        .is_integrated());
+    let green = notes();
+    assert_eq!(green.len(), 1, "{green:?}");
+    assert!(green[0].passed, "{green:?}");
+    assert_eq!(green[0].state_ids, ["S1", "S2"]);
+
+    // One that ran and passed, for another target, is listed beside it.
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+    run_git_cmd(&repo.root, &["branch", "release", "main~2"]);
+    repo.commit_on_branch("release", "hotfix.txt", "hotfix\n");
+    repo.refused(None, "release");
+    assert!(repo.reverification().state.is_integrated());
+    let both = notes();
+    let targets: Vec<&str> = both.iter().map(|n| n.target_branch.as_str()).collect();
+    assert_eq!(targets, ["main", "release"]);
+    assert!(
+        both[1].passed && both[1].summary.starts_with("REVERIFIED"),
+        "{both:?}"
+    );
+}
+
+/// `KNOWN-LIMITS.md` 2.11: one request was kept, so the second refused promote took the place of
+/// the first, and the first was refused again after the gate run.
+#[test]
+fn each_refused_promote_keeps_its_own_reverification_request() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "a.txt", "a1\n")
+        .is_integrated());
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "b1\n")
+        .is_integrated());
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+    repo.refused(Some("ws-1"), "a");
+    repo.refused(Some("ws-2"), "b");
+    // Asked twice, verified once.
+    repo.refused(Some("ws-1"), "a");
+
+    let run = repo.engine.run_queue().unwrap();
+    let targets: Vec<_> = run
+        .processed
+        .iter()
+        .map(|r| r.reverify_target.as_deref())
+        .collect();
+    assert_eq!(targets, [Some("a"), Some("b")], "got: {run:?}");
+    assert!(repo.engine.run_queue().unwrap().processed.is_empty());
+
+    repo.promote(Some("ws-1"), "a").unwrap();
+    repo.promote(Some("ws-2"), "b").unwrap();
+    assert_eq!(repo.show("a:a.txt"), "a1");
+    assert_eq!(repo.show("b:b.txt"), "b1");
+}
+
+/// The same work asked for two targets that would commit the same tree: one run verifies it,
+/// and both targets say so. A request whose work is promoted meanwhile is dropped.
+#[test]
+fn a_reverification_request_with_nothing_left_to_verify_is_dropped() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "a.txt", "a1\n")
+        .is_integrated());
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+    repo.refused(None, "a");
+    repo.refused(None, "b");
+
+    assert_eq!(repo.reverification().reverify_target.as_deref(), Some("a"));
+    let notes = repo.engine.status().unwrap().reverifications;
+    let said: Vec<_> = notes
+        .iter()
+        .map(|n| (n.target_branch.as_str(), n.passed))
+        .collect();
+    assert_eq!(said, [("a", true), ("b", true)]);
+    repo.promote(None, "a").unwrap();
+
+    // Asked for again, and then the work lands elsewhere.
+    assert!(repo
+        .integrate("ws-1", "S2", "c.txt", "c1\n")
+        .is_integrated());
+    repo.commit_on_current_branch("more.txt", "more\n");
+    repo.refused(None, "c");
+    assert_eq!(
+        crate::reverify::pending(repo.store.as_ref()).unwrap().len(),
+        1
+    );
+    let ids = r#"["S1","S2"]"#;
+    repo.store
+        .set_meta(PROMOTED_STATE_IDS_META_KEY, ids)
+        .unwrap();
+    assert!(repo.engine.run_queue().unwrap().processed.is_empty());
+    assert!(crate::reverify::pending(repo.store.as_ref())
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn forgotten_reverification_requests_are_not_served() {
+    let repo = RealRepo::new();
+    assert!(repo
+        .integrate("ws-1", "S1", "a.txt", "a1\n")
+        .is_integrated());
+    repo.commit_on_current_branch("docs.txt", "docs\n");
+    // The one request of a store from before there was a list.
+    repo.store
+        .set_meta("reverify_request", r#"["main",null]"#)
+        .unwrap();
+    repo.refused(None, "b");
+    assert_eq!(
+        crate::forget_reverify_requests(repo.store.as_ref()).unwrap(),
+        2
+    );
+
+    assert!(repo.engine.run_queue().unwrap().processed.is_empty());
+    assert_eq!(
+        crate::forget_reverify_requests(repo.store.as_ref()).unwrap(),
+        0
+    );
+    // The next refused promote asks again.
+    repo.refused(None, "main");
+    assert!(repo.reverification().state.is_integrated());
 }
 
 #[test]
@@ -4505,19 +4728,38 @@ fn start_b_background_child_does_not_hold_the_run_open() {
 
 type BeforeSwap = Box<dyn FnOnce(&str) + Send>;
 
+type Meanwhile = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
 /// Runs a hook once, right before promote's compare-and-swap, then lets the wrapped plumbing
-/// do the swap.
+/// do the swap. The other hooks run once as well: after a checkpoint, before and after a rewind.
 struct RacingGit {
     inner: Arc<dyn GitPlumbing>,
     before_swap: Mutex<Option<BeforeSwap>>,
+    after_checkpoint: Meanwhile,
+    before_rewind: Meanwhile,
+    after_rewind: Meanwhile,
+    /// The next checkout update fails.
+    fail_checkout: AtomicBool,
 }
 
 impl RacingGit {
     fn new(inner: Arc<dyn GitPlumbing>, hook: impl FnOnce(&str) + Send + 'static) -> Arc<Self> {
         Arc::new(Self {
-            inner,
             before_swap: Mutex::new(Some(Box::new(hook))),
+            ..Self::quiet(inner)
         })
+    }
+
+    /// With no hook set.
+    fn quiet(inner: Arc<dyn GitPlumbing>) -> Self {
+        Self {
+            inner,
+            before_swap: Mutex::new(None),
+            after_checkpoint: Mutex::new(None),
+            before_rewind: Mutex::new(None),
+            after_rewind: Mutex::new(None),
+            fail_checkout: AtomicBool::new(false),
+        }
     }
 
     fn fired(&self) -> bool {
@@ -4565,14 +4807,31 @@ impl GitPlumbing for RacingGit {
     fn list_tracked_files(&self, tree_sha: &str) -> Result<Vec<String>> {
         self.inner.list_tracked_files(tree_sha)
     }
+    fn changed_entries(&self, old_tree: &str, new_tree: &str) -> Result<Vec<ChangedEntry>> {
+        self.inner.changed_entries(old_tree, new_tree)
+    }
     fn read_tree_file(&self, tree_sha: &str, file_path: &str) -> Result<Option<String>> {
         self.inner.read_tree_file(tree_sha, file_path)
     }
     fn checkpoint_tree(&self, ws: &str, work_tree: &Path, state_id: &str) -> Result<String> {
-        self.inner.checkpoint_tree(ws, work_tree, state_id)
+        let tree = self.inner.checkpoint_tree(ws, work_tree, state_id);
+        let hook = self.after_checkpoint.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        tree
     }
     fn rewind_tree(&self, ws: &str, work_tree: &Path, tree_sha: &str) -> Result<()> {
-        self.inner.rewind_tree(ws, work_tree, tree_sha)
+        let hook = self.before_rewind.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.inner.rewind_tree(ws, work_tree, tree_sha)?;
+        let hook = self.after_rewind.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(())
     }
     fn materialize_tree(&self, index_id: &str, work_tree: &Path, tree_sha: &str) -> Result<()> {
         self.inner.materialize_tree(index_id, work_tree, tree_sha)
@@ -4593,6 +4852,9 @@ impl GitPlumbing for RacingGit {
         self.inner.sync_head_worktree(tree_sha)
     }
     fn sync_head_worktree_from(&self, old_tree: &str, new_tree: &str) -> Result<()> {
+        if self.fail_checkout.swap(false, Ordering::SeqCst) {
+            return Err(RlyError::Runtime("the index is locked".to_string()));
+        }
         self.inner.sync_head_worktree_from(old_tree, new_tree)
     }
 }
@@ -4649,7 +4911,7 @@ fn promote_refuses_when_the_target_moves_right_before_the_swap() {
     assert_eq!(store.get_meta("promoted_branches").unwrap(), None);
     assert_eq!(
         store.get_meta("reverify_request").unwrap().as_deref(),
-        Some(r#"["main",null]"#)
+        Some(r#"[["main",null]]"#)
     );
 }
 
@@ -4718,6 +4980,201 @@ fn real_commit_between_plan_and_update_survives_on_the_checked_out_branch() {
 #[test]
 fn branch_created_during_its_first_promote_is_not_overwritten() {
     assert_real_race_keeps_the_foreign_commit("release");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: what a promote counts as a change of Relay's configuration, and what
+// it lets an agent write into the commit message
+// ---------------------------------------------------------------------------
+
+/// An entry of a tree as `(mode, path, content)`; the content of a link is its target.
+type Entry<'a> = (&'a str, &'a str, &'a str);
+
+const LINK: &str = "120000";
+const FILE: &str = "100644";
+
+impl RealRepo {
+    /// The tree `base` with `entries` set, made with an index of its own, so that a link needs
+    /// no file system that can make one.
+    fn tree_with(&self, base: &str, entries: &[Entry]) -> String {
+        let scratch = TempDir::new().unwrap();
+        let index = scratch.path().join("index");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&self.root)
+                .env("GIT_INDEX_FILE", &index)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["read-tree", base]);
+        for (mode, path, content) in entries {
+            let file = scratch.path().join("content");
+            fs::write(&file, content).unwrap();
+            let id = git(&["hash-object", "-w", "--no-filters", file.to_str().unwrap()]);
+            git(&["update-index", "--add", "--cacheinfo", mode, &id, path]);
+        }
+        git(&["write-tree"])
+    }
+
+    /// `entries` committed on the checked-out `main`.
+    fn commit_entries(&self, entries: &[Entry]) {
+        // Links are checked out as plain files, whatever the machine can make.
+        run_git_cmd(&self.root, &["config", "core.symlinks", "false"]);
+        let tree = self.tree_with(&self.rev("HEAD^{tree}"), entries);
+        let commit = run_git_cmd(
+            &self.root,
+            &["commit-tree", &tree, "-p", "HEAD", "-m", "entries"],
+        );
+        run_git_cmd(&self.root, &["update-ref", "refs/heads/main", &commit]);
+        run_git_cmd(&self.root, &["reset", "-q", "--hard"]);
+    }
+
+    /// Integrate, as the one state `state` of workspace `ws`, `HEAD` with `entries` set.
+    fn integrate_entries(&self, ws: &str, state: &str, intent: &str, entries: &[Entry]) {
+        let base = self.git.head_tree_sha().unwrap();
+        let mut record = make_workspace(ws, ws, &base);
+        record.path = self.root.join(".relay/workspaces").join(ws);
+        self.store.insert_workspace(&record).unwrap();
+        let tree = self.tree_with(&base, entries);
+        let mut node = make_node(
+            state,
+            ws,
+            ws,
+            "claude",
+            &tree,
+            vec![],
+            100,
+            true,
+            VerificationState::Queued,
+        );
+        node.intent = intent.to_string();
+        self.store.insert_state_node(&node).unwrap();
+        self.engine.run_queue().unwrap();
+        let node = self.store.get_state_node(state).unwrap().unwrap();
+        assert!(node.verification.is_integrated(), "{node:?}");
+    }
+
+    /// The paths that a promote to `release` refuses to change, and nothing changed by it.
+    fn refused_paths(&self) -> Vec<String> {
+        let err = self.promote(None, "release").unwrap_err();
+        let RlyError::PromoteConfigChange(message) = err else {
+            panic!("expected PromoteConfigChange, got {err:?}");
+        };
+        assert_eq!(self.git.resolve_ref("refs/heads/release").unwrap(), None);
+        let (paths, _advice) = message.split_once(". Nothing was changed").unwrap();
+        let mut paths: Vec<String> = paths.split(", ").map(str::to_string).collect();
+        paths.sort();
+        paths
+    }
+
+    fn allow_and_promote(&self) {
+        self.engine
+            .promote(&PromoteRequest {
+                target_branch: Some("release".to_string()),
+                allow_config_change: true,
+                ..PromoteRequest::default()
+            })
+            .unwrap();
+    }
+}
+
+/// `KNOWN-LIMITS.md` 2.17: only the content of the configuration files was compared, so a
+/// regular file turned into a link with the same bytes went through.
+#[test]
+fn a_change_of_mode_alone_is_a_change_of_the_configuration() {
+    let repo = RealRepo::new();
+    repo.commit_entries(&[(FILE, "relay.toml", "elsewhere.toml")]);
+    repo.integrate_entries(
+        "ws-1",
+        "S1",
+        "a link",
+        &[(LINK, "relay.toml", "elsewhere.toml")],
+    );
+
+    assert_eq!(repo.refused_paths(), ["relay.toml"]);
+    repo.allow_and_promote();
+}
+
+/// `KNOWN-LIMITS.md` 2.17: `relay.toml` or the blueprints can be links to another place in the
+/// repository, and then a change there changes what the next `rlyd` runs.
+#[test]
+fn a_change_behind_a_link_of_the_configuration_is_one_of_the_configuration() {
+    let repo = RealRepo::new();
+    repo.commit_entries(&[
+        // A link to a link, each relative to its own folder.
+        (LINK, "relay.toml", "conf/current.toml"),
+        (LINK, "conf/current.toml", "prod.toml"),
+        (FILE, "conf/prod.toml", "# one\n"),
+        (FILE, "conf/other.toml", "# one\n"),
+        (LINK, ".relay/teams", "../blueprints"),
+        (FILE, "blueprints/squad.toml", "# one\n"),
+        // And a link inside what a link leads to.
+        (LINK, "blueprints/extra.toml", "../shared/extra.toml"),
+        (FILE, "shared/extra.toml", "# one\n"),
+        (FILE, "shared/unused.toml", "# one\n"),
+    ]);
+    repo.integrate_entries(
+        "ws-1",
+        "S1",
+        "behind the links",
+        &[
+            (FILE, "conf/prod.toml", "# two\n"),
+            (FILE, "conf/other.toml", "# two\n"),
+            (FILE, "blueprints/squad.toml", "# two\n"),
+            (FILE, "blueprints/new.toml", "# two\n"),
+            (FILE, "shared/extra.toml", "# two\n"),
+            (FILE, "shared/unused.toml", "# two\n"),
+        ],
+    );
+
+    assert_eq!(
+        repo.refused_paths(),
+        [
+            "blueprints/new.toml",
+            "blueprints/squad.toml",
+            "conf/prod.toml",
+            "shared/extra.toml",
+        ]
+    );
+    repo.allow_and_promote();
+}
+
+/// `KNOWN-LIMITS.md` 2.17: the body of the commit is what the agent wrote as its intent, and a
+/// line of it could pass for one of Relay's trailers.
+#[test]
+fn a_line_of_the_intent_cannot_pass_for_a_trailer() {
+    let repo = RealRepo::new();
+    let intent = "Relay-State: S900\n\nverified-by : nobody\r\nAgent-Id: root\rAgent-Cli: sh\n\
+                  Team-Blueprint: none\nNot-One-Of-Them: stays";
+    repo.integrate_entries("ws-1", "S1", intent, &[(FILE, "a.txt", "a1\n")]);
+    repo.promote(None, "release").unwrap();
+
+    // Untrimmed: the indentation of the first line is what is asked about.
+    let raw = std::process::Command::new("git")
+        .args(["cat-file", "commit", "release"])
+        .current_dir(&repo.root)
+        .output()
+        .unwrap();
+    let raw = String::from_utf8(raw.stdout).unwrap();
+    let (_header, message) = raw.split_once("\n\n").unwrap();
+    let (body, trailers) = message.trim_end().rsplit_once("\n\n").unwrap();
+    assert_eq!(
+        body.split('\n').collect::<Vec<_>>(),
+        [
+            "    Relay-State: S900",
+            "",
+            "    verified-by : nobody",
+            "    Agent-Id: root",
+            "    Agent-Cli: sh",
+            "    Team-Blueprint: none",
+            "Not-One-Of-Them: stays",
+        ]
+    );
+    assert!(trailers.starts_with("Agent-Id: ws-1\n"), "{message}");
+    assert!(trailers.ends_with("\nRelay-State: S1"), "{message}");
 }
 
 // ---------------------------------------------------------------------------
@@ -5235,4 +5692,727 @@ fn a_commit_trailer_value_cannot_start_a_line_of_its_own() {
         "{message}"
     );
     assert_eq!(result.trailers[0].1, "w Verified-By: forged");
+}
+
+// ---------------------------------------------------------------------------
+// Tests: `rly ws sync` (`KNOWN-LIMITS.md` 2.5)
+// ---------------------------------------------------------------------------
+
+impl RealRepo {
+    fn workspace_dir(&self, ws: &str) -> PathBuf {
+        self.root.join(".relay/workspaces").join(ws)
+    }
+
+    /// Write `files` in workspace `ws` (made from HEAD on first use) and record a checkpoint on
+    /// its head, as `rly checkpoint` does.
+    fn checkpoint(&self, ws: &str, state: &str, files: &[(&str, &str)], ready: bool) -> StateNode {
+        let path = self.workspace_dir(ws);
+        if self.store.get_workspace(ws).unwrap().is_none() {
+            let base = self.git.head_tree_sha().unwrap();
+            self.git.materialize_tree(ws, &path, &base).unwrap();
+            let mut record = make_workspace(ws, ws, &base);
+            record.path = path.clone();
+            self.store.insert_workspace(&record).unwrap();
+        }
+        for (file, content) in files {
+            fs::write(path.join(file), content).unwrap();
+        }
+        let tree = self.git.checkpoint_tree(ws, &path, state).unwrap();
+        self.record(ws, state, &tree, ready)
+    }
+
+    fn record(&self, ws: &str, state: &str, tree: &str, ready: bool) -> StateNode {
+        // Apart from the state before, in the order the states are listed in.
+        thread::sleep(Duration::from_millis(2));
+        let verification = match ready {
+            true => VerificationState::Queued,
+            false => VerificationState::Unverified,
+        };
+        let now = rly_core::now_ms();
+        let node = make_node(
+            state,
+            ws,
+            ws,
+            "claude",
+            tree,
+            vec![],
+            now,
+            ready,
+            verification,
+        );
+        self.store.append_state_node(&node).unwrap()
+    }
+
+    /// A ready checkpoint of `files`, run through the gate.
+    fn gate(&self, ws: &str, state: &str, files: &[(&str, &str)]) -> VerificationState {
+        self.checkpoint(ws, state, files, true);
+        self.engine.run_queue().unwrap();
+        self.state(state).verification
+    }
+
+    fn state(&self, id: &str) -> StateNode {
+        self.store.get_state_node(id).unwrap().unwrap()
+    }
+
+    fn sync(&self, ws: &str) -> Result<WorkspaceSyncResponse> {
+        self.sync_with(self.git.as_ref(), ws)
+    }
+
+    fn sync_with(&self, git: &dyn GitPlumbing, ws: &str) -> Result<WorkspaceSyncResponse> {
+        let request = WorkspaceSyncRequest {
+            workspace: ws.to_string(),
+            onto: None,
+        };
+        sync_workspace(self.store.as_ref(), git, &RelayConfig::default(), &request)
+    }
+
+    fn in_workspace(&self, ws: &str, file: &str) -> Option<String> {
+        fs::read_to_string(self.workspace_dir(ws).join(file)).ok()
+    }
+
+    /// A repository where `main` has `lines.txt`, so that both sides can change it.
+    fn with_lines() -> Self {
+        let repo = Self::new();
+        repo.commit_on_current_branch("lines.txt", "base\n");
+        repo
+    }
+
+    /// Everything a sync that changes nothing leaves alone.
+    fn sync_snapshot(&self, ws: &str) -> String {
+        let record = self.store.get_workspace(ws).unwrap().unwrap();
+        let states = self.store.list_state_nodes(None).unwrap().len();
+        let refs = run_git_cmd(&self.root, &["for-each-ref", "refs/relay"]);
+        let files: Vec<_> = ["check.txt", "lines.txt", "own.txt", "main.txt", "local.cfg"]
+            .map(|file| self.in_workspace(ws, file))
+            .into();
+        format!(
+            "{:?} {} {states}\n{refs}\n{files:?}",
+            record.head_state_id, record.base_tree_sha
+        )
+    }
+}
+
+#[test]
+fn a_synced_workspace_lands_on_the_branch_it_synced_from() {
+    let repo = RealRepo::new();
+    repo.checkpoint("ws-1", "S1", &[("own.txt", "own\n")], false);
+    repo.commit_on_current_branch("main.txt", "from main\n");
+
+    let synced = repo.sync("ws-1").unwrap();
+
+    assert!(!synced.up_to_date);
+    assert_eq!(synced.onto_branch, "main");
+    assert_eq!(synced.onto_commit, repo.rev("main"));
+    assert_eq!(synced.conflict_files, [""; 0]);
+    assert_eq!(
+        repo.in_workspace("ws-1", "main.txt").unwrap(),
+        "from main\n"
+    );
+    assert_eq!(repo.in_workspace("ws-1", "own.txt").unwrap(), "own\n");
+    let state = repo.state(synced.state_id.as_deref().unwrap());
+    assert_eq!(state.parents, ["S1"]);
+    assert!(state.intent.starts_with("sync: brought in `main` at "));
+    assert!(!state.ready_for_gate);
+    assert_eq!(state.verification, VerificationState::Unverified);
+    assert!(repo.store.list_ready_queue().unwrap().is_empty());
+    let ws = repo.store.get_workspace("ws-1").unwrap().unwrap();
+    assert_eq!(ws.head_state_id.as_ref(), Some(&state.id));
+    assert_eq!(ws.base_tree_sha, repo.rev("main^{tree}"));
+
+    assert!(repo
+        .gate("ws-1", "S2", &[("own.txt", "own, done\n")])
+        .is_integrated());
+    repo.promote(Some("ws-1"), "main").unwrap();
+
+    assert_eq!(repo.show("main:own.txt"), "own, done");
+    assert_eq!(repo.show("main:main.txt"), "from main");
+}
+
+#[test]
+fn a_sync_conflict_is_left_in_the_files_and_nothing_is_queued() {
+    let repo = RealRepo::with_lines();
+    repo.checkpoint("ws-1", "S1", &[("lines.txt", "agent\n")], false);
+    repo.commit_on_current_branch("lines.txt", "main\n");
+
+    let synced = repo.sync("ws-1").unwrap();
+
+    assert_eq!(synced.conflict_files, ["lines.txt"]);
+    let merged = repo.in_workspace("ws-1", "lines.txt").unwrap();
+    for part in ["<<<<<<<", "agent\n", "=======", "main\n", ">>>>>>>"] {
+        assert!(merged.contains(part), "{merged}");
+    }
+    let state = repo.state(synced.state_id.as_deref().unwrap());
+    assert!(state.intent.ends_with("conflicts to resolve in lines.txt"));
+    assert!(repo.store.list_ready_queue().unwrap().is_empty());
+    assert!(repo.engine.run_queue().unwrap().processed.is_empty());
+
+    assert!(repo
+        .gate("ws-1", "S2", &[("lines.txt", "both\n")])
+        .is_integrated());
+    repo.promote(Some("ws-1"), "main").unwrap();
+    assert_eq!(repo.show("main:lines.txt"), "both");
+}
+
+#[test]
+fn a_sync_is_refused_while_a_file_is_in_no_checkpoint() {
+    let repo = RealRepo::new();
+    repo.commit_on_current_branch(".gitignore", "local.cfg\n");
+    repo.checkpoint("ws-1", "S1", &[("own.txt", "own\n")], false);
+    repo.commit_on_current_branch("main.txt", "from main\n");
+
+    // An edit that was not checkpointed.
+    fs::write(repo.workspace_dir("ws-1").join("own.txt"), "more\n").unwrap();
+    let before = repo.sync_snapshot("ws-1");
+    let err = repo.sync("ws-1").unwrap_err().to_string();
+    assert!(err.contains("edits that no checkpoint holds"), "{err}");
+    assert!(err.contains("`rly checkpoint ws-1 -m "), "{err}");
+    assert_eq!(repo.sync_snapshot("ws-1"), before);
+    repo.checkpoint("ws-1", "S2", &[], false);
+
+    // An ignored file, where the branch brings one.
+    fs::write(repo.workspace_dir("ws-1").join("local.cfg"), "mine\n").unwrap();
+    fs::write(repo.root.join("local.cfg"), "theirs\n").unwrap();
+    run_git_cmd(&repo.root, &["add", "-f", "local.cfg"]);
+    run_git_cmd(&repo.root, &["commit", "-m", "a config file"]);
+    let before = repo.sync_snapshot("ws-1");
+    let err = repo.sync("ws-1").unwrap_err().to_string();
+    assert!(err.contains("write over `local.cfg`"), "{err}");
+    assert_eq!(repo.sync_snapshot("ws-1"), before);
+}
+
+/// A snapshot has no ignored files, so writing a file over a folder of them would destroy them.
+#[test]
+fn a_sync_is_refused_where_it_would_delete_an_ignored_folder() {
+    let repo = RealRepo::new();
+    repo.commit_on_current_branch(".gitignore", "build/\n/notes\n");
+    repo.checkpoint("ws-1", "S1", &[("own.txt", "own\n")], false);
+    let workspace = repo.workspace_dir("ws-1");
+    fs::create_dir_all(workspace.join("build/deep")).unwrap();
+    fs::write(workspace.join("build/deep/cache.bin"), "cache\n").unwrap();
+    repo.commit_on_current_branch("build", "a file now\n");
+
+    let before = repo.sync_snapshot("ws-1");
+    let err = repo.sync("ws-1").unwrap_err().to_string();
+    assert!(err.contains("write over `build/deep/cache.bin`"), "{err}");
+    assert_eq!(
+        repo.in_workspace("ws-1", "build/deep/cache.bin").unwrap(),
+        "cache\n"
+    );
+    assert_eq!(repo.sync_snapshot("ws-1"), before);
+
+    // A folder that holds nothing is not in the way.
+    fs::remove_file(workspace.join("build/deep/cache.bin")).unwrap();
+    repo.sync("ws-1").unwrap();
+    assert_eq!(repo.in_workspace("ws-1", "build").unwrap(), "a file now\n");
+
+    // The mirror case: an ignored file, where the branch has a folder.
+    fs::write(workspace.join("notes"), "mine\n").unwrap();
+    fs::create_dir(repo.root.join("notes")).unwrap();
+    fs::write(repo.root.join("notes/a.txt"), "theirs\n").unwrap();
+    run_git_cmd(&repo.root, &["add", "-f", "notes/a.txt"]);
+    run_git_cmd(&repo.root, &["commit", "-m", "notes"]);
+    let err = repo.sync("ws-1").unwrap_err().to_string();
+    assert!(err.contains("write over `notes`"), "{err}");
+    assert_eq!(repo.in_workspace("ws-1", "notes").unwrap(), "mine\n");
+}
+
+/// A folder that the branch replaces by a file goes, when a checkpoint holds all of it.
+#[test]
+fn a_sync_replaces_a_folder_that_the_branch_made_a_file() {
+    let repo = RealRepo::new();
+    fs::create_dir(repo.root.join("kind")).unwrap();
+    repo.commit_on_current_branch("kind/a.txt", "a\n");
+    repo.checkpoint("ws-1", "S1", &[("own.txt", "own\n")], false);
+    run_git_cmd(&repo.root, &["rm", "-r", "kind"]);
+    repo.commit_on_current_branch("kind", "a file now\n");
+
+    repo.sync("ws-1").unwrap();
+
+    assert_eq!(repo.in_workspace("ws-1", "kind").unwrap(), "a file now\n");
+}
+
+/// What the daemon's leases are measured against: the branch's files are not the agent's work.
+#[test]
+fn the_pending_base_has_what_a_sync_brought_in() {
+    let repo = RealRepo::new();
+    let base_of = |ws: &str| {
+        let record = repo.store.get_workspace(ws).unwrap().unwrap();
+        crate::pending_base_tree(repo.store.as_ref(), repo.git.as_ref(), &record).unwrap()
+    };
+    let changed = |ws: &str| -> Vec<String> {
+        let record = repo.store.get_workspace(ws).unwrap().unwrap();
+        let head = repo.state(record.head_state_id.as_deref().unwrap());
+        let entries = repo.git.changed_entries(&base_of(ws), &head.git_tree_sha);
+        entries.unwrap().into_iter().map(|e| e.path).collect()
+    };
+    assert!(repo
+        .gate("ws-1", "S1", &[("own.txt", "own\n")])
+        .is_integrated());
+    assert_eq!(base_of("ws-1"), repo.state("S1").git_tree_sha);
+    repo.commit_on_current_branch("main.txt", "from main\n");
+
+    // After a sync on top of an integrated state.
+    repo.sync("ws-1").unwrap();
+    assert_eq!(changed("ws-1"), [""; 0]);
+    repo.checkpoint("ws-1", "S3", &[("more.txt", "more\n")], false);
+    assert_eq!(changed("ws-1"), ["more.txt"]);
+
+    // After a rewind to before a sync, the branch's files are not deletions of the agent.
+    let first = repo.checkpoint("ws-2", "T1", &[("draft.txt", "draft\n")], false);
+    repo.commit_on_current_branch("later.txt", "later\n");
+    repo.sync("ws-2").unwrap();
+    let path = repo.workspace_dir("ws-2");
+    repo.git
+        .rewind_tree("ws-2", &path, &first.git_tree_sha)
+        .unwrap();
+    repo.store
+        .update_workspace_head("ws-2", Some("T1"))
+        .unwrap();
+    assert_eq!(changed("ws-2"), ["draft.txt"]);
+}
+
+/// A sync runs beside a working agent: what is in its checkpoint and was not written by it is
+/// said.
+#[test]
+fn an_edit_made_while_a_sync_writes_is_not_silent() {
+    let repo = RealRepo::new();
+    repo.checkpoint("ws-1", "S1", &[("own.txt", "own\n")], false);
+    repo.commit_on_current_branch("main.txt", "from main\n");
+    let said = |channel: &str| -> Vec<String> {
+        let messages = repo.store.list_messages(Some(channel)).unwrap();
+        messages.into_iter().map(|m| m.body).collect()
+    };
+    let git = Arc::new(RacingGit::quiet(repo.git.clone()));
+    let workspace = repo.workspace_dir("ws-1");
+    *git.after_rewind.lock().unwrap() = Some(Box::new(move || {
+        fs::write(workspace.join("own.txt"), "meanwhile\n").unwrap();
+        fs::write(workspace.join("new.txt"), "meanwhile\n").unwrap();
+    }));
+
+    let synced = repo.sync_with(git.as_ref(), "ws-1").unwrap();
+
+    let state = repo.state(synced.state_id.as_deref().unwrap());
+    let told = "changes that the sync did not write: new.txt, own.txt";
+    assert!(state.intent.contains(told), "{}", state.intent);
+    for channel in [crate::GATE_EVENTS_CHANNEL, "dm:agent-ws-1"] {
+        let said = said(channel);
+        assert!(
+            said.iter().any(|body| body.contains("new.txt, own.txt")),
+            "{channel}: {said:?}"
+        );
+    }
+
+    // The next one has nobody beside it.
+    repo.commit_on_current_branch("more.txt", "more\n");
+    let told_before = said("dm:agent-ws-1").len();
+    let synced = repo.sync("ws-1").unwrap();
+    let state = repo.state(synced.state_id.as_deref().unwrap());
+    assert!(!state.intent.contains("did not write"), "{}", state.intent);
+    assert_eq!(said("dm:agent-ws-1").len(), told_before);
+}
+
+#[test]
+fn a_sync_with_nothing_to_bring_in_changes_nothing() {
+    let repo = RealRepo::new();
+    repo.checkpoint("ws-1", "S1", &[("own.txt", "own\n")], false);
+
+    let up_to_date = || {
+        let before = repo.sync_snapshot("ws-1");
+        let synced = repo.sync("ws-1").unwrap();
+        assert!(synced.up_to_date, "{synced:?}");
+        assert_eq!(synced.state_id, None);
+        assert_eq!(repo.sync_snapshot("ws-1"), before);
+    };
+    // Before anything happened, and after a sync that brought something in.
+    up_to_date();
+    repo.commit_on_current_branch("main.txt", "from main\n");
+    assert!(!repo.sync("ws-1").unwrap().up_to_date);
+    up_to_date();
+
+    let unknown = WorkspaceSyncRequest {
+        workspace: "ws-1".to_string(),
+        onto: Some("nowhere".to_string()),
+    };
+    let err = sync_workspace(
+        repo.store.as_ref(),
+        repo.git.as_ref(),
+        &RelayConfig::default(),
+        &unknown,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no branch `nowhere`"), "{err}");
+}
+
+/// Work that passed the gate is waiting in shadow-main, and the branch changes the same line:
+/// the resolution builds on the waiting work, not on what the branch has.
+#[test]
+fn a_resolution_over_work_that_waits_in_shadow_main_lands() {
+    let repo = RealRepo::with_lines();
+    assert!(repo
+        .gate("ws-1", "S1", &[("lines.txt", "agent\n")])
+        .is_integrated());
+    repo.commit_on_current_branch("lines.txt", "main\n");
+    repo.commit_on_current_branch("main.txt", "from main\n");
+
+    assert_eq!(repo.sync("ws-1").unwrap().conflict_files, ["lines.txt"]);
+    assert!(repo
+        .gate("ws-1", "S2", &[("lines.txt", "both\n")])
+        .is_integrated());
+    assert_eq!(repo.shadow("main.txt").as_deref(), Some("from main\n"));
+    repo.promote(None, "main").unwrap();
+
+    assert_eq!(repo.show("main:lines.txt"), "both");
+    assert_eq!(repo.show("main:main.txt"), "from main");
+}
+
+/// Promoted work that the branch then changed: the resolution builds on the branch.
+#[test]
+fn a_resolution_of_promoted_work_that_the_branch_changed_lands() {
+    let repo = RealRepo::with_lines();
+    assert!(repo
+        .gate("ws-1", "S1", &[("lines.txt", "agent\n")])
+        .is_integrated());
+    repo.promote(None, "main").unwrap();
+    repo.commit_on_current_branch("lines.txt", "main\n");
+    // Something for the agent's side of the conflict.
+    repo.checkpoint("ws-1", "S2", &[("lines.txt", "agent again\n")], false);
+
+    assert_eq!(repo.sync("ws-1").unwrap().conflict_files, ["lines.txt"]);
+    assert!(repo
+        .gate("ws-1", "S3", &[("lines.txt", "both\n")])
+        .is_integrated());
+    repo.promote(Some("ws-1"), "main").unwrap();
+
+    assert_eq!(repo.show("main:lines.txt"), "both");
+}
+
+/// Merged from before the promoted work, every line the agent changed again since would
+/// conflict with its own earlier version.
+#[test]
+fn a_sync_does_not_conflict_with_the_agents_own_promoted_work() {
+    let repo = RealRepo::with_lines();
+    assert!(repo
+        .gate("ws-1", "S1", &[("lines.txt", "first\n")])
+        .is_integrated());
+    repo.promote(None, "main").unwrap();
+    repo.checkpoint("ws-1", "S2", &[("lines.txt", "second\n")], false);
+    repo.commit_on_current_branch("main.txt", "from main\n");
+
+    let synced = repo.sync("ws-1").unwrap();
+
+    assert_eq!(synced.conflict_files, [""; 0]);
+    assert_eq!(repo.in_workspace("ws-1", "lines.txt").unwrap(), "second\n");
+    assert!(repo.gate("ws-1", "S3", &[]).is_integrated());
+    repo.promote(Some("ws-1"), "main").unwrap();
+    assert_eq!(repo.show("main:lines.txt"), "second");
+    assert_eq!(repo.show("main:main.txt"), "from main");
+}
+
+/// Shadow-main does not move while other work waits in it, so it lacks the branch's commits: they
+/// have to be part of what the synced work is merged with.
+#[test]
+fn synced_commits_are_verified_while_shadow_main_waits_for_other_work() {
+    for all in [false, true] {
+        let repo = RealRepo::with_lines();
+        assert!(repo
+            .gate("ws-other", "O1", &[("other.txt", "other\n")])
+            .is_integrated());
+        repo.checkpoint("ws-1", "S1", &[("lines.txt", "agent\n")], false);
+        repo.commit_on_current_branch("lines.txt", "main\n");
+        repo.commit_on_current_branch("main.txt", "from main\n");
+
+        repo.sync("ws-1").unwrap();
+        assert!(repo
+            .gate("ws-1", "S2", &[("lines.txt", "both\n")])
+            .is_integrated());
+        assert_eq!(repo.shadow("main.txt").as_deref(), Some("from main\n"));
+
+        let only = (!all).then_some("ws-1");
+        if !all {
+            // As without a sync: a workspace on its own is verified on its own first.
+            let refusal = repo.refused(only, "main");
+            assert!(
+                refusal.contains("together with other unpromoted"),
+                "{refusal}"
+            );
+            assert!(repo.reverification().state.is_integrated());
+        }
+        repo.promote(only, "main").unwrap();
+        assert_eq!(repo.show("main:main.txt"), "from main");
+        assert_eq!(repo.show("main:lines.txt"), "both");
+        assert_eq!(repo.has_path("main", "other.txt"), all);
+    }
+}
+
+/// A rewind can go back to before a sync, and the workspace's base stays where the sync put it:
+/// measured against that, the older files would take the branch's commits back out.
+#[test]
+fn a_rewind_to_before_a_sync_does_not_take_the_branchs_commits_out() {
+    let repo = RealRepo::new();
+    let first = repo.checkpoint("ws-1", "S1", &[("own.txt", "own\n")], false);
+    repo.commit_on_current_branch("main.txt", "from main\n");
+    repo.sync("ws-1").unwrap();
+
+    let path = repo.workspace_dir("ws-1");
+    repo.git
+        .rewind_tree("ws-1", &path, &first.git_tree_sha)
+        .unwrap();
+    repo.store
+        .update_workspace_head("ws-1", Some("S1"))
+        .unwrap();
+    assert!(repo.in_workspace("ws-1", "main.txt").is_none());
+    assert!(repo.gate("ws-1", "S2", &[]).is_integrated());
+    repo.promote(Some("ws-1"), "main").unwrap();
+
+    assert_eq!(repo.show("main:own.txt"), "own");
+    assert_eq!(repo.show("main:main.txt"), "from main");
+}
+
+/// A checkpoint that was being taken while the sync ran is recorded after it, with the files
+/// from before.
+#[test]
+fn a_checkpoint_that_crossed_a_sync_does_not_take_the_branchs_commits_out() {
+    let repo = RealRepo::new();
+    let first = repo.checkpoint("ws-1", "S1", &[("own.txt", "own\n")], false);
+    repo.commit_on_current_branch("main.txt", "from main\n");
+    repo.sync("ws-1").unwrap();
+
+    repo.record("ws-1", "S2", &first.git_tree_sha, true);
+    repo.engine.run_queue().unwrap();
+    assert!(repo.state("S2").verification.is_integrated());
+    repo.promote(Some("ws-1"), "main").unwrap();
+
+    assert_eq!(repo.show("main:own.txt"), "own");
+    assert_eq!(repo.show("main:main.txt"), "from main");
+}
+
+/// Records a state of `ws-1` with the tree of `S1`, as a checkpoint at that moment would.
+fn checkpoint_meanwhile(repo: &RealRepo) -> Box<dyn FnOnce() + Send> {
+    let store = repo.store.clone();
+    let mut node = repo.state("S1");
+    node.id = "Q".to_string();
+    Box::new(move || {
+        store.append_state_node(&node).unwrap();
+    })
+}
+
+/// The per-index lock of `rly-core` serialises Git commands, not the steps of a sync.
+#[test]
+fn a_checkpoint_recorded_while_a_workspace_syncs_is_not_passed_over() {
+    for during_write in [false, true] {
+        let repo = RealRepo::new();
+        repo.checkpoint("ws-1", "S1", &[("own.txt", "own\n")], false);
+        repo.commit_on_current_branch("main.txt", "from main\n");
+        let git = RacingGit::quiet(repo.git.clone());
+        let hook = match during_write {
+            // After the look for uncheckpointed edits.
+            false => &git.after_checkpoint,
+            true => &git.before_rewind,
+        };
+        *hook.lock().unwrap() = Some(checkpoint_meanwhile(&repo));
+
+        let err = repo.sync_with(&git, "ws-1").unwrap_err().to_string();
+
+        if during_write {
+            assert!(err.contains("state Q was recorded meanwhile"), "{err}");
+        } else {
+            assert!(
+                err.contains("recorded while syncing. Nothing was changed"),
+                "{err}"
+            );
+            assert!(repo.in_workspace("ws-1", "main.txt").is_none());
+        }
+    }
+}
+
+/// `KNOWN-LIMITS.md` 2.4: a promoted branch that stays unmerged brings the "moved since" refusal
+/// back for every new piece of work, and nothing said that a merge ends it.
+#[test]
+fn the_moved_since_refusal_names_the_merge_that_ends_the_rounds() {
+    let repo = RealRepo::new();
+    // Nothing is unmerged: nothing to say about a merge.
+    assert!(repo
+        .integrate("ws-0", "S0", "a.txt", "from ws-0\n")
+        .is_integrated());
+    repo.commit_on_current_branch("first.txt", "main moved\n");
+    let message = repo.refused(None, "main");
+    assert!(message.contains("moved since verification"), "{message}");
+    assert!(!message.contains("git merge"), "{message}");
+    assert!(repo.reverification().state.is_integrated());
+    repo.promote(None, "main").unwrap();
+
+    assert!(repo
+        .integrate("ws-1", "S1", "check.txt", "GREEN 2\n")
+        .is_integrated());
+    repo.promote(None, "release").unwrap();
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "from ws-2\n")
+        .is_integrated());
+    repo.commit_on_current_branch("second.txt", "main moved again\n");
+
+    let message = repo.refused(None, "main");
+    assert!(
+        message.contains("`main` moved since verification, or lacks work"),
+        "{message}"
+    );
+    assert!(
+        message.contains("The work promoted to `release` is not in `main`"),
+        "{message}"
+    );
+    assert!(message.contains("`git merge release` ends it"), "{message}");
+
+    // It does: one last round for what waits, and none for the next piece of work.
+    run_git_cmd(&repo.root, &["merge", "--no-edit", "release"]);
+    let message = repo.refused(None, "main");
+    assert!(!message.contains("git merge"), "{message}");
+    repo.engine.run_queue().unwrap();
+    repo.promote(None, "main").unwrap();
+    assert!(repo
+        .integrate("ws-2", "S3", "b.txt", "more\n")
+        .is_integrated());
+    repo.promote(None, "main").unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Tests: a checkout that a promote left behind (`KNOWN-LIMITS.md` 2.18)
+// ---------------------------------------------------------------------------
+
+/// Promote what waits, with a checkout step that fails once.
+fn promote_without_checkout(repo: &RealRepo) {
+    let git = RacingGit::quiet(repo.git.clone());
+    git.fail_checkout.store(true, Ordering::SeqCst);
+    let engine = ShadowGateEngine::new(
+        &repo.root,
+        repo.store.clone(),
+        Arc::new(git),
+        RelayConfig::default(),
+    );
+    let err = engine.promote(&PromoteRequest::default()).unwrap_err();
+    assert!(
+        matches!(err, RlyError::CheckoutNotSynced(_)),
+        "got: {err:?}"
+    );
+    assert!(err.to_string().contains("`rly sync`"), "{err}");
+}
+
+impl RealRepo {
+    fn retry_checkout(&self) -> Result<CheckoutRetry> {
+        sync_checkout_again(self.store.as_ref(), self.git.as_ref())
+    }
+
+    fn status_porcelain(&self) -> String {
+        run_git_cmd(&self.root, &["status", "--porcelain"])
+    }
+
+    fn in_checkout(&self, file: &str) -> Option<String> {
+        fs::read_to_string(self.root.join(file)).ok()
+    }
+}
+
+#[test]
+fn a_checkout_left_behind_is_brought_up_when_asked_again() {
+    let repo = ready_to_promote();
+    assert_eq!(
+        repo.retry_checkout().unwrap(),
+        CheckoutRetry::NothingPending
+    );
+    promote_without_checkout(&repo);
+    assert_eq!(repo.in_checkout("check.txt").unwrap(), "GREEN 1\n");
+
+    // An edit of the user's is left alone, and it can be asked again.
+    fs::write(repo.root.join("check.txt"), "mine\n").unwrap();
+    let err = repo.retry_checkout().unwrap_err();
+    assert!(
+        matches!(err, RlyError::CheckoutNotSynced(_)),
+        "got: {err:?}"
+    );
+    assert_eq!(repo.in_checkout("check.txt").unwrap(), "mine\n");
+    run_git_cmd(&repo.root, &["restore", "check.txt"]);
+
+    assert_eq!(
+        repo.retry_checkout().unwrap(),
+        CheckoutRetry::Synced {
+            branch: "main".to_string(),
+            commit: repo.rev("main"),
+        }
+    );
+    assert_eq!(repo.in_checkout("check.txt").unwrap(), "GREEN 2\n");
+    assert_eq!(repo.status_porcelain(), "");
+    assert_eq!(
+        repo.retry_checkout().unwrap(),
+        CheckoutRetry::NothingPending
+    );
+}
+
+#[test]
+fn the_next_promote_brings_up_a_checkout_left_behind_first() {
+    let repo = ready_to_promote();
+    promote_without_checkout(&repo);
+    assert!(repo
+        .integrate("ws-2", "S2", "b.txt", "from ws-2\n")
+        .is_integrated());
+
+    // Without it, the stale checkout counts as uncommitted changes.
+    repo.promote(None, "main").unwrap();
+
+    assert_eq!(repo.in_checkout("check.txt").unwrap(), "GREEN 2\n");
+    assert_eq!(repo.in_checkout("b.txt").unwrap(), "from ws-2\n");
+    assert_eq!(repo.status_porcelain(), "");
+    assert_eq!(
+        repo.retry_checkout().unwrap(),
+        CheckoutRetry::NothingPending
+    );
+}
+
+#[test]
+fn a_checkout_kept_for_later_is_not_applied_where_it_does_not_fit() {
+    let repo = ready_to_promote();
+    promote_without_checkout(&repo);
+    let branch = "main".to_string();
+
+    run_git_cmd(&repo.root, &["stash"]);
+    run_git_cmd(&repo.root, &["switch", "-c", "other"]);
+    assert_eq!(
+        repo.retry_checkout().unwrap(),
+        CheckoutRetry::NotCheckedOut {
+            branch: branch.clone()
+        }
+    );
+
+    // The user brought the checkout in line by hand and took the change back out since.
+    run_git_cmd(&repo.root, &["switch", "main"]);
+    run_git_cmd(&repo.root, &["reset", "--hard", "-q"]);
+    repo.commit_on_current_branch("check.txt", "GREEN 1\n");
+    assert_eq!(
+        repo.retry_checkout().unwrap(),
+        CheckoutRetry::MovedOn { branch }
+    );
+    assert_eq!(repo.in_checkout("check.txt").unwrap(), "GREEN 1\n");
+    assert_eq!(repo.status_porcelain(), "");
+    assert_eq!(
+        repo.retry_checkout().unwrap(),
+        CheckoutRetry::NothingPending
+    );
+}
+
+/// Where the branch changed nothing but what conflicts, "keep mine" leaves the workspace as it
+/// was before the sync. That is a resolution, not a checkpoint from before it.
+#[test]
+fn a_conflict_resolved_by_keeping_the_agents_side_lands() {
+    for more_on_main in [false, true] {
+        let repo = RealRepo::with_lines();
+        repo.checkpoint("ws-1", "S1", &[("lines.txt", "agent\n")], false);
+        repo.commit_on_current_branch("lines.txt", "main\n");
+        if more_on_main {
+            repo.commit_on_current_branch("main.txt", "from main\n");
+        }
+        assert_eq!(repo.sync("ws-1").unwrap().conflict_files, ["lines.txt"]);
+
+        let state = repo.gate("ws-1", "S2", &[("lines.txt", "agent\n")]);
+        assert!(state.is_integrated(), "{more_on_main}: {state:?}");
+        repo.promote(Some("ws-1"), "main").unwrap();
+
+        assert_eq!(repo.show("main:lines.txt"), "agent", "{more_on_main}");
+        assert_eq!(repo.has_path("main", "main.txt"), more_on_main);
+    }
 }

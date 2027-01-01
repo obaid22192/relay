@@ -12,11 +12,11 @@ use std::time::Duration;
 
 use rly_core::{
     format_self_heal_prompt, load_team_blueprint, now_ms, AgentRole, AgentStatus, BusMessagesQuery,
-    BusSendRequest, CheckpointApiRequest, DaemonEvent, GateCandidateResult, GateDiagnostic,
+    BusSendRequest, Caller, CheckpointApiRequest, DaemonEvent, GateCandidateResult, GateDiagnostic,
     GateRunFailure, GateRunOutcome, Result, RlyError, RuntimeAgentInfo, SelfHealPhase,
     SelfHealResponse, SelfHealStatus, ShadowGate, StateNode, VerificationReport, VerificationState,
-    WorkspaceStatus, CHANNEL_GATE_EVENTS, DAEMON_NS_GATE_RUN, DAEMON_NS_OPEN_PROMPTS,
-    DAEMON_NS_SELF_HEAL,
+    WorkspaceStatus, WorkspaceSyncResponse, CHANNEL_GATE_EVENTS, DAEMON_NS_GATE_RUN,
+    DAEMON_NS_OPEN_PROMPTS, DAEMON_NS_SELF_HEAL,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 use crate::bus;
 use crate::leases;
 use crate::state::DaemonState;
+use crate::text::one_line;
 
 /// `from_agent` of self-heal bus messages.
 pub const SELF_HEAL_AGENT: &str = "self-heal";
@@ -43,11 +44,38 @@ const JOURNAL_KEY: &str = "unrouted";
 /// An agent that stopped reading stdin must not stall the gate.
 const PROMPT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Quick retries when the gate itself errors (e.g. a transiently locked shadow workspace). After
-/// them the error is reported, and the runs go on at [`AUTO_RUN_SLOW_RETRY_DELAY`].
+/// them the error is reported, and the runs go on at [`RetryDelays::slow`].
 const MAX_QUICK_AUTO_RUN_RETRIES: u32 = 3;
-const AUTO_RUN_RETRY_DELAY: Duration = Duration::from_secs(1);
-/// What stops the gate (a full disk, a file held open) may go away without a new checkpoint.
-pub(crate) const AUTO_RUN_SLOW_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+
+/// How long the gate worker waits after a run that ended in an error.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetryDelays {
+    /// After the first one. After the next ones, that many times as long.
+    pub quick: Duration,
+    /// After the quick retries. What stops the gate (a full disk, a file held open) may go away
+    /// without a new checkpoint.
+    pub slow: Duration,
+}
+
+impl Default for RetryDelays {
+    fn default() -> Self {
+        Self {
+            quick: Duration::from_secs(1),
+            slow: Duration::from_secs(5 * 60),
+        }
+    }
+}
+
+impl RetryDelays {
+    /// How long to wait after the `failures`th automatic run in a row that ended in an error.
+    fn after(&self, failures: u32) -> Duration {
+        if failures <= MAX_QUICK_AUTO_RUN_RETRIES {
+            self.quick * failures
+        } else {
+            self.slow
+        }
+    }
+}
 
 /// A self-heal prompt handed to a live agent whose fix has not been checkpointed yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,7 +124,7 @@ pub fn spawn_gate_worker(state: Arc<DaemonState>) -> JoinHandle<()> {
                 break;
             }
             failures += 1;
-            let delay = retry_delay(failures);
+            let delay = leases::lock(&state.gate_retry).after(failures);
             retry_at = Some(Instant::now() + delay);
             state.gate_retries_in(delay);
             warn!(
@@ -131,15 +159,6 @@ pub fn spawn_gate_worker(state: Arc<DaemonState>) -> JoinHandle<()> {
         }
         debug!("gate worker shut down");
     })
-}
-
-/// How long to wait after the `failures`th automatic run in a row that ended in an error.
-fn retry_delay(failures: u32) -> Duration {
-    if failures <= MAX_QUICK_AUTO_RUN_RETRIES {
-        AUTO_RUN_RETRY_DELAY * failures
-    } else {
-        AUTO_RUN_SLOW_RETRY_DELAY
-    }
 }
 
 /// Run the Shadow Queue once (runs are serialized) and post-process its outcome.
@@ -625,6 +644,12 @@ pub async fn status(state: &DaemonState) -> SelfHealResponse {
     }
 }
 
+/// Whether the loop of `workspace_id` has been given up, and handed to the Lead.
+pub(crate) async fn is_exhausted(state: &DaemonState, workspace_id: &str) -> bool {
+    let status = current_status(state, workspace_id).await;
+    status.is_some_and(|status| status.phase == SelfHealPhase::Exhausted)
+}
+
 async fn current_status(state: &DaemonState, workspace_id: &str) -> Option<SelfHealStatus> {
     state.self_heal.read().await.get(workspace_id).cloned()
 }
@@ -865,6 +890,57 @@ pub(crate) fn direct_channel(agent_id: &str) -> String {
 /// The agent whose direct channel `channel` is, if it is one.
 pub(crate) fn direct_channel_agent(channel: &str) -> Option<&str> {
     channel.trim().strip_prefix(DIRECT_CHANNEL_PREFIX)
+}
+
+/// How many files a message about a sync names.
+const MAX_SYNC_FILES: usize = 50;
+
+/// Tell everybody on the channel of the gate, in one line, and `agents`, who work there and did not
+/// ask for it, what a sync did to their files.
+pub(crate) fn say_synced(
+    state: &DaemonState,
+    caller: &Caller,
+    agents: &[&str],
+    synced: &WorkspaceSyncResponse,
+    state_id: &str,
+) {
+    let by = match caller.agent_id() {
+        Some(agent_id) => format!("agent `{agent_id}`"),
+        None => "the operator".to_string(),
+    };
+    let commit: String = synced.onto_commit.chars().take(10).collect();
+    let what = format!(
+        "the commits of branch `{}` (up to {commit}) into workspace `{}`",
+        one_line(&synced.onto_branch),
+        synced.workspace_name
+    );
+    let count = synced.conflict_files.len();
+    let conflicts = match count {
+        0 => "no conflicts".to_string(),
+        _ => format!("{count} file(s) with conflicts to resolve"),
+    };
+    let line = format!("[sync] {by} brought {what}: state {state_id}, {conflicts}.");
+    post(state, CHANNEL_GATE_EVENTS, None, line);
+
+    let mut body = format!(
+        "[sync] {by} brought {what}, where you work. The result is checkpoint {state_id}. \
+         Files have changed: read a file again before you edit it."
+    );
+    if count > 0 {
+        body.push_str(
+            "\nThese files were changed on both sides. Resolve the conflict markers in them (a \
+             file that is not text has one of the two versions) before your next checkpoint:",
+        );
+        for file in synced.conflict_files.iter().take(MAX_SYNC_FILES) {
+            body.push_str(&format!("\n- {}", one_line(file)));
+        }
+        if count > MAX_SYNC_FILES {
+            body.push_str(&format!("\n- and {} more", count - MAX_SYNC_FILES));
+        }
+    }
+    for agent in agents {
+        post(state, &direct_channel(agent), None, body.clone());
+    }
 }
 
 /// Bus trouble must never abort gate post-processing.

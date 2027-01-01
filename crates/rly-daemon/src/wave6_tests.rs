@@ -9,6 +9,7 @@ use std::time::Duration;
 use axum::response::IntoResponse;
 use futures_util::StreamExt;
 use reqwest::{Method, StatusCode};
+use rly_core::StreamEvent;
 use rly_core::{
     daemon_lock_path, needs_own_token, new_ulid, operator_lock_file_name, relay_dir,
     required_scope, rpc_needs_own_token, rpc_required_scope, ws_protocols_for, AdapterMode,
@@ -22,8 +23,9 @@ use rly_core::{
     ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH, ROUTE_HOOK_PRE_EDIT,
     ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC,
     ROUTE_SHUTDOWN, ROUTE_STATES, ROUTE_STATUS, ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL,
-    ROUTE_WORKSPACES, ROUTE_WS, RPC_AGENTS_HANDOFF, RPC_BUS_SEND, RPC_ERROR_AGENT_TOKEN_REQUIRED,
-    RPC_ERROR_OPERATOR_REQUIRED, RPC_ERROR_OTHER_AGENT, WS_PROTOCOL,
+    ROUTE_WORKSPACES, ROUTE_WORKSPACES_SYNC, ROUTE_WS, RPC_AGENTS_HANDOFF, RPC_BUS_SEND,
+    RPC_ERROR_AGENT_TOKEN_REQUIRED, RPC_ERROR_OPERATOR_REQUIRED, RPC_ERROR_OTHER_AGENT,
+    WS_PROTOCOL,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -32,9 +34,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Error as WsError;
 
 use crate::lock::{create_operator_lock, reap_operator_locks};
-use crate::routes::{call_method, ApiError, RPC_METHODS};
+use crate::routes::{call_method, ApiError, ROUTE_CHECKOUT_SYNC, RPC_METHODS};
 use crate::server;
-use crate::slice3_tests::{gate_config, no_watcher, Fixture, SESSION, SESSION_TS_EDITED};
+use crate::slice3_tests::{gate_config, no_watcher, Fixture, CHECKOUT, SESSION, SESSION_TS_EDITED};
 use crate::tests::{init_test_git_repo, test_config};
 use crate::{start_daemon, DaemonHandle};
 
@@ -54,7 +56,7 @@ pub(crate) fn own(agent_id: &str) -> Caller {
 /// Every route behind the token, and who may call it. A route that is missing here fails
 /// `every_route_asks_for_the_token_it_should`: decide which token it needs, in
 /// `rly_core::AGENT_ROUTES` too, before adding it.
-const ROUTES: [(&str, &str, TokenScope); 35] = [
+const ROUTES: [(&str, &str, TokenScope); 37] = [
     ("GET", ROUTE_STATUS, Agent),
     ("GET", ROUTE_AGENTS, Agent),
     ("GET", ROUTE_AGENT_BY_ID, Agent),
@@ -63,6 +65,8 @@ const ROUTES: [(&str, &str, TokenScope); 35] = [
     ("GET", ROUTE_BUS_MESSAGES, Agent),
     ("POST", ROUTE_CHECKPOINTS, Agent),
     ("POST", ROUTE_REWIND, Agent),
+    ("POST", ROUTE_WORKSPACES_SYNC, Agent),
+    ("POST", ROUTE_CHECKOUT_SYNC, Operator),
     ("POST", ROUTE_FORK, Agent),
     ("GET", ROUTE_GATE_STATUS, Agent),
     ("GET", ROUTE_GATE_HEAL, Agent),
@@ -94,7 +98,7 @@ const ROUTES: [(&str, &str, TokenScope); 35] = [
 ];
 
 /// Every JSON-RPC method, and who may call it.
-const METHODS: [(&str, TokenScope); 21] = [
+const METHODS: [(&str, TokenScope); 22] = [
     ("bus.send", Agent),
     ("bus.messages", Agent),
     ("gate.status", Agent),
@@ -109,6 +113,7 @@ const METHODS: [(&str, TokenScope); 21] = [
     ("status", Operator),
     ("checkpoint", Operator),
     ("rewind", Operator),
+    ("workspaces.sync", Operator),
     ("fork", Operator),
     ("gate.run", Operator),
     ("agents.compute", Operator),
@@ -281,6 +286,9 @@ async fn every_route_asks_for_the_token_it_should() {
             } else if caller == SHARED && needs_own_token(method, route) {
                 let refused = (StatusCode::FORBIDDEN, API_CODE_AGENT_TOKEN_REQUIRED);
                 assert_eq!((answer.0, answer.1.as_str()), refused, "{what}");
+            } else if route == ROUTE_CHECKOUT_SYNC {
+                // For a Lead only, and it has no body that could be wrong first.
+                assert_refused(&answer, &what);
             } else {
                 assert_ne!(answer.0, StatusCode::FORBIDDEN, "{what}");
                 assert_ne!(answer.0, StatusCode::UNAUTHORIZED, "{what}");
@@ -1113,7 +1121,8 @@ async fn no_token_is_in_an_answer_or_in_an_event() {
     request.headers_mut().insert("authorization", bearer);
     let (mut events, _) = connect_async(request).await.expect("connect");
 
-    // Something to tell: agents, a workspace, a checkpoint, a handoff, messages and an approval.
+    // Something to tell: agents, a workspace, a checkpoint, a handoff, messages, an approval, a
+    // gate run that ends in an error, a soft-lease alert and what an agent says.
     let compute = json!({ "cli": "agy", "model": "m" });
     let checkpoint = json!({ "workspace": "worker-1", "summary": "work", "ready_for_gate": true });
     let handoff = format!("{ROUTE_AGENTS}/worker-1/handoff");
@@ -1135,6 +1144,19 @@ async fn no_token_is_in_an_answer_or_in_an_event() {
         .post_as(&own("lead-1"), ROUTE_TEAM_CONTROL, &escalate)
         .await;
     assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+
+    let shadow = crate::wave7_tests::block_gate(&fx);
+    fx.state.gate_run().await.expect_err("blocked");
+    fs::remove_file(shadow).expect("unblock the gate");
+
+    fx.write("worker-1", SESSION, SESSION_TS_EDITED);
+    fx.touch("worker-1", SESSION).await;
+    fx.pre_edit("lead-1", Some(CHECKOUT)).await;
+    let said = StreamEvent::AssistantText {
+        text: "what it said".to_string(),
+        is_delta: false,
+    };
+    fx.stream("worker-1", [said]).await;
 
     // Every route with every token: answers, and errors of every kind.
     let mut answers = Vec::new();
@@ -1171,6 +1193,13 @@ async fn no_token_is_in_an_answer_or_in_an_event() {
         assert!(statuses.contains(&status), "no {status} in {statuses:?}");
     }
 
+    let told = answers.iter().any(|(route, text)| {
+        route.ends_with(ROUTE_DASHBOARD)
+            && text.contains("what it said")
+            && !text.contains(r#""recent_alerts":[]"#)
+    });
+    assert!(told, "a snapshot with an alert and with what an agent said");
+
     let mut kinds = BTreeSet::new();
     loop {
         let frame = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
@@ -1184,6 +1213,7 @@ async fn no_token_is_in_an_answer_or_in_an_event() {
         answers.push(("event".to_string(), text.to_string()));
     }
     assert!(kinds.len() >= 6, "{kinds:?}");
+    assert!(kinds.contains("gate_run_failed"), "{kinds:?}");
 
     let file = fx.handle.lock_info().operator_lock.clone().expect("path");
     let file = fs::read_to_string(file).expect("operator file");

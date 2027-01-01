@@ -30,7 +30,7 @@ pub enum Commands {
     /// Initialize Relay (.relay/, relay.db, relay.toml, refs/relay/shadow/main) in a Git repository.
     Init(InitArgs),
 
-    /// Create, list, or inspect isolated agent workspaces.
+    /// Create, list, inspect, or sync isolated agent workspaces.
     Ws(WsArgs),
 
     /// Snapshot a workspace into an immutable AgentVCS StateNode.
@@ -50,6 +50,12 @@ pub enum Commands {
 
     /// Compile VERIFIED_INTEGRATED states into a clean canonical Git commit with provenance trailers.
     Promote(PromoteArgs),
+
+    /// Bring the checkout in line after a promote that moved its branch but could not update it.
+    ///
+    /// That promote said "Promoted, but the checkout was not updated". Files with edits of your own
+    /// are never overwritten: then this says what is in the way, and can be run again.
+    Sync,
 
     /// Boot a Team Blueprint on `rlyd` (starting the daemon if needed).
     Up(UpArgs),
@@ -78,6 +84,12 @@ pub enum Commands {
     /// Switch or escalate an agent's CLI, model, or reasoning effort via respawn.
     Compute(ComputeArgs),
 
+    /// List what waits for the operator's approval, or answer it (requires `rlyd`).
+    ///
+    /// Without a subcommand: every request that waits, with its id, its kind, the agent it is
+    /// about and its whole text. Only the operator answers; an agent is refused.
+    Approvals(ApprovalsArgs),
+
     /// Publish or read messages on `rly-bus` (`#team-decisions`, `dm:<agent>`, etc.).
     Bus(BusArgs),
 
@@ -97,6 +109,10 @@ pub enum Commands {
 #[derive(Debug, Args)]
 pub struct InitArgs {
     /// Verification command to write into relay.toml (`verification.command`).
+    ///
+    /// The Shadow Gate runs it in a shell and waits for that shell. Whatever the command leaves
+    /// running is stopped when its shell exits, so a command that needs background work must wait
+    /// for it itself.
     #[arg(long = "verify-cmd", value_name = "CMD")]
     pub verify_cmd: Option<String>,
 
@@ -119,8 +135,27 @@ pub enum WsCommand {
     /// List all registered Relay workspaces.
     List,
 
+    /// Bring the commits of a branch into a workspace, as a new checkpoint.
+    ///
+    /// For a workspace that is behind: its work is merged with what the branch has now. Where both
+    /// changed the same lines, the files get conflict markers and are listed; resolve them, then
+    /// `rly checkpoint`. The new checkpoint is not queued for the gate.
+    ///
+    /// Refused while the workspace has edits that no checkpoint holds.
+    Sync(WsSyncArgs),
+
     /// Print deterministic isolation and shared-cache environment variables for a workspace.
     Env(WsEnvArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WsSyncArgs {
+    /// Workspace name or ID.
+    pub workspace: String,
+
+    /// Branch to take the commits from (defaults to the one `rly promote` would commit to).
+    #[arg(long, value_name = "BRANCH")]
+    pub onto: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -232,13 +267,24 @@ pub struct GateArgs {
 #[derive(Debug, Subcommand)]
 pub enum GateCommand {
     /// Process queued READY StateNodes sequentially against refs/relay/shadow/main.
-    Run,
+    Run(GateRunArgs),
 
     /// Show current shadow-main state and queued/integrated/failed/conflicted nodes.
     Status,
 
     /// Show closed-loop self-heal state per agent (requires `rlyd`).
     Heal,
+}
+
+#[derive(Debug, Args)]
+pub struct GateRunArgs {
+    /// Run nothing; forget the re-verifications that refused promotes asked for.
+    ///
+    /// A refused `rly promote` leaves a request, and every gate run verifies what it asked for
+    /// until that is done. Use this when a request fails every time, or when the work will not be
+    /// promoted after all. The next refused promote asks again.
+    #[arg(long)]
+    pub forget_reverify: bool,
 }
 
 #[derive(Debug, Args)]
@@ -306,7 +352,9 @@ pub enum DaemonCommand {
     /// Show live `rlyd` status, active agents, telemetry, and pending approvals.
     Status,
 
-    /// Request graceful shutdown of the running `rlyd` daemon.
+    /// Stop the running `rlyd` and wait until it has closed its database.
+    ///
+    /// After that, another `rlyd` can start. Fails when it is still closing after two minutes.
     Stop,
 
     /// Run `rlyd` in the foreground serving the HTTP/JSON-RPC + WebSocket API.
@@ -520,7 +568,8 @@ pub struct ComputeArgs {
     #[arg(long, value_name = "MODEL")]
     pub model: String,
 
-    /// Target reasoning effort level (none|low|medium|high|xhigh|max).
+    /// Target reasoning effort level (none|low|medium|high|xhigh|max). Without it the agent keeps
+    /// the effort it has.
     #[arg(long, value_name = "LEVEL")]
     pub effort: Option<EffortLevel>,
 
@@ -546,6 +595,27 @@ pub struct ComputeArgs {
     /// Bypass supervised approval gating.
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ApprovalsArgs {
+    #[command(subcommand)]
+    pub command: Option<ApprovalsCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ApprovalsCommand {
+    /// Approve a request: what it asks for is done at once.
+    Approve(ApprovalIdArgs),
+
+    /// Reject a request: nothing is done.
+    Reject(ApprovalIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ApprovalIdArgs {
+    /// Approval id from `rly approvals`, or the start of it if only one begins like that.
+    pub id: String,
 }
 
 #[derive(Debug, Args)]
@@ -926,7 +996,17 @@ mod tests {
         assert!(matches!(
             run.command,
             Commands::Gate(GateArgs {
-                command: GateCommand::Run
+                command: GateCommand::Run(GateRunArgs {
+                    forget_reverify: false
+                })
+            })
+        ));
+        assert!(matches!(
+            parse(&["rly", "gate", "run", "--forget-reverify"]),
+            Commands::Gate(GateArgs {
+                command: GateCommand::Run(GateRunArgs {
+                    forget_reverify: true
+                })
             })
         ));
 
@@ -968,6 +1048,24 @@ mod tests {
                 assert_eq!(args.ws.as_deref(), Some("ws-good"));
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_sync_commands() {
+        assert!(matches!(parse(&["rly", "sync"]), Commands::Sync));
+        for (args, onto) in [
+            (&["rly", "ws", "sync", "ws-a"][..], None),
+            (&["rly", "ws", "sync", "ws-a", "--onto", "dev"], Some("dev")),
+        ] {
+            let Commands::Ws(WsArgs {
+                command: WsCommand::Sync(sync),
+            }) = parse(args)
+            else {
+                panic!("expected ws sync");
+            };
+            assert_eq!(sync.workspace, "ws-a");
+            assert_eq!(sync.onto.as_deref(), onto);
         }
     }
 
@@ -1373,6 +1471,18 @@ mod tests {
         assert!(help.contains("block_on_collision = true"), "{help}");
     }
 
+    #[test]
+    fn compute_help_says_that_the_effort_stays_without_the_option() {
+        let help = Cli::try_parse_from(["rly", "compute", "--help"])
+            .unwrap_err()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("Without it the agent keeps the effort"),
+            "{help}"
+        );
+    }
+
     fn parse(args: &[&str]) -> Commands {
         Cli::try_parse_from(args)
             .unwrap_or_else(|e| panic!("{args:?} should parse: {e}"))
@@ -1432,6 +1542,37 @@ mod tests {
 
         assert!(Cli::try_parse_from(["rly", "leases", "touch", "ws-a"]).is_err());
         assert!(Cli::try_parse_from(["rly", "leases", "release"]).is_err());
+    }
+
+    /// `KNOWN-LIMITS.md` 3.3.
+    #[test]
+    fn init_help_says_what_happens_to_what_the_command_leaves_running() {
+        let help = Cli::try_parse_from(["rly", "init", "--help"])
+            .unwrap_err()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("leaves running is stopped when its shell exits"),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn parse_approvals() {
+        let Commands::Approvals(args) = parse(&["rly", "approvals", "--json"]) else {
+            panic!("expected approvals");
+        };
+        assert!(args.command.is_none());
+
+        let Commands::Approvals(args) = parse(&["rly", "approvals", "approve", "01J"]) else {
+            panic!("expected approvals");
+        };
+        assert!(matches!(args.command, Some(ApprovalsCommand::Approve(a)) if a.id == "01J"));
+        let Commands::Approvals(args) = parse(&["rly", "approvals", "reject", "01J"]) else {
+            panic!("expected approvals");
+        };
+        assert!(matches!(args.command, Some(ApprovalsCommand::Reject(a)) if a.id == "01J"));
+        assert!(Cli::try_parse_from(["rly", "approvals", "approve"]).is_err());
     }
 
     #[test]

@@ -78,6 +78,13 @@ impl GitPlumbing for RacingGit {
     fn list_tracked_files(&self, tree_sha: &str) -> Result<Vec<String>> {
         self.inner.list_tracked_files(tree_sha)
     }
+    fn changed_entries(
+        &self,
+        old_tree: &str,
+        new_tree: &str,
+    ) -> Result<Vec<rly_core::ChangedEntry>> {
+        self.inner.changed_entries(old_tree, new_tree)
+    }
     fn read_tree_file(&self, tree_sha: &str, file_path: &str) -> Result<Option<String>> {
         self.inner.read_tree_file(tree_sha, file_path)
     }

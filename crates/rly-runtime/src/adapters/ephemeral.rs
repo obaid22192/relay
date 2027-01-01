@@ -39,8 +39,9 @@
 //! `deny write_file` targets. The terminal sandbox enforces such a rule only on what exists when a
 //! command runs, and then also refuses to remove or rename it, so the missing ones are created
 //! empty, `.mcp.json` as a folder too: Git does not see empty folders, and `claude` reads no
-//! servers from one. Not guarded: a `.claude/skills` folder further down the workspace, which
-//! `claude` loads once it works with files beside it.
+//! servers from one. Further down the workspace no rule reaches (`claude` loads a
+//! `.claude/skills` folder there once it works with files beside it), so what the project does not
+//! have there is moved to quarantine before a session starts: see [`quarantine_planted_config`].
 //!
 //! The agent's own daemon token (`SpawnConfig::agent_token`) reaches the MCP bridge and the hooks
 //! through the CLI's environment, which the adapters set. It is repeated in the `env` blocks of
@@ -57,12 +58,14 @@
 //! both; `deny` beats them.
 //! `claude` has no such sandbox here: its rules are best effort, see `claude_deny_rules`.
 
-use std::ffi::OsStr;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use rly_core::{runtime_dir, AdapterMode, Result, SpawnConfig, ENV_AGENT_TOKEN};
+use rly_core::{relay_dir, runtime_dir, AdapterMode, Result, SpawnConfig, ENV_AGENT_TOKEN};
 use serde_json::{json, Value};
 use tracing::warn;
 
@@ -307,6 +310,353 @@ fn create_empty_dir(dir: &Path) -> Result<()> {
 /// A link to a directory needs `remove_dir` on Windows, any other one `remove_file`.
 fn remove_link(path: &Path) -> std::io::Result<()> {
     fs::remove_dir(path).or_else(|_| fs::remove_file(path))
+}
+
+/// Under `.relay/`: where planted configuration goes, in a folder per agent.
+const QUARANTINE_SUBDIR: &str = "quarantine";
+
+/// A sweep of one workspace for agent configuration that the project does not have.
+pub(crate) struct Sweep<'a> {
+    pub(crate) repo_root: &'a Path,
+    pub(crate) workspace: &'a Path,
+    /// The agent that is about to start; what is moved is filed under its name.
+    pub(crate) agent_id: &'a str,
+    /// What belongs in the workspace, as repository-relative paths with forward slashes: the
+    /// files of the tree it was made from, and of what the project has since.
+    pub(crate) expected: &'a [String],
+    /// `[workspace] copy_ignored` of `relay.toml`: the paths, folders and patterns that Relay
+    /// copies into a workspace from the repository.
+    pub(crate) copy_ignored: &'a [String],
+    /// `[agents] guard` of `relay.toml`: more names than [`GUARDED_FOLDERS`] and [`MCP_JSON`].
+    pub(crate) guard: &'a [String],
+}
+
+/// What a sweep did.
+#[derive(Debug, Default)]
+pub(crate) struct Swept {
+    /// Moved to quarantine.
+    pub(crate) moved: Vec<String>,
+    /// Folders that could not be listed: what is in them was not looked at, and stays.
+    pub(crate) unread: Vec<String>,
+}
+
+/// Move what is named like agent configuration, below the top level of the workspace and not
+/// among `expected`, to `.relay/quarantine/<agent>/<path>` (`KNOWN-LIMITS.md` 6.4). The permission rules of a session cover the top level only.
+///
+/// Links are moved as links and never followed. Folders that Git ignores are not looked into,
+/// but a guarded name is moved also when it is ignored itself, so that a line in `.gitignore`
+/// does not keep it in place. What cannot be moved is an error: no session may start beside it.
+/// A folder that cannot be listed is not: it would stop every later session.
+pub(crate) fn quarantine_planted_config(sweep: &Sweep<'_>) -> Result<Swept> {
+    let names: Vec<String> = GUARDED_FOLDERS
+        .into_iter()
+        .chain([MCP_JSON])
+        .map(str::to_string)
+        .chain(sweep.guard.iter().cloned())
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let expected = Expected::new(sweep.repo_root, sweep.expected, sweep.copy_ignored);
+    let mut planted = Vec::new();
+    let mut unread = Vec::new();
+
+    // One level of folders at a time, so that Git is asked once a level what it ignores.
+    let mut level = vec![PathBuf::new()];
+    while !level.is_empty() {
+        let mut below = Vec::new();
+        for folder in &level {
+            for (name, kind) in listed(sweep.workspace, folder, &mut unread) {
+                let path = folder.join(&name);
+                if names.contains(&name.to_string_lossy().to_lowercase()) {
+                    // At the top level the session's rules hold.
+                    if !folder.as_os_str().is_empty() {
+                        expected.unexpected(
+                            sweep.workspace,
+                            &path,
+                            kind,
+                            &mut planted,
+                            &mut unread,
+                        );
+                    }
+                } else if kind.is_dir() && name != ".git" {
+                    below.push(path);
+                }
+            }
+        }
+        let asked: Vec<String> = below.iter().map(|path| shown(path)).collect();
+        let ignored = ignored_folders(sweep.repo_root, sweep.workspace, &asked);
+        below.retain(|path| !ignored.contains(&shown(path)));
+        level = below;
+    }
+
+    planted.sort_by_key(|path| shown(path));
+    let quarantine = relay_dir(sweep.repo_root).join(QUARANTINE_SUBDIR);
+    let agent = sanitize_agent_segment(sweep.agent_id);
+    let mut moved = Vec::new();
+    for path in &planted {
+        match move_aside(sweep.workspace, path, &quarantine, &agent)? {
+            true => moved.push(shown(path)),
+            false => unread.push(shown(path)),
+        }
+    }
+    unread.sort();
+    Ok(Swept { moved, unread })
+}
+
+/// `path`, relative to a workspace, with forward slashes. A name that is not Unicode reads the
+/// way it does in the file lists of Git that it is compared with.
+fn shown(path: &Path) -> String {
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
+}
+
+/// The names in `folder` with their kinds, links not followed (a junction is no folder here).
+fn entries(folder: &Path) -> std::io::Result<Vec<(OsString, fs::FileType)>> {
+    fs::read_dir(folder)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((entry.file_name(), entry.file_type()?))
+        })
+        .collect()
+}
+
+/// [`entries`] of `workspace/folder`; nothing, and the folder noted in `unread`, when it cannot
+/// be listed.
+fn listed(
+    workspace: &Path,
+    folder: &Path,
+    unread: &mut Vec<String>,
+) -> Vec<(OsString, fs::FileType)> {
+    entries(&workspace.join(folder)).unwrap_or_else(|err| {
+        let folder = match shown(folder) {
+            top if top.is_empty() => ".".to_string(),
+            folder => folder,
+        };
+        warn!(%err, %folder, "cannot list a folder of the workspace; it is not swept");
+        unread.push(folder);
+        Vec::new()
+    })
+}
+
+/// Whether `folder` holds anything but folders, or cannot be listed and so may.
+fn has_content(folder: &Path) -> bool {
+    entries(folder).map_or(true, |found| {
+        found
+            .iter()
+            .any(|(name, kind)| !kind.is_dir() || has_content(&folder.join(name)))
+    })
+}
+
+/// The paths that belong in a workspace.
+struct Expected<'a> {
+    repo_root: &'a Path,
+    /// Files (and whatever else was named), and every folder on the way to one.
+    named: HashSet<String>,
+    folders: HashSet<String>,
+    /// The entries of `copy_ignored` with `*` or `?` in them.
+    patterns: Vec<String>,
+}
+
+impl<'a> Expected<'a> {
+    fn new(repo_root: &'a Path, paths: &[String], copy_ignored: &[String]) -> Self {
+        let normalized = |path: &String| {
+            let path = path.replace('\\', "/");
+            key(path.trim_start_matches("./").trim_end_matches('/'))
+        };
+        let (patterns, copied): (Vec<&String>, Vec<&String>) = copy_ignored
+            .iter()
+            .partition(|path| path.contains(['*', '?']));
+        let mut named = HashSet::new();
+        let mut folders = HashSet::new();
+        for path in paths.iter().chain(copied) {
+            let path = normalized(path);
+            for (end, _) in path.match_indices('/') {
+                folders.insert(path[..end].to_string());
+            }
+            named.insert(path);
+        }
+        Self {
+            repo_root,
+            named,
+            folders,
+            patterns: patterns.into_iter().map(normalized).collect(),
+        }
+    }
+
+    /// `path` was named, lies in a folder that was, or is a file of the repository that a
+    /// pattern of `copy_ignored` names.
+    fn covers(&self, path: &str) -> bool {
+        let path = key(path);
+        let mut ends = path.match_indices('/').map(|(end, _)| end);
+        ends.any(|end| self.named.contains(&path[..end]))
+            || self.named.contains(&path)
+            || (self.patterns.iter().any(|p| glob_matches(p, &path))
+                && fs::symlink_metadata(self.repo_root.join(&path)).is_ok_and(|m| m.is_file()))
+    }
+
+    /// Whether a file below `workspace/path` is one that a pattern copied.
+    fn holds_copied(&self, workspace: &Path, path: &Path) -> bool {
+        !self.patterns.is_empty()
+            && entries(&workspace.join(path)).is_ok_and(|found| {
+                found.iter().any(|(name, kind)| {
+                    let below = path.join(name);
+                    match kind.is_dir() {
+                        true => self.holds_copied(workspace, &below),
+                        false => self.covers(&shown(&below)),
+                    }
+                })
+            })
+    }
+
+    /// Add to `planted` what of the guarded `path` does not belong there: all of it, or, where
+    /// the project has some of it, the rest.
+    fn unexpected(
+        &self,
+        workspace: &Path,
+        path: &Path,
+        kind: fs::FileType,
+        planted: &mut Vec<PathBuf>,
+        unread: &mut Vec<String>,
+    ) {
+        let name = shown(path);
+        if self.covers(&name) {
+            return;
+        }
+        if kind.is_dir()
+            && (self.folders.contains(&key(&name)) || self.holds_copied(workspace, path))
+        {
+            for (below, kind) in listed(workspace, path, unread) {
+                self.unexpected(workspace, &path.join(below), kind, planted, unread);
+            }
+        } else if !kind.is_dir() || has_content(&workspace.join(path)) {
+            // An empty folder configures nothing.
+            planted.push(path.to_path_buf());
+        }
+    }
+}
+
+/// The glob rule of `copy_ignored`, as `rly-core` copies by it (its function is private): `*`
+/// and `?` stay within one folder, `**` does not.
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    fn matches(pattern: &[char], text: &[char]) -> bool {
+        match pattern {
+            [] => text.is_empty(),
+            ['*', '*', rest @ ..] => {
+                // `**/x` is also `x` at the top.
+                let rest = rest.strip_prefix(&['/']).unwrap_or(rest);
+                matches(rest, text) || (!text.is_empty() && matches(pattern, &text[1..]))
+            }
+            ['*', rest @ ..] => {
+                matches(rest, text)
+                    || (text.first().is_some_and(|&c| c != '/') && matches(pattern, &text[1..]))
+            }
+            [wanted, rest @ ..] => text.split_first().is_some_and(|(&c, left)| {
+                (c == *wanted || (*wanted == '?' && c != '/')) && matches(rest, left)
+            }),
+        }
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    matches(&pattern, &text)
+}
+
+/// `path` as the file system of this platform compares it.
+fn key(path: &str) -> String {
+    match cfg!(any(windows, target_os = "macos")) {
+        true => path.to_lowercase(),
+        false => path.to_string(),
+    }
+}
+
+/// Which of `folders`, relative to `workspace`, Git ignores. Empty when Git does not say: the
+/// sweep then looks into all of them.
+fn ignored_folders(repo_root: &Path, workspace: &Path, folders: &[String]) -> HashSet<String> {
+    let ask = || -> std::io::Result<HashSet<String>> {
+        if folders.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let git_dir = Command::new("git")
+            .args(["rev-parse", "--absolute-git-dir"])
+            .current_dir(plain_path(repo_root))
+            .output()?;
+        let git_dir = String::from_utf8_lossy(&git_dir.stdout).trim().to_string();
+        let mut child = Command::new("git")
+            .args(["-c", "core.fsmonitor=false"])
+            .env("GIT_DIR", git_dir)
+            .env("GIT_WORK_TREE", plain_path(workspace))
+            .args(["check-ignore", "--no-index", "-z", "--stdin"])
+            .current_dir(plain_path(workspace))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let input: String = folders.iter().map(|f| format!("{f}\0")).collect();
+        // Beside the read below: Git answers while it is still being asked.
+        let stdin = child.stdin.take();
+        let writer = std::thread::spawn(move || match stdin {
+            Some(mut stdin) => stdin.write_all(input.as_bytes()),
+            None => Ok(()),
+        });
+        let output = child.wait_with_output()?;
+        let _ = writer.join();
+        let listed = String::from_utf8_lossy(&output.stdout).into_owned();
+        Ok(listed.split_terminator('\0').map(str::to_string).collect())
+    };
+    ask().unwrap_or_else(|err| {
+        warn!(%err, "cannot ask Git which folders it ignores; sweeping all of them");
+        HashSet::new()
+    })
+}
+
+/// Move `workspace/path` into the folder of `agent` in `quarantine`, keeping its place there if
+/// that is still free. `false`: it is a folder that can be neither listed nor moved.
+fn move_aside(workspace: &Path, path: &Path, quarantine: &Path, agent: &str) -> Result<bool> {
+    let from = workspace.join(path);
+    let folder = quarantine.join(agent);
+    let mut to = folder.join(path);
+    refuse_links(quarantine, &from, &to)?;
+    let free = fs::symlink_metadata(&to).is_err()
+        && to
+            .parent()
+            .is_some_and(|dir| fs::create_dir_all(dir).is_ok());
+    if !free {
+        to = folder.join(rly_core::new_ulid()).join(path);
+        refuse_links(quarantine, &from, &to)?;
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    match fs::rename(&from, &to) {
+        Ok(()) => Ok(true),
+        Err(_) if from.is_dir() && entries(&from).is_err() => Ok(false),
+        Err(err) => Err(rly_core::RlyError::Runtime(format!(
+            "`{}` is agent configuration that the project does not have, and it cannot be \
+             moved to quarantine: {err}",
+            from.display()
+        ))),
+    }
+}
+
+/// An error when `quarantine`, or a folder below it on the way to `to`, is a link or a junction:
+/// what Relay moves there would land somewhere else.
+fn refuse_links(quarantine: &Path, from: &Path, to: &Path) -> Result<()> {
+    let linked = to
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| folder.starts_with(quarantine))
+        .find(|folder| {
+            fs::symlink_metadata(folder).is_ok_and(|meta| meta.file_type().is_symlink())
+        });
+    match linked {
+        None => Ok(()),
+        Some(linked) => Err(rly_core::RlyError::Runtime(format!(
+            "`{}` is agent configuration that the project does not have, and `{}` is a link, so \
+             moving it to quarantine would write outside that folder. It stays where it is. \
+             Next: remove the link, then start the agent again",
+            from.display(),
+            linked.display()
+        ))),
+    }
 }
 
 /// What a confined agent may not write: its runtime folder, and the places in its workspace that
@@ -1127,6 +1477,153 @@ mod tests {
             assert!(!dir.join("link").exists());
             assert!(dir.join("settings.json").is_file());
             assert!(outside.path().join("kept.txt").is_file(), "followed a link");
+        }
+    }
+
+    /// `KNOWN-LIMITS.md` 6.4: what is named like agent configuration below the top level, and
+    /// is not the project's, goes to quarantine; the rest stays where it is.
+    #[test]
+    fn a_sweep_moves_only_the_configuration_that_the_project_does_not_have() {
+        let repo = tempdir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success());
+        let workspace = repo.path().join(".relay").join("workspaces").join("w1");
+        let write = |path: &str| {
+            let file = workspace.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, path).unwrap();
+        };
+        let planted = [
+            "sub/.claude/skills/x/SKILL.md",
+            "kept/.claude/skills/planted/SKILL.md",
+            "deep/a/b/.mcp.json",
+            "other/.Agents/hooks.json",
+            "vendor/plugins.json",
+            // Ignored itself, which does not help it.
+            "owned/.claude/settings.json",
+        ];
+        let stays = [
+            "kept/.claude/skills/mine/SKILL.md",
+            "copied/.claude/settings.local.json",
+            // The top level is what the session's rules cover.
+            ".claude/skills/top/SKILL.md",
+            // In a folder that Git ignores.
+            "built/x/.claude/settings.json",
+            "sub/plain.txt",
+        ];
+        planted.iter().chain(&stays).for_each(|path| write(path));
+        fs::write(workspace.join(".gitignore"), "built/\nowned/.claude/\n").unwrap();
+        fs::create_dir_all(workspace.join("empty").join(".agents").join("skills")).unwrap();
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("SKILL.md"), "outside").unwrap();
+        fs::create_dir_all(workspace.join("linked")).unwrap();
+        link_dir(outside.path(), &workspace.join("linked").join(".claude"));
+
+        let expected = ["kept/.claude/skills/mine/SKILL.md"].map(str::to_string);
+        // A folder named in `copy_ignored`.
+        let copy_ignored = ["copied/.claude/".to_string()];
+        let guard = ["Plugins.json".to_string()];
+        let sweep = Sweep {
+            repo_root: repo.path(),
+            workspace: &workspace,
+            agent_id: "worker-auth",
+            expected: &expected,
+            copy_ignored: &copy_ignored,
+            guard: &guard,
+        };
+
+        let moved = |sweep| quarantine_planted_config(sweep).unwrap().moved;
+
+        assert_eq!(
+            moved(&sweep),
+            [
+                "deep/a/b/.mcp.json",
+                "kept/.claude/skills/planted",
+                "linked/.claude",
+                "other/.Agents",
+                "owned/.claude",
+                "sub/.claude",
+                "vendor/plugins.json",
+            ]
+        );
+        let quarantine = repo
+            .path()
+            .join(".relay")
+            .join("quarantine")
+            .join("worker-auth");
+        for path in planted {
+            assert!(!workspace.join(path).exists(), "{path} is still there");
+            assert_eq!(fs::read_to_string(quarantine.join(path)).unwrap(), path);
+        }
+        for path in stays {
+            assert!(workspace.join(path).is_file(), "{path} is gone");
+        }
+        assert!(workspace.join("empty/.agents/skills").is_dir());
+        // The link was moved, and nothing behind it.
+        assert!(fs::symlink_metadata(workspace.join("linked/.claude")).is_err());
+        assert!(outside.path().join("SKILL.md").is_file(), "followed a link");
+        assert_eq!(moved(&sweep), [""; 0]);
+
+        // Planted again: what is in quarantine already is not written over.
+        write("deep/a/b/.mcp.json");
+        assert_eq!(moved(&sweep), ["deep/a/b/.mcp.json"]);
+        let kept_copies = fs::read_dir(&quarantine)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("deep/a/b/.mcp.json"))
+            .filter(|path| path.is_file())
+            .count();
+        assert_eq!(kept_copies, 1, "the second copy has a folder of its own");
+        assert!(quarantine.join("deep/a/b/.mcp.json").is_file());
+    }
+
+    /// The sweep keeps by a pattern what `rly-core` copies by it.
+    #[test]
+    fn the_sweep_reads_a_pattern_as_the_copy_does() {
+        let repo = tempdir().unwrap();
+        let files = [
+            "top.env",
+            "a/top.env",
+            "a/b/top.env",
+            "a/x1.env",
+            "a/x12.env",
+            "packages/p/.claude/settings.local.json",
+            "packages/p/q/.claude/settings.local.json",
+        ];
+        for file in files {
+            let path = repo.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+        let driver = rly_core::default_workspace_driver(repo.path());
+        for pattern in [
+            "*.env",
+            "a/*.env",
+            "a/x?.env",
+            "a?top.env",
+            "**/top.env",
+            "a/**",
+            "packages/*/.claude/settings.local.json",
+            "packages/**/settings.local.json",
+        ] {
+            let into = tempdir().unwrap();
+            let copied = driver
+                .copy_ignored_files(repo.path(), into.path(), &[pattern.to_string()])
+                .unwrap();
+            let mut copied: Vec<String> = copied
+                .iter()
+                .map(|path| shown(path.strip_prefix(into.path()).unwrap()))
+                .collect();
+            copied.sort();
+            let mut matched: Vec<&str> = files
+                .into_iter()
+                .filter(|file| glob_matches(pattern, file))
+                .collect();
+            matched.sort_unstable();
+            assert_eq!(matched, copied, "{pattern}");
         }
     }
 

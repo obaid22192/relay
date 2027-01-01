@@ -10,7 +10,8 @@ use rly_core::{
     ROUTE_DASHBOARD, ROUTE_FORK, ROUTE_GATE_HEAL, ROUTE_GATE_RUN, ROUTE_GATE_STATUS, ROUTE_HEALTH,
     ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_PROMOTE,
     ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN, ROUTE_STATES, ROUTE_STATUS, ROUTE_TEAMS,
-    ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_UI, ROUTE_WORKSPACES, ROUTE_WS,
+    ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_UI, ROUTE_WORKSPACES, ROUTE_WORKSPACES_SYNC,
+    ROUTE_WS,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -84,6 +85,8 @@ pub(crate) fn protected_routes() -> Vec<Route> {
         (ROUTE_BUS_MESSAGES, get(routes::bus_messages)),
         (ROUTE_CHECKPOINTS, post(routes::checkpoint)),
         (ROUTE_REWIND, post(routes::rewind)),
+        (ROUTE_WORKSPACES_SYNC, post(routes::sync_workspace)),
+        (routes::ROUTE_CHECKOUT_SYNC, post(routes::sync_checkout)),
         (ROUTE_FORK, post(routes::fork)),
         (ROUTE_GATE_RUN, post(routes::gate_run)),
         (ROUTE_GATE_STATUS, get(routes::gate_status)),

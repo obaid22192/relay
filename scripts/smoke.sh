@@ -11,14 +11,16 @@
 # file, no permission granted), the automatic Shadow Gate failure, self-heal state surviving a
 # daemon restart, healing, and promote through the daemon to a branch that is not checked out.
 # Also checks that the agent token (.relay/daemon.json) is refused on promote and the operator
-# token is accepted. Needs curl.
+# token is accepted. Then a verification command that leaves a child process behind: the child is
+# gone when the run ends, and `rly daemon stop` during such a run ends the daemon and the child.
+# Needs curl.
 # Prints one CHECK line per assertion and a summary. Exits 1 if any check is False or did not run,
 # 2 if the test could not be set up. Stops every daemon it starts, also when interrupted. The temp
 # folder path is printed and left in place.
 
 set -u
 
-EXPECTED_CHECKS=16
+EXPECTED_CHECKS=21
 RUN_CHECKS=0
 PASSED_CHECKS=0
 BAD_CHECKS=""
@@ -27,6 +29,10 @@ DAEMON_PID=""
 S=""
 REPO=""
 RLY=""
+# The children that the verification command leaves behind are `sleep`s of a length of this run,
+# by which the script finds them (and never another sleep). The two ranges do not overlap.
+LEFTOVER_SECS=$((600 + $$ % 1000))
+HANG_SECS=$((1700 + $$ % 1000))
 
 die() {
     echo "smoke: $*" >&2
@@ -74,9 +80,41 @@ wait_exit() { # PID SECONDS
     return 0
 }
 
+# The process ids of the children that sleep this long. Fails if `ps` does.
+children() { # SECONDS
+    listing=$(ps -A -o pid=,args= 2>/dev/null) || return 1
+    printf '%s\n' "$listing" |
+        awk -v secs="$1" '($2 == "sleep" || $2 ~ /\/sleep$/) && $3 == secs { print $1 }'
+}
+
+wait_child() { # SECONDS_OF_THE_CHILD
+    i=0
+    while [ "$i" -lt 150 ]; do
+        [ -n "$(children "$1")" ] && return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+wait_no_child() { # SECONDS_OF_THE_CHILD
+    i=0
+    while [ "$i" -lt 50 ]; do
+        found=$(children "$1") && [ -z "$found" ] && return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
 cleanup() {
     status=$?
     trap - EXIT INT TERM HUP
+    # Only after a failed check or an interrupt: the children of this run that are still there.
+    for pid in $(children "$LEFTOVER_SECS") $(children "$HANG_SECS"); do
+        echo "smoke: killing leftover child pid $pid"
+        kill -KILL "$pid" 2>/dev/null
+    done
     for pid in $DAEMON_PIDS; do
         running "$pid" || continue
         echo "smoke: stopping daemon pid $pid"
@@ -175,7 +213,26 @@ EOF
 cat >src/util.ts <<'EOF'
 export function add(a: number, b: number): number { return a + b }
 EOF
-cat >check.sh <<'EOF'
+# check.sh fails on BROKEN. With src/leftover.flag or src/hang.flag in the tree it leaves a child
+# behind and stays until the script has seen it and writes the go file (60 s at most).
+cat >check.sh <<EOF
+child=
+if [ -f src/hang.flag ]; then
+    child=$HANG_SECS go='$S/go-hang'
+elif [ -f src/leftover.flag ]; then
+    child=$LEFTOVER_SECS go='$S/go-leftover'
+fi
+EOF
+cat >>check.sh <<'EOF'
+if [ -n "$child" ]; then
+    sleep "$child" &
+    n=0
+    while [ ! -e "$go" ] && [ "$n" -lt 300 ]; do
+        sleep 0.2
+        n=$((n + 1))
+    done
+    exit 0
+fi
 if grep -q BROKEN src/checkout.ts 2>/dev/null; then
     echo "src/checkout.ts:2:1 error TS2554: BROKEN call to verifySession" >&2
     exit 1
@@ -335,6 +392,46 @@ check 'operator token accepted on promote' $?
 step 'canonical repo purity'
 git status --short
 git branch --list
+
+step 'verification command leaves a child behind'
+echo x >"$ws_checkout/src/leftover.flag"
+"$RLY" checkpoint ws-checkout -m 'leftover child' --ready
+wait_child "$LEFTOVER_SECS"
+seen=$?
+check 'verification child seen running' "$seen"
+echo go >"$S/go-leftover"
+[ "$seen" -eq 0 ] && wait_no_child "$LEFTOVER_SECS"
+check 'child of a finished verification run is gone' $?
+i=0
+while [ "$i" -lt 40 ]; do
+    g=$("$RLY" gate status 2>&1)
+    printf '%s\n' "$g" | grep -qF 'leftover child' &&
+        printf '%s\n' "$g" | grep -qF 'Queued (0)' && break
+    sleep 0.5
+    i=$((i + 1))
+done
+printf '%s\n' "$g"
+
+step 'daemon stop while such a verification run is in flight'
+echo x >"$ws_checkout/src/hang.flag"
+"$RLY" checkpoint ws-checkout -m 'hanging run' --ready
+wait_child "$HANG_SECS"
+seen=$?
+check 'child of the in-flight run seen running' "$seen"
+stop_started=$(date +%s)
+"$RLY" daemon stop
+wait_exit "$DAEMON_PID" 15
+exited=$?
+stop_seconds=$(($(date +%s) - stop_started))
+[ "$seen" -eq 0 ] && [ "$exited" -eq 0 ] && [ "$stop_seconds" -le 15 ] &&
+    [ ! -e "$REPO/.relay/daemon.json" ]
+check 'daemon stop during a verification run ends the daemon' $? "($stop_seconds s)"
+[ "$seen" -eq 0 ] && wait_no_child "$HANG_SECS"
+check 'child of the stopped run is gone' $?
+# For the shutdown below; the interrupted run, if it starts again, may now finish.
+echo go >"$S/go-hang"
+start_daemon
+wait_daemon
 
 step 'shutdown'
 "$RLY" daemon stop

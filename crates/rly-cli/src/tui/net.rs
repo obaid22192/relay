@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use rly_core::{
-    AlertsQuery, ApiComputeRequest, ApiHandoffRequest, DaemonEvent, DashboardSnapshot,
-    GateRunOutcome, HandoffOutcome, HandoffTrigger, PromoteApiRequest, PromoteResult,
-    ResolveApprovalRequest, ResolveApprovalResponse, Result, RlyError, SemanticAlert, StateNode,
-    TeamBlueprint,
+    now_ms, AlertsQuery, ApiComputeRequest, ApiHandoffRequest, ComputeProfile, DaemonEvent,
+    DashboardSnapshot, GateRunOutcome, HandoffOutcome, HandoffTrigger, PromoteApiRequest,
+    PromoteResult, ResolveApprovalRequest, ResolveApprovalResponse, Result, RlyError,
+    RuntimeAgentInfo, SemanticAlert, StateNode, TeamBlueprint,
 };
-use rly_mcp::{read_operator_lock, DaemonHttpClient};
+use rly_mcp::{read_operator_lock, DaemonHttpClient, RequestError};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -34,6 +34,11 @@ pub enum Update {
     Fetched(Box<Fetched>),
     FetchFailed(String),
     FullState(Box<StateNode>),
+    /// The event stream stands; its handshake began at this time.
+    Connected {
+        since_ms: u64,
+    },
+    /// It does not.
     Connection(Connection),
     ActionDone {
         action: Action,
@@ -42,22 +47,26 @@ pub enum Update {
     },
 }
 
+/// The daemon's answer to a handoff or a compute switch.
+type Handoff = std::result::Result<HandoffOutcome, RequestError>;
+
 /// The daemon calls the TUI makes.
 pub trait OperatorApi: Send + Sync + 'static {
     fn dashboard(&self) -> impl Future<Output = Result<DashboardSnapshot>> + Send;
     fn alerts(&self, q: &AlertsQuery) -> impl Future<Output = Result<Vec<SemanticAlert>>> + Send;
     fn teams(&self) -> impl Future<Output = Result<Vec<TeamBlueprint>>> + Send;
     fn state(&self, id: &str) -> impl Future<Output = Result<StateNode>> + Send;
+    fn agent(&self, id: &str) -> impl Future<Output = Result<RuntimeAgentInfo>> + Send;
     fn handoff(
         &self,
         agent_id: &str,
         req: &ApiHandoffRequest,
-    ) -> impl Future<Output = Result<HandoffOutcome>> + Send;
+    ) -> impl Future<Output = Handoff> + Send;
     fn compute(
         &self,
         agent_id: &str,
         req: &ApiComputeRequest,
-    ) -> impl Future<Output = Result<HandoffOutcome>> + Send;
+    ) -> impl Future<Output = Handoff> + Send;
     fn promote(
         &self,
         req: &PromoteApiRequest,
@@ -116,11 +125,14 @@ impl OperatorApi for Daemon {
     async fn state(&self, id: &str) -> Result<StateNode> {
         self.client().state(id).await
     }
-    async fn handoff(&self, agent_id: &str, req: &ApiHandoffRequest) -> Result<HandoffOutcome> {
-        self.client().handoff_agent(agent_id, req).await
+    async fn agent(&self, id: &str) -> Result<RuntimeAgentInfo> {
+        self.client().get_agent(id).await
     }
-    async fn compute(&self, agent_id: &str, req: &ApiComputeRequest) -> Result<HandoffOutcome> {
-        self.client().compute_agent(agent_id, req).await
+    async fn handoff(&self, agent_id: &str, req: &ApiHandoffRequest) -> Handoff {
+        self.client().request_handoff(agent_id, req).await
+    }
+    async fn compute(&self, agent_id: &str, req: &ApiComputeRequest) -> Handoff {
+        self.client().request_compute(agent_id, req).await
     }
     async fn promote(&self, req: &PromoteApiRequest) -> Result<PromoteResult> {
         self.client().promote(req).await
@@ -200,9 +212,12 @@ pub async fn keep_fetching(
 pub async fn follow_events(daemon: Arc<Daemon>, wanted: Arc<Notify>, updates: Sender<Update>) {
     let mut connection = Connection::Connecting;
     loop {
+        // The daemon subscribes this client at some moment of the handshake. What happened in it
+        // may be on the stream or not; `Model` takes care of that.
+        let since_ms = now_ms();
         if let Ok(mut socket) = connect(&daemon).await {
             connection = Connection::Live;
-            if updates.send(Update::Connection(connection)).await.is_err() {
+            if updates.send(Update::Connected { since_ms }).await.is_err() {
                 return;
             }
             // Whatever happened before the connection stood is only in the snapshot.
@@ -256,47 +271,89 @@ fn forward_event(text: &str, wanted: &Notify, updates: &Sender<Update>) {
     }
 }
 
+/// What is known of a handoff that was carried out.
+struct HandedOff {
+    state_id: Option<String>,
+    compute: ComputeProfile,
+}
+
+/// Make the handoff `request` for `agent_id` and find out how it ends (`KNOWN-LIMITS.md` 9.8). The
+/// daemon finishes a handoff whether or not anybody waits for the answer, so when none comes, what
+/// became of the agent says it. An answer always counts as it is: the daemon also hands agents off
+/// by itself, and a refused request must not take the credit for that. `wanted`: the compute the
+/// agent must run on then.
+async fn handed_off(
+    api: &impl OperatorApi,
+    agent_id: &str,
+    wanted: Option<&ComputeProfile>,
+    request: impl Future<Output = Handoff>,
+) -> Result<HandedOff> {
+    // Without a look at the agent before the request, a later one says nothing.
+    let before = api.agent(agent_id).await.ok().map(|a| a.last_handoff_id);
+    let err = match request.await {
+        Ok(outcome) => {
+            return Ok(HandedOff {
+                state_id: Some(outcome.anchored_state_node.id),
+                compute: outcome.new_compute,
+            })
+        }
+        Err(RequestError::Refused(err)) => return Err(err),
+        Err(RequestError::Unanswered(err)) => err,
+    };
+    let Some(before) = before else {
+        return Err(err);
+    };
+    match api.agent(agent_id).await {
+        Ok(agent)
+            if agent.last_handoff_id.is_some()
+                && agent.last_handoff_id != before
+                && wanted.is_none_or(|wanted| agent.compute == *wanted) =>
+        {
+            Ok(HandedOff {
+                state_id: agent.last_state_node_id,
+                compute: agent.compute,
+            })
+        }
+        _ => Err(err),
+    }
+}
+
 /// Send a confirmed action to the daemon; the text tells the operator how it went.
 pub async fn run_action(api: &impl OperatorApi, action: &Action) -> Result<String> {
     Ok(match action {
         Action::Handoff { agent_id } => {
-            let outcome = api
-                .handoff(
-                    agent_id,
-                    &ApiHandoffRequest {
-                        pinned_objective: None,
-                        summary: None,
-                        ruled_out_paths: Vec::new(),
-                        next_actions: Vec::new(),
-                        trigger: Some(HandoffTrigger::UserRequested),
-                        // The operator is the one who would approve it.
-                        force: true,
-                    },
-                )
-                .await?;
-            format!(
-                "Handed off {agent_id} at state {}",
-                short_id(&outcome.anchored_state_node.id)
-            )
+            let request = ApiHandoffRequest {
+                pinned_objective: None,
+                summary: None,
+                ruled_out_paths: Vec::new(),
+                next_actions: Vec::new(),
+                trigger: Some(HandoffTrigger::UserRequested),
+                // The operator is the one who would approve it.
+                force: true,
+            };
+            let sent = api.handoff(agent_id, &request);
+            let done = handed_off(api, agent_id, None, sent).await?;
+            match done.state_id {
+                Some(id) => format!("Handed off {agent_id} at state {}", short_id(&id)),
+                None => format!("Handed off {agent_id}"),
+            }
         }
         Action::Compute { agent_id, compute } => {
-            let outcome = api
-                .compute(
-                    agent_id,
-                    &ApiComputeRequest {
-                        cli: compute.cli.clone(),
-                        model: compute.model.clone(),
-                        effort: Some(compute.effort),
-                        summary: None,
-                        ruled_out_paths: Vec::new(),
-                        next_actions: Vec::new(),
-                        cli_binary_override: None,
-                        force: true,
-                        permission_mode: None,
-                    },
-                )
-                .await?;
-            let new = outcome.new_compute;
+            let request = ApiComputeRequest {
+                cli: compute.cli.clone(),
+                model: compute.model.clone(),
+                effort: Some(compute.effort),
+                summary: None,
+                ruled_out_paths: Vec::new(),
+                next_actions: Vec::new(),
+                cli_binary_override: None,
+                force: true,
+                permission_mode: None,
+            };
+            let sent = api.compute(agent_id, &request);
+            let new = handed_off(api, agent_id, Some(compute), sent)
+                .await?
+                .compute;
             format!(
                 "{agent_id} now runs on {}/{} [{}]",
                 new.cli, new.model, new.effort
@@ -357,13 +414,26 @@ pub fn drain(updates: &mut Receiver<Update>) -> Vec<Update> {
 mod tests {
     use super::*;
     use crate::tui::fixture::{alert, busy_snapshot, empty_snapshot, node};
-    use rly_core::{ComputeEvent, ComputeProfile, EffortLevel, HandoffBrief, PendingApproval};
+    use rly_core::{ComputeEvent, EffortLevel, HandoffBrief, PendingApproval};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::{mpsc, Semaphore};
 
+    /// How the daemon answers a handoff or a compute switch.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answer {
+        Done,
+        /// Not at all: the connection is lost, or it takes too long.
+        None,
+        /// With an error.
+        Error,
+    }
+
     /// Records every request; `gate` holds back dashboard answers.
     struct Stub {
+        answer: Answer,
+        /// The agent after the request. Before it, and without this, it has an older handoff.
+        handed_off: Option<RuntimeAgentInfo>,
         calls: Mutex<Vec<(String, Value)>>,
         dashboards: AtomicUsize,
         gate: Semaphore,
@@ -372,9 +442,20 @@ mod tests {
     impl Stub {
         fn new(open_dashboards: usize) -> Self {
             Self {
+                answer: Answer::Done,
+                handed_off: None,
                 calls: Mutex::default(),
                 dashboards: AtomicUsize::new(0),
                 gate: Semaphore::new(open_dashboards),
+            }
+        }
+
+        fn handoff_answer(&self, compute: ComputeProfile) -> Handoff {
+            let error = |text: &str| RlyError::Daemon(text.to_string());
+            match self.answer {
+                Answer::Done => Ok(outcome(compute)),
+                Answer::None => Err(RequestError::Unanswered(error("no answer came"))),
+                Answer::Error => Err(RequestError::Refused(error("the answer was an error"))),
             }
         }
 
@@ -432,17 +513,28 @@ mod tests {
         async fn state(&self, id: &str) -> Result<StateNode> {
             Ok(node(id, "ws-a", &[]))
         }
-        async fn handoff(&self, id: &str, req: &ApiHandoffRequest) -> Result<HandoffOutcome> {
-            self.record(format!("handoff {id}"), json!(req));
-            Ok(outcome(ComputeProfile::default()))
+        async fn agent(&self, id: &str) -> Result<RuntimeAgentInfo> {
+            let asked = !self.calls.lock().unwrap().is_empty();
+            if let Some(agent) = self.handed_off.as_ref().filter(|_| asked) {
+                return Ok(agent.clone());
+            }
+            let mut agents = busy_snapshot().status.agents;
+            let mut agent = agents.remove(0);
+            agent.agent_id = id.to_string();
+            agent.last_handoff_id = Some("older".to_string());
+            Ok(agent)
         }
-        async fn compute(&self, id: &str, req: &ApiComputeRequest) -> Result<HandoffOutcome> {
+        async fn handoff(&self, id: &str, req: &ApiHandoffRequest) -> Handoff {
+            self.record(format!("handoff {id}"), json!(req));
+            self.handoff_answer(ComputeProfile::default())
+        }
+        async fn compute(&self, id: &str, req: &ApiComputeRequest) -> Handoff {
             self.record(format!("compute {id}"), json!(req));
-            Ok(outcome(ComputeProfile {
+            self.handoff_answer(ComputeProfile {
                 cli: req.cli.clone(),
                 model: req.model.clone(),
                 effort: req.effort.unwrap(),
-            }))
+            })
         }
         async fn promote(&self, req: &PromoteApiRequest) -> Result<PromoteResult> {
             self.record("promote", json!(req));
@@ -518,6 +610,56 @@ mod tests {
         assert_eq!(call, "resolve 01JAPP");
         assert_eq!(body, json!({ "approve": false }));
         assert_eq!(result.unwrap(), "Rejected the request of worker-b");
+    }
+
+    /// `KNOWN-LIMITS.md` 9.8: the daemon finishes a handoff whoever waits for it, so without an
+    /// answer it counts what became of the agent. With one, the answer counts.
+    #[tokio::test]
+    async fn a_handoff_without_an_answer_is_known_by_what_became_of_the_agent() {
+        let compute = ComputeProfile {
+            cli: "agy".to_string(),
+            model: "gemini".to_string(),
+            effort: EffortLevel::High,
+        };
+        let mut agent = busy_snapshot().status.agents.remove(0);
+        agent.last_handoff_id = Some("newer".to_string());
+        agent.last_state_node_id = Some("01JANCHORED".to_string());
+        agent.compute = compute.clone();
+        let handoff = Action::Handoff {
+            agent_id: "worker-a".to_string(),
+        };
+        let switch = Action::Compute {
+            agent_id: "worker-a".to_string(),
+            compute,
+        };
+        let run = async |answer: Answer, handed_off: &RuntimeAgentInfo, action: &Action| {
+            let stub = Stub {
+                answer,
+                handed_off: Some(handed_off.clone()),
+                ..Stub::new(0)
+            };
+            run_action(&stub, action).await
+        };
+        let said = run(Answer::None, &agent, &handoff).await.unwrap();
+        assert_eq!(said, "Handed off worker-a at state 01JANCHORED");
+        let said = run(Answer::None, &agent, &switch).await.unwrap();
+        assert_eq!(said, "worker-a now runs on agy/gemini [high]");
+
+        // The daemon refused, and handed the agent off by itself in between.
+        for action in [&handoff, &switch] {
+            let err = run(Answer::Error, &agent, action).await.unwrap_err();
+            assert!(err.to_string().contains("the answer was an error"), "{err}");
+        }
+
+        // Without an answer: the agent is as before, or was handed off by somebody else.
+        let mut other = agent.clone();
+        other.compute.model = "another".to_string();
+        let err = run(Answer::None, &other, &switch).await.unwrap_err();
+        assert!(err.to_string().contains("no answer came"), "{err}");
+        let mut same = agent.clone();
+        same.last_handoff_id = Some("older".to_string());
+        let err = run(Answer::None, &same, &handoff).await.unwrap_err();
+        assert!(err.to_string().contains("no answer came"), "{err}");
     }
 
     #[tokio::test]
@@ -661,6 +803,10 @@ mod tests {
         let task = tokio::spawn(follow_events(daemon, Arc::new(Notify::new()), tx));
         let socket = accept(&first, "one").await;
         let mut next = async || match rx.recv().await {
+            Some(Update::Connected { since_ms }) => {
+                assert!(since_ms > 0);
+                Connection::Live
+            }
             Some(Update::Connection(connection)) => connection,
             other => panic!("{other:?}"),
         };

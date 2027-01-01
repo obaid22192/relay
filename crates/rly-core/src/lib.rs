@@ -28,8 +28,9 @@ pub use owner_only::restrict_to_owner;
 pub use runtime::*;
 pub use semantic::*;
 pub use store::{
-    ambiguous_state_node, shadow_base_notes, workspace_in_folder, workspace_name_key,
-    SqliteStateStore, SHADOW_BASE_NOTES_META_KEY,
+    ambiguous_state_node, record_reverification, reverifications, shadow_base_notes,
+    workspace_in_folder, workspace_name_key, SqliteStateStore, REVERIFICATIONS_META_KEY,
+    SHADOW_BASE_NOTES_META_KEY,
 };
 pub use traits::{
     GitPlumbing, PromoteCompiler, ShadowGate, StateStore, WorkspaceDriver, DAEMON_LOCK_FILE,

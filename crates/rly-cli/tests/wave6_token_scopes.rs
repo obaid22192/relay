@@ -3,6 +3,10 @@
 //! repository. Since Wave 7 there are two agent tokens: the shared one of `.relay/daemon.json`,
 //! which reads, and the one of each agent, which its own process is given.
 //! Owner of the code under test: `gate-semantic` (`rly-daemon`).
+//!
+//! A failure here has to explain itself, because some of it is rare. Every request of a test's own
+//! is written to its captured output with the token's name and the answer, and a failing test ends
+//! with the tail of the daemon's log ([`Watched`]).
 
 mod common;
 
@@ -33,7 +37,7 @@ use rly_core::{
     ROUTE_CHECKPOINTS, ROUTE_DASHBOARD, ROUTE_FORK, ROUTE_GATE_HEAL, ROUTE_GATE_RUN,
     ROUTE_GATE_STATUS, ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH,
     ROUTE_PROMOTE, ROUTE_REWIND, ROUTE_RPC, ROUTE_SHUTDOWN, ROUTE_STATES, ROUTE_STATUS,
-    ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WORKSPACES,
+    ROUTE_TEAMS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WORKSPACES, ROUTE_WORKSPACES_SYNC,
     RPC_ERROR_AGENT_TOKEN_REQUIRED, RPC_ERROR_OPERATOR_REQUIRED, RPC_ERROR_OTHER_AGENT,
     WS_PROTOCOL,
 };
@@ -43,6 +47,82 @@ use tokio_tungstenite::tungstenite::http::{header, HeaderValue};
 use tokio_tungstenite::tungstenite::Message;
 
 const WRONG_TOKEN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Lines of the daemon's log, and characters of an answer, that a failure shows.
+/// `rly sync` through the daemon. `rly-core` has no constant for it.
+const ROUTE_CHECKOUT_SYNC: &str = "/api/v1/checkout/sync";
+
+const LOG_TAIL_LINES: usize = 60;
+const ANSWER_SHOWN: usize = 300;
+
+fn log_tail(daemon: &Daemon) -> String {
+    let log = daemon.log();
+    let lines: Vec<&str> = log.lines().collect();
+    let from = lines.len().saturating_sub(LOG_TAIL_LINES);
+    format!(
+        "--- rlyd.log, last {} of {} lines ---\n{}",
+        lines.len() - from,
+        lines.len(),
+        lines[from..].join("\n")
+    )
+}
+
+/// A daemon whose log is printed when the test fails, whichever assertion or helper failed.
+struct Watched(Option<Daemon>);
+
+impl Watched {
+    async fn start(root: &Path) -> Self {
+        Self::start_with_env(root, &[]).await
+    }
+
+    async fn start_with_env(root: &Path, envs: &[(&str, &OsStr)]) -> Self {
+        Self(Some(Daemon::start_with_env(root, envs).await))
+    }
+
+    fn stop(mut self) {
+        eprintln!("step: `rly daemon stop`\n{}", log_tail(&self));
+        self.0.take().expect("daemon").stop();
+    }
+
+    fn kill(mut self) {
+        self.0.take().expect("daemon").kill();
+    }
+}
+
+impl std::ops::Deref for Watched {
+    type Target = Daemon;
+
+    fn deref(&self) -> &Daemon {
+        self.0.as_ref().expect("daemon")
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        if let (true, Some(daemon)) = (std::thread::panicking(), &self.0) {
+            eprintln!("{}", log_tail(daemon));
+        }
+    }
+}
+
+/// Which token this is, without printing it.
+fn token_name(daemon: &Daemon, token: Option<&str>) -> &'static str {
+    match token {
+        None => "no token",
+        Some(WRONG_TOKEN) => "the wrong token",
+        Some(token) if token == daemon.operator.token => "the operator token",
+        Some(token) if token == daemon.agent.token => "the shared token",
+        Some(_) => "an agent's own token",
+    }
+}
+
+fn shown(text: &str) -> String {
+    let mut start: String = text.chars().take(ANSWER_SHOWN).collect();
+    if start.len() < text.len() {
+        start.push('…');
+    }
+    start
+}
 
 fn code_of(body: &str) -> Option<String> {
     serde_json::from_str::<ApiErrorBody>(body).ok()?.code
@@ -143,16 +223,16 @@ impl StubCli {
 }
 
 /// A daemon with one checkpoint and the agents that the matrices aim at. Nothing is started.
-async fn seeded() -> (TestRepo, Daemon, String) {
+async fn seeded() -> (TestRepo, Watched, String) {
     seeded_with_env(&[]).await
 }
 
-async fn seeded_with_env(envs: &[(&str, &OsStr)]) -> (TestRepo, Daemon, String) {
+async fn seeded_with_env(envs: &[(&str, &OsStr)]) -> (TestRepo, Watched, String) {
     let repo = workspace_repo();
     blueprint(&repo, "squad", GovernanceMode::Autonomous, "squad-worker");
     run_rly_ok(&repo.root, &["checkpoint", "ws-a", "-m", "seed"]);
     let state_id = latest_state_for_workspace(&repo.root, "ws-a").id;
-    let daemon = Daemon::start_with_env(&repo.root, envs).await;
+    let daemon = Watched::start_with_env(&repo.root, envs).await;
     for name in ["worker-1", "victim-stop", "victim-pause"] {
         spawn_dry_run(&daemon, name).await;
     }
@@ -193,11 +273,12 @@ const AGENT: TokenScope = TokenScope::Agent;
 const OPERATOR: TokenScope = TokenScope::Operator;
 
 /// The routes on which the shared token is not enough, written out here too.
-const OWN_TOKEN_HANDLERS: [&str; 8] = [
+const OWN_TOKEN_HANDLERS: [&str; 9] = [
     "handoff_agent",
     "bus_send",
     "checkpoint",
     "rewind",
+    "sync_workspace",
     "fork",
     "touch_lease",
     "release_leases",
@@ -287,6 +368,13 @@ fn rows(tag: &str, state_id: &str, me: &str) -> Vec<Row> {
             json!({ "workspace": "ws-a", "state_id": state_id }),
         ),
         post(
+            "sync_workspace",
+            AGENT,
+            ROUTE_WORKSPACES_SYNC,
+            json!({ "workspace": "ws-a" }),
+        ),
+        post("sync_checkout", OPERATOR, ROUTE_CHECKOUT_SYNC, json!({})),
+        post(
             "fork",
             AGENT,
             ROUTE_FORK,
@@ -351,6 +439,10 @@ async fn send(
     path: &str,
     body: Option<&Value>,
 ) -> Result<(StatusCode, String), String> {
+    let what = format!("{method} {path} with {}", token_name(daemon, token));
+    let sent = body
+        .map(|body| shown(&body.to_string()))
+        .unwrap_or_default();
     let method = Method::from_bytes(method.as_bytes()).expect("method");
     let mut request = daemon.http.request(method, daemon.url(path));
     if let Some(token) = token {
@@ -359,9 +451,17 @@ async fn send(
     if let Some(body) = body {
         request = request.json(body);
     }
-    let response = request.send().await.map_err(|e| format!("{e:?}"))?;
-    let status = response.status();
-    Ok((status, response.text().await.map_err(|e| e.to_string())?))
+    let answer = async {
+        let response = request.send().await.map_err(|e| format!("{e:?}"))?;
+        let status = response.status();
+        Ok::<_, String>((status, response.text().await.map_err(|e| e.to_string())?))
+    }
+    .await;
+    match &answer {
+        Ok((status, body)) => eprintln!("step: {what} {sent} -> {status} {}", shown(body)),
+        Err(error) => eprintln!("step: {what} {sent} -> no answer: {error}"),
+    }
+    answer
 }
 
 /// What is wrong with the answer to a request that the token is good for.
@@ -391,6 +491,8 @@ fn the_matrix_has_a_row_for_every_protected_route() {
             rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .next()
         })
+        // `routes::ROUTE_…` is the path of a route, not its handler.
+        .filter(|name| name.chars().any(|c| c.is_ascii_lowercase()))
         .collect();
     let tested: BTreeSet<&str> = rows("x", "x", "x").iter().map(|row| row.handler).collect();
     assert!(!served.is_empty());
@@ -510,6 +612,7 @@ fn rpc_rows(tag: &str, state_id: &str, me: &str) -> Vec<(&'static str, Value)> {
             "rewind",
             json!({ "workspace": "ws-a", "state_id": state_id }),
         ),
+        ("workspaces.sync", json!({ "workspace": "ws-a" })),
         (
             "fork",
             json!({ "workspace": "ws-a", "new_name": format!("rpc-fork-{tag}") }),
@@ -723,7 +826,7 @@ async fn handoffs_of(daemon: &Daemon, agent: &str) -> u32 {
         .telemetry
         .iter()
         .find(|t| t.agent_id == agent)
-        .unwrap_or_else(|| panic!("no telemetry of `{agent}`"))
+        .unwrap_or_else(|| panic!("no telemetry of `{agent}` in {status:?}"))
         .handoff_count
 }
 
@@ -733,7 +836,7 @@ async fn a_forced_handoff_is_the_operators() {
     let mocks = tempfile::tempdir().expect("mock dir");
     let repo = workspace_repo();
     blueprint(&repo, "watched", GovernanceMode::Supervised, "squad-mate");
-    let daemon = Daemon::start(&repo.root).await;
+    let daemon = Watched::start(&repo.root).await;
     let _: TeamUpResponse = daemon
         .post_json(
             ROUTE_TEAMS_UP,
@@ -772,7 +875,11 @@ async fn a_forced_handoff_is_the_operators() {
         "{answer:?}"
     );
 
-    assert_eq!(handoffs_of(&daemon, "worker-1").await, 0);
+    assert_eq!(
+        handoffs_of(&daemon, "worker-1").await,
+        0,
+        "after the agent's forced handoffs were refused"
+    );
     let pending: Vec<PendingApproval> = daemon.get_json(ROUTE_APPROVALS).await;
     assert!(pending.is_empty(), "{pending:?}");
 
@@ -817,6 +924,7 @@ async fn subscribes(daemon: &Daemon, name: header::HeaderName, value: String) ->
         .get(header::SEC_WEBSOCKET_PROTOCOL)
         .map(|value| value.to_str().expect("ascii").to_string());
 
+    eprintln!("step: /ws connected, subprotocol {selected:?}");
     // The daemon subscribes before it answers: the first event sent must arrive.
     let message = BusSendRequest {
         channel: "#qa-ws".to_string(),
@@ -825,9 +933,13 @@ async fn subscribes(daemon: &Daemon, name: header::HeaderName, value: String) ->
         state_node_id: None,
         pinned: false,
     };
+    let sent = daemon.post(ROUTE_BUS_SEND, &message).await;
+    let status = sent.status();
+    let body = sent.text().await.unwrap_or_default();
     assert_eq!(
-        daemon.post(ROUTE_BUS_SEND, &message).await.status(),
-        StatusCode::OK
+        status,
+        StatusCode::OK,
+        "POST {ROUTE_BUS_SEND} while `/ws` listens: {body}"
     );
     // A running agent has events of its own, which may come first.
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -860,14 +972,25 @@ async fn refusal(daemon: &Daemon, query: &str, headers: &[(&str, String)]) -> (S
     for (name, value) in headers {
         request = request.header(*name, value);
     }
-    let response = request.send().await.expect("upgrade request");
+    let tokens: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
+    let response = request
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("upgrade request with {tokens:?}: {e:?}"));
     let status = response.status();
     // An accepted upgrade has no body to wait for.
     let body = if status == StatusCode::SWITCHING_PROTOCOLS {
         String::new()
     } else {
-        response.text().await.expect("refusal body")
+        response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("body of the {status} refusal: {e:?}"))
     };
+    eprintln!(
+        "step: GET /ws, token in {tokens:?} -> {status} {}",
+        shown(&body)
+    );
     (status, body)
 }
 
@@ -875,7 +998,7 @@ async fn refusal(daemon: &Daemon, query: &str, headers: &[(&str, String)]) -> (S
 async fn ws_takes_the_operator_token_from_a_header_or_a_subprotocol_only() {
     let mocks = tempfile::tempdir().expect("mock dir");
     let repo = workspace_repo();
-    let daemon = Daemon::start(&repo.root).await;
+    let daemon = Watched::start(&repo.root).await;
     let operator = daemon.operator.token.clone();
     let agent = daemon.agent.token.clone();
     let own = running_agent(
@@ -1009,9 +1132,9 @@ fn operator_files(dir: &Path) -> Vec<String> {
     names
 }
 
-async fn start_in(repo: &TestRepo, operator_dir: &Path) -> Daemon {
+async fn start_in(repo: &TestRepo, operator_dir: &Path) -> Watched {
     let envs: [(&str, &OsStr); 1] = [(ENV_OPERATOR_DIR, operator_dir.as_os_str())];
-    Daemon::start_with_env(&repo.root, &envs).await
+    Watched::start_with_env(&repo.root, &envs).await
 }
 
 fn pointer(daemon: &Daemon) -> std::path::PathBuf {
@@ -1121,6 +1244,12 @@ async fn a_dead_daemons_operator_file_is_reaped_and_a_live_ones_is_not() {
     assert_eq!(operator_files(dir.path()), Vec::<String>::new());
 }
 
+async fn stop_as_operator(daemon: &Daemon, agent: &str) {
+    let path = format!("{ROUTE_AGENTS}/{agent}/stop");
+    let (status, body) = post_as(daemon, &daemon.operator.token, &path, &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "operator, POST {path}: {body}");
+}
+
 /// POST `body` with `token`.
 async fn post_as(daemon: &Daemon, token: &str, path: &str, body: &Value) -> (StatusCode, String) {
     send(daemon, Some(token), "POST", path, Some(body))
@@ -1175,7 +1304,7 @@ async fn team_up(daemon: &Daemon, team: &str) {
 async fn an_agent_cannot_post_as_the_operator() {
     let mocks = tempfile::tempdir().expect("mock dir");
     let repo = workspace_repo();
-    let daemon = Daemon::start(&repo.root).await;
+    let daemon = Watched::start(&repo.root).await;
     let agent = running_agent(
         &daemon.operator,
         mocks.path(),
@@ -1229,10 +1358,7 @@ async fn an_agent_cannot_choose_the_program_that_team_control_runs() {
     let mocks = tempfile::tempdir().expect("mock dir");
     let stub = StubCli::new();
     let (repo, daemon, _) = seeded_with_env(&[("PATH", stub.path.as_os_str())]).await;
-    let stopped = daemon
-        .post(&format!("{ROUTE_AGENTS}/victim-stop/stop"), &json!({}))
-        .await;
-    assert_eq!(stopped.status(), StatusCode::OK);
+    stop_as_operator(&daemon, "victim-stop").await;
 
     // The Lead that asks.
     let lead = running_agent(
@@ -1372,8 +1498,13 @@ async fn an_agent_cannot_choose_the_program_that_team_control_runs() {
         !ids.iter().any(|id| id.starts_with("own-")),
         "an agent was spawned: {ids:?}"
     );
-    assert_eq!(handoffs_of(&daemon, "worker-1").await, 0);
-    assert_eq!(handoffs_of(&daemon, "victim-stop").await, 0);
+    for agent in ["worker-1", "victim-stop"] {
+        assert_eq!(
+            handoffs_of(&daemon, agent).await,
+            0,
+            "`{agent}` after the refused requests"
+        );
+    }
     let pending: Vec<PendingApproval> = daemon.get_json(ROUTE_APPROVALS).await;
     assert!(pending.is_empty(), "{pending:?}");
 
@@ -1389,7 +1520,7 @@ async fn an_agent_cannot_fork_onto_a_cli_off_the_allowlist() {
     let mocks = tempfile::tempdir().expect("mock dir");
     let repo = workspace_repo();
     run_rly_ok(&repo.root, &["checkpoint", "ws-a", "-m", "seed"]);
-    let daemon = Daemon::start(&repo.root).await;
+    let daemon = Watched::start(&repo.root).await;
     let own = running_agent(
         &daemon.operator,
         mocks.path(),
@@ -1455,10 +1586,7 @@ async fn an_agents_handoff_does_not_start_a_program() {
     let body = json!({ "summary": "wake up", "force": false });
 
     // A stopped agent. It was a dry run, so is whatever a handoff would start.
-    let stopped = daemon
-        .post(&format!("{ROUTE_AGENTS}/victim-stop/stop"), &json!({}))
-        .await;
-    assert_eq!(stopped.status(), StatusCode::OK);
+    stop_as_operator(&daemon, "victim-stop").await;
     let path = format!("{ROUTE_AGENTS}/victim-stop/handoff");
     let answer = post_as(&daemon, &agent, &path, &body).await;
     assert_operator_only("handoff of a stopped agent", &answer);
@@ -1468,7 +1596,11 @@ async fn an_agents_handoff_does_not_start_a_program() {
     let info: RuntimeAgentInfo = daemon
         .get_json(&format!("{ROUTE_AGENTS}/victim-stop"))
         .await;
-    assert_eq!(info.status, AgentStatus::Stopped);
+    assert_eq!(
+        info.status,
+        AgentStatus::Stopped,
+        "the refused handoffs: {info:?}"
+    );
     let answer = post_as(&daemon, &operator, &path, &body).await;
     assert_not_refused("operator, handoff of a stopped agent", &answer);
 
@@ -1497,9 +1629,72 @@ async fn an_agents_handoff_does_not_start_a_program() {
     assert_rpc_operator_only(&daemon, &agent, "agents.handoff", params).await;
     let pending: Vec<PendingApproval> = daemon.get_json(ROUTE_APPROVALS).await;
     assert!(pending.is_empty(), "{pending:?}");
-    assert!(!agent_ids(&daemon).await.contains(&"worker-a".to_string()));
+    let ids = agent_ids(&daemon).await;
+    assert!(
+        !ids.contains(&"worker-a".to_string()),
+        "the refused handoff made an agent: {ids:?}"
+    );
     let answer = post_as(&daemon, &operator, &path, &body).await;
     assert_not_refused("operator, handoff of a name with no agent", &answer);
+    daemon.stop();
+}
+
+/// A sync writes into the workspace: an agent asks for its own, a Lead for any. Over `/rpc` it is
+/// the operator's, as a rewind is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_syncs_its_own_workspace_and_a_lead_any() {
+    let mocks = tempfile::tempdir().expect("mock dir");
+    // `worker-1` is a dry run with a workspace of its own, which is the other one here.
+    let (_repo, daemon, _) = seeded().await;
+    let worker = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "worker-a",
+        AgentRole::Worker,
+        Some("ws-a"),
+    )
+    .await;
+    let lead = running_agent(
+        &daemon.operator,
+        mocks.path(),
+        "lead",
+        AgentRole::Lead,
+        None,
+    )
+    .await;
+    let operator = daemon.operator.token.clone();
+    let sync = |workspace: &str| json!({ "workspace": workspace });
+
+    let answer = post_as(&daemon, &worker, ROUTE_WORKSPACES_SYNC, &sync("worker-1")).await;
+    assert_eq!(answer.0, StatusCode::FORBIDDEN, "another's: {answer:?}");
+    assert_eq!(
+        code_of(&answer.1).as_deref(),
+        Some(API_CODE_OTHER_AGENT),
+        "another's: {answer:?}"
+    );
+    let shared = daemon.agent.token.clone();
+    let answer = post_as(&daemon, &shared, ROUTE_WORKSPACES_SYNC, &sync("ws-a")).await;
+    assert_eq!(answer.0, StatusCode::FORBIDDEN, "shared: {answer:?}");
+    assert_eq!(
+        code_of(&answer.1).as_deref(),
+        Some(API_CODE_AGENT_TOKEN_REQUIRED),
+        "shared: {answer:?}"
+    );
+
+    for (what, token, workspace) in [
+        ("its own", &worker, "ws-a"),
+        ("a Lead, another's", &lead, "ws-a"),
+        ("the operator", &operator, "worker-1"),
+    ] {
+        let (status, body) = post_as(&daemon, token, ROUTE_WORKSPACES_SYNC, &sync(workspace)).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+    }
+
+    for token in [&worker, &lead] {
+        assert_rpc_operator_only(&daemon, token, "workspaces.sync", sync("ws-a")).await;
+    }
+    let answer = rpc(&daemon, &operator, "workspaces.sync", sync("ws-a")).await;
+    assert_eq!(rpc_error(&answer), Ok(None), "{answer:?}");
     daemon.stop();
 }
 
@@ -1537,9 +1732,11 @@ async fn an_agents_team_control_needs_approval_only_under_supervision() {
     let spawned = control(spawn("auto-helper")).await;
     assert_eq!(spawned.status, "spawned", "{spawned:?}");
     assert!(spawned.pending_approval.is_none(), "{spawned:?}");
-    assert!(agent_ids(&daemon)
-        .await
-        .contains(&"auto-helper".to_string()));
+    let ids = agent_ids(&daemon).await;
+    assert!(
+        ids.contains(&"auto-helper".to_string()),
+        "after {spawned:?}: {ids:?}"
+    );
     stub.wait_for_start().await;
     let escalated = control(json!({
         "caller_agent_id": "lead", "caller_role": AgentRole::Lead, "action": "escalate",
@@ -1559,9 +1756,11 @@ async fn an_agents_team_control_needs_approval_only_under_supervision() {
     let approval = held.pending_approval.expect("a pending approval");
     let pending: Vec<PendingApproval> = daemon.get_json(ROUTE_APPROVALS).await;
     assert!(pending.iter().any(|p| p.id == approval.id), "{pending:?}");
-    assert!(!agent_ids(&daemon)
-        .await
-        .contains(&"held-helper".to_string()));
+    let ids = agent_ids(&daemon).await;
+    assert!(
+        !ids.contains(&"held-helper".to_string()),
+        "a held spawn made an agent: {ids:?}"
+    );
     daemon.stop();
 }
 
@@ -1570,7 +1769,7 @@ async fn an_agents_team_control_needs_approval_only_under_supervision() {
 async fn an_agents_checkpoint_cannot_name_another_agent() {
     let mocks = tempfile::tempdir().expect("mock dir");
     let repo = workspace_repo();
-    let daemon = Daemon::start(&repo.root).await;
+    let daemon = Watched::start(&repo.root).await;
     let own = running_agent(
         &daemon.operator,
         mocks.path(),
@@ -1602,7 +1801,12 @@ async fn an_agents_checkpoint_cannot_name_another_agent() {
             "{what}: {text}"
         );
     }
-    assert_eq!(list_state_nodes(&repo.root).len(), before);
+    let nodes = list_state_nodes(&repo.root);
+    assert_eq!(
+        nodes.len(),
+        before,
+        "a refused checkpoint was recorded: {nodes:?}"
+    );
 
     for (what, token, workspace, name, expected) in [
         ("its own", &own, "worker-1", Some("worker-1"), "worker-1"),

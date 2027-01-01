@@ -4,21 +4,40 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rly_core::{
-    format_handoff_system_prompt, new_ulid, now_ms, AdapterMode, AgentAdapter, AgentMessage,
-    AgentStatus, AgentToken, ComputeEvent, GitPlumbing, HandoffOutcome, HandoffRequest, Result,
-    RlyError, RuntimeAgentInfo, SpawnConfig, StateNode, StateStore, StreamEvent, VerificationState,
-    CHANNEL_HANDOFFS,
+    format_handoff_system_prompt, load_config, new_ulid, now_ms, workspaces_dir, AdapterMode,
+    AgentAdapter, AgentMessage, AgentStatus, AgentToken, ComputeEvent, GitPlumbing, HandoffOutcome,
+    HandoffRequest, RelayConfig, Result, RlyError, RuntimeAgentInfo, SpawnConfig, StateNode,
+    StateStore, StreamEvent, VerificationState, CHANNEL_GATE_EVENTS, CHANNEL_HANDOFFS,
+    SHADOW_MAIN_REF,
 };
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::adapters::{
     adapter_for_cli, agy_system_prompt, carry_extra_args, fold_system_prompt,
-    materialize_ephemeral_configs, GenericPtyAdapter, PtySession, StreamDecoder,
+    materialize_ephemeral_configs, quarantine_planted_config, GenericPtyAdapter, PtySession,
+    StreamDecoder, Sweep, Swept,
 };
 use crate::handoff::{compile_handoff_brief, validate_handoff_brief};
 use crate::process::{ChildStdinWriter, ManagedChild};
+
+/// How many moved paths a quarantine message names before it only counts them.
+const QUARANTINED_SHOWN: usize = 10;
+/// Store metadata that the gate writes at each promote: each branch and the commit it made
+/// there. The constant is private to `rly-gate`, which this crate does not use.
+const PROMOTED_BRANCHES_META_KEY: &str = "promoted_branches";
+
+/// The first [`QUARANTINED_SHOWN`] of `paths`, and how many more there are. The names are an
+/// agent's: none may start a line of its own.
+fn names_of(paths: &[String]) -> String {
+    let mut listed = paths[..paths.len().min(QUARANTINED_SHOWN)].join(", ");
+    listed = listed.replace(|c: char| c.is_control(), " ");
+    if paths.len() > QUARANTINED_SHOWN {
+        listed.push_str(&format!(" and {} more", paths.len() - QUARANTINED_SHOWN));
+    }
+    listed
+}
 
 /// What the caller of a handoff decides about the process it starts.
 /// `None`: as in the configuration of the tracked agent.
@@ -92,6 +111,104 @@ impl RuntimeManager {
         self.spawn_agent_inner(config, dry_run, 0, None, None).await
     }
 
+    /// Before a session starts, and before its empty guard folders are made: agent
+    /// configuration that was planted further down the workspace, where no permission rule
+    /// reaches, goes to quarantine, and the agent and `#gate-events` are told
+    /// (`KNOWN-LIMITS.md` 6.4).
+    fn sweep_workspace(&self, config: &SpawnConfig) -> Result<()> {
+        let Some(workspace) = self.store.get_workspace(&config.workspace_id)? else {
+            return Ok(());
+        };
+        // Only a folder that Relay made: never the user's own checkout.
+        let path = &config.workspace_path;
+        if !path.starts_with(workspaces_dir(&self.repo_root))
+            || !path.is_dir()
+            || workspace.base_tree_sha.trim().is_empty()
+        {
+            return Ok(());
+        }
+        let settings = load_config(&self.repo_root).unwrap_or_else(|err| {
+            warn!(%err, "relay.toml is unreadable; sweeping for Relay's own names only");
+            RelayConfig::default()
+        });
+        // The tree the workspace was made from, not that of its head: a checkpoint of the
+        // session before, such as the one of a handoff, holds whatever it planted. And what
+        // the project has by now, from any workspace: work that was promoted or verified must
+        // not leave the workspace, or the next promote would delete it.
+        let mut expected = self.git.list_tracked_files(&workspace.base_tree_sha)?;
+        expected.extend(self.git.list_tracked_files(&self.git.head_tree_sha()?)?);
+        for tree in self.trees_the_gate_wrote()? {
+            match self.git.list_tracked_files(&tree) {
+                Ok(files) => expected.extend(files),
+                // Such as the commit of a deleted branch that Git has collected since.
+                Err(err) => warn!(%err, "sweeping without a tree that cannot be listed"),
+            }
+        }
+        let Swept { moved, unread } = quarantine_planted_config(&Sweep {
+            repo_root: &self.repo_root,
+            workspace: path,
+            agent_id: &config.agent_id,
+            expected: &expected,
+            copy_ignored: &settings.workspace.copy_ignored,
+            guard: &settings.agents.guard,
+        })?;
+
+        let mut said = Vec::new();
+        if !moved.is_empty() {
+            said.push(format!(
+                "Relay moved agent configuration that the project does not have out of workspace \
+                 `{}` before agent `{}` started: {}. It is kept under .relay/quarantine/.",
+                workspace.name,
+                config.agent_id,
+                names_of(&moved)
+            ));
+        }
+        if !unread.is_empty() {
+            said.push(format!(
+                "Relay could not look into `{}` in workspace `{}` before agent `{}` started: \
+                 agent configuration in there was not moved. Next: check who may list it.",
+                names_of(&unread),
+                workspace.name,
+                config.agent_id
+            ));
+        }
+        if said.is_empty() {
+            return Ok(());
+        }
+        let body = said.join(" ");
+        warn!(agent = %config.agent_id, "{body}");
+        let direct = format!("dm:{}", config.agent_id);
+        for channel in [direct.as_str(), CHANNEL_GATE_EVENTS] {
+            self.store.insert_message(&AgentMessage {
+                id: new_ulid(),
+                channel: channel.to_string(),
+                from_agent: "relay".to_string(),
+                state_node_id: String::new(),
+                pinned: false,
+                body: body.clone(),
+                timestamp_ms: now_ms(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// shadow-main, which holds the work that is verified and integrated, and each branch that
+    /// work was promoted to.
+    fn trees_the_gate_wrote(&self) -> Result<Vec<String>> {
+        let mut trees: Vec<String> = self.git.resolve_ref(SHADOW_MAIN_REF)?.into_iter().collect();
+        let promoted: BTreeMap<String, String> = self
+            .store
+            .get_meta(PROMOTED_BRANCHES_META_KEY)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        for (branch, commit) in promoted {
+            let tip = self.git.resolve_ref(&format!("refs/heads/{branch}"))?;
+            // A branch that is gone, merged and deleted perhaps: what was promoted to it.
+            trees.push(tip.unwrap_or(commit));
+        }
+        Ok(trees)
+    }
+
     async fn spawn_agent_inner(
         &self,
         mut config: SpawnConfig,
@@ -114,6 +231,8 @@ impl RuntimeManager {
         if self.agents.read().await.contains_key(&agent_id) {
             let _ = self.stop_agent(&agent_id).await;
         }
+
+        self.sweep_workspace(&config)?;
 
         // Materialize ephemeral per-agent mcp-config and settings JSON under `.relay/runtime/<agent_id>/`.
         let ephemeral = materialize_ephemeral_configs(&self.repo_root, &config)?;
@@ -515,7 +634,7 @@ impl RuntimeManager {
     }
 
     /// Execute the atomic `Checkpoint -> HandoffBrief -> Respawn` transition:
-    /// 1. Anchor workspace to an immutable `StateNode` (`git.checkpoint_tree` + `store.insert_state_node` + `update_workspace_head`).
+    /// 1. Anchor workspace to an immutable `StateNode` (`git.checkpoint_tree` + `store.append_state_node`).
     /// 2. Load pinned `#team-decisions` and verified progress from `StateStore`.
     /// 3. Compile and validate a bounded `HandoffBrief` (`<= 4,000` tokens).
     /// 4. Persist `HandoffBrief`, post to `#handoffs` bus channel, record `ComputeEvent`, and update workspace compute.
@@ -586,10 +705,6 @@ impl RuntimeManager {
         let git_tree_sha = self
             .git
             .checkpoint_tree(&workspace.id, &workspace.path, &state_id)?;
-        // The head as it is now: the snapshot may have waited for one that the daemon took, and
-        // the state of that one is recorded by now (`KNOWN-LIMITS.md` 7.5).
-        let now = self.store.get_workspace(&workspace.id)?;
-        let parents: Vec<String> = now.and_then(|ws| ws.head_state_id).into_iter().collect();
         let intent = req
             .summary
             .as_deref()
@@ -601,7 +716,7 @@ impl RuntimeManager {
         let anchored_state_node = StateNode {
             id: state_id.clone(),
             git_tree_sha,
-            parents,
+            parents: Vec::new(),
             workspace_id: workspace.id.clone(),
             agent_id: req.agent_id.clone(),
             role,
@@ -613,9 +728,9 @@ impl RuntimeManager {
             touched_symbols: Vec::new(),
             verification: VerificationState::Unverified,
         };
-        self.store.insert_state_node(&anchored_state_node)?;
-        self.store
-            .update_workspace_head(&workspace.id, Some(&anchored_state_node.id))?;
+        // The parent is the head at this moment: the snapshot may have waited for one that the
+        // daemon took, and another process may record one now (`KNOWN-LIMITS.md` 7.5).
+        let anchored_state_node = self.store.append_state_node(&anchored_state_node)?;
 
         // 2. Load pinned #team-decisions and verified StateNode progress.
         let pinned_decision_msgs = self.store.list_pinned_decisions()?;
@@ -1222,6 +1337,472 @@ mod tests {
         assert_eq!(anchored.parents, [other.id]);
         let head = store.get_workspace(&ws.id).expect("get ws").expect("ws");
         assert_eq!(head.head_state_id, Some(anchored.id));
+    }
+
+    /// A store in which `other` is recorded for the workspace at the moment the handoff records
+    /// its anchor state, as a second process (`rly checkpoint`) can do. Only what a handoff
+    /// without a process needs is passed on; the daemon's own state keeps its empty defaults.
+    struct RecordsMeanwhile {
+        inner: Arc<SqliteStateStore>,
+        other: StateNode,
+    }
+
+    impl RecordsMeanwhile {
+        fn record_other(&self) -> Result<()> {
+            self.inner.append_state_node(&self.other).map(|_| ())
+        }
+    }
+
+    macro_rules! passed_on {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+            $(fn $name(&self, $($arg: $ty),*) -> Result<$ret> {
+                self.inner.$name($($arg),*)
+            })*
+        };
+    }
+
+    impl StateStore for RecordsMeanwhile {
+        fn insert_state_node(&self, node: &StateNode) -> Result<()> {
+            self.record_other()?;
+            self.inner.insert_state_node(node)
+        }
+        fn append_state_node(&self, node: &StateNode) -> Result<StateNode> {
+            self.record_other()?;
+            self.inner.append_state_node(node)
+        }
+        passed_on! {
+            insert_workspace(ws: &WorkspaceRecord) -> ();
+            get_workspace(id: &str) -> Option<WorkspaceRecord>;
+            list_workspaces() -> Vec<WorkspaceRecord>;
+            update_workspace_head(id: &str, head: Option<&str>) -> ();
+            update_workspace_compute(id: &str, compute: &ComputeProfile) -> ();
+            next_port_offset(base: u16, step: u16) -> u16;
+            get_state_node(id: &str) -> Option<StateNode>;
+            list_state_nodes(id: Option<&str>) -> Vec<StateNode>;
+            list_ready_queue() -> Vec<StateNode>;
+            update_state_verification(id: &str, state: &VerificationState) -> ();
+            record_verification_run(run: &rly_core::VerificationRunRecord) -> ();
+            list_verification_runs(id: Option<&str>) -> Vec<rly_core::VerificationRunRecord>;
+            insert_handoff_brief(brief: &rly_core::HandoffBrief) -> ();
+            get_handoff_brief(id: &str) -> Option<rly_core::HandoffBrief>;
+            list_handoff_briefs(agent: Option<&str>) -> Vec<rly_core::HandoffBrief>;
+            insert_message(msg: &AgentMessage) -> ();
+            list_messages(channel: Option<&str>) -> Vec<AgentMessage>;
+            list_messages_since(channel: Option<&str>, since: Option<&str>) -> Vec<AgentMessage>;
+            list_pinned_decisions() -> Vec<AgentMessage>;
+            insert_compute_event(event: &ComputeEvent) -> ();
+            list_compute_events(agent: Option<&str>) -> Vec<ComputeEvent>;
+            upsert_semantic_lease(lease: &rly_core::SemanticLease) -> ();
+            list_semantic_leases() -> Vec<rly_core::SemanticLease>;
+            replace_semantic_leases(ws: &str, file: &str, leases: &[rly_core::SemanticLease]) -> ();
+            delete_semantic_leases(ws: &str, file: Option<&str>) -> usize;
+            insert_semantic_alert(alert: &rly_core::SemanticAlert) -> ();
+            list_semantic_alerts(agent: Option<&str>, since: Option<&str>) -> Vec<rly_core::SemanticAlert>;
+            get_meta(key: &str) -> Option<String>;
+            set_meta(key: &str, value: &str) -> ();
+        }
+    }
+
+    /// The handoff read the head, then inserted its state, then moved the head: a state recorded
+    /// between those calls was gone from the history (`KNOWN-LIMITS.md` 7.5).
+    #[tokio::test]
+    async fn a_state_recorded_while_a_handoff_records_its_own_stays_in_the_history() {
+        let dir = tempdir().expect("tempdir");
+        let (store, git, ws) = init_test_repo(dir.path());
+        let other = StateNode {
+            id: new_ulid(),
+            git_tree_sha: ws.base_tree_sha.clone(),
+            parents: Vec::new(),
+            workspace_id: ws.id.clone(),
+            agent_id: ws.agent_id.clone(),
+            role: ws.role,
+            compute: ws.compute.clone(),
+            timestamp_ms: now_ms(),
+            intent: "recorded meanwhile".to_string(),
+            handoff_id: None,
+            ready_for_gate: true,
+            touched_symbols: Vec::new(),
+            verification: VerificationState::Queued,
+        };
+        let racing = Arc::new(RecordsMeanwhile {
+            inner: Arc::clone(&store),
+            other: other.clone(),
+        });
+        let mgr = RuntimeManager::new(dir.path(), racing, git);
+        let request = HandoffRequest {
+            agent_id: ws.agent_id.clone(),
+            workspace_id: ws.id.clone(),
+            trigger: HandoffTrigger::ConsecutiveGateFailures,
+            pinned_objective: "Finish".to_string(),
+            summary: None,
+            ruled_out_paths: Vec::new(),
+            next_actions: Vec::new(),
+            target_compute: None,
+        };
+
+        let outcome = mgr.execute_handoff(request, None, true).await;
+
+        let anchored = outcome.expect("handoff").anchored_state_node;
+        assert_eq!(anchored.parents, [other.id]);
+        let head = store.get_workspace(&ws.id).expect("get ws").expect("ws");
+        assert_eq!(head.head_state_id, Some(anchored.id));
+    }
+
+    /// `KNOWN-LIMITS.md` 6.4: nothing swept a workspace for what an earlier session planted
+    /// below its top level, where no permission rule reaches.
+    #[tokio::test]
+    async fn a_spawn_moves_planted_agent_configuration_out_of_the_workspace() {
+        let dir = tempdir().expect("tempdir");
+        let (store, git, ws) = init_test_repo(dir.path());
+        let settings = "[agents]\nguard = [\"plugins.json\"]\n";
+        fs::write(dir.path().join("relay.toml"), settings).expect("relay.toml");
+        let planted = ["sub/.claude/skills/x/SKILL.md", "sub/plugins.json"];
+        for path in planted {
+            let file = ws.path.join(path);
+            fs::create_dir_all(file.parent().expect("parent")).expect("folder");
+            fs::write(file, "planted\n").expect("plant");
+        }
+        // Committed on the checked-out branch after the workspace was made, as a promote does.
+        let landed = "later/.claude/settings.json";
+        for root in [dir.path(), ws.path.as_path()] {
+            fs::create_dir_all(root.join("later/.claude")).expect("folder");
+            fs::write(root.join(landed), "{}\n").expect("file");
+        }
+        for args in [vec!["add", "-f", landed], vec!["commit", "-m", "landed"]] {
+            let done = Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(done.status.success(), "{args:?}: {done:?}");
+        }
+        // The handoff checkpoints the workspace before the successor starts, so the head's tree
+        // holds the planted files by then.
+        let mgr = RuntimeManager::new(dir.path(), Arc::clone(&store) as Arc<dyn StateStore>, git);
+        let request = HandoffRequest {
+            agent_id: ws.agent_id.clone(),
+            workspace_id: ws.id.clone(),
+            trigger: HandoffTrigger::ContextThreshold,
+            pinned_objective: "Finish".to_string(),
+            summary: None,
+            ruled_out_paths: Vec::new(),
+            next_actions: Vec::new(),
+            target_compute: None,
+        };
+        mgr.execute_handoff(request, None, true)
+            .await
+            .expect("handoff");
+
+        for path in planted {
+            assert!(!ws.path.join(path).exists(), "{path}");
+        }
+        assert!(ws.path.join(landed).is_file(), "moved what `main` has");
+        let quarantine = dir.path().join(".relay/quarantine").join(&ws.agent_id);
+        assert!(quarantine.join("sub/.claude/skills/x/SKILL.md").is_file());
+        assert!(quarantine.join("sub/plugins.json").is_file());
+        for channel in [
+            format!("dm:{}", ws.agent_id),
+            CHANNEL_GATE_EVENTS.to_string(),
+        ] {
+            let said = store.list_messages(Some(&channel)).expect("messages");
+            assert_eq!(said.len(), 1, "{channel}: {said:?}");
+            assert!(
+                said[0].body.contains("sub/.claude, sub/plugins.json"),
+                "{said:?}"
+            );
+        }
+    }
+
+    /// What was promoted to any branch, and what the gate holds in shadow-main, is the
+    /// project's: moved out of the workspace, the next promote would delete it.
+    #[tokio::test]
+    async fn a_spawn_leaves_what_was_promoted_elsewhere_or_verified() {
+        let dir = tempdir().expect("tempdir");
+        let (store, git, ws) = init_test_repo(dir.path());
+        let run = |args: &[&str]| {
+            let done = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .expect("git");
+            assert!(done.status.success(), "{args:?}: {done:?}");
+            String::from_utf8_lossy(&done.stdout).trim().to_string()
+        };
+        let home = run(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        // A commit on a branch of its own, and its file in the workspace.
+        let elsewhere = |branch: &str, file: &str| {
+            run(&["checkout", "-b", branch]);
+            for root in [dir.path(), ws.path.as_path()] {
+                let path = root.join(file);
+                fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+                fs::write(path, "{}\n").expect("file");
+            }
+            run(&["add", "-f", file]);
+            run(&["commit", "-m", branch]);
+            let commit = run(&["rev-parse", "HEAD"]);
+            run(&["checkout", &home]);
+            commit
+        };
+        let released = "rel/.claude/settings.json";
+        let merged_away = "old/.claude/settings.json";
+        let verified = "ver/.claude/settings.json";
+        let release = elsewhere("release", released);
+        let gone = elsewhere("gone", merged_away);
+        let gated = elsewhere("gated", verified);
+        run(&[
+            "update-ref",
+            rly_core::SHADOW_MAIN_REF,
+            &format!("{gated}^{{tree}}"),
+        ]);
+        run(&["branch", "-D", "gone", "gated"]);
+        // As the gate records its promotes.
+        let promoted = serde_json::json!({ "release": release, "gone": gone });
+        store
+            .set_meta("promoted_branches", &promoted.to_string())
+            .expect("meta");
+        let planted = ws.path.join("sub/.claude/settings.json");
+        fs::create_dir_all(planted.parent().expect("parent")).expect("folder");
+        fs::write(&planted, "planted\n").expect("plant");
+
+        let mgr = RuntimeManager::new(dir.path(), Arc::clone(&store) as Arc<dyn StateStore>, git);
+        let request = HandoffRequest {
+            agent_id: ws.agent_id.clone(),
+            workspace_id: ws.id.clone(),
+            trigger: HandoffTrigger::ContextThreshold,
+            pinned_objective: "Finish".to_string(),
+            summary: None,
+            ruled_out_paths: Vec::new(),
+            next_actions: Vec::new(),
+            target_compute: None,
+        };
+        mgr.execute_handoff(request, None, true)
+            .await
+            .expect("handoff");
+
+        assert!(!planted.exists(), "the sweep did not run");
+        for path in [released, merged_away, verified] {
+            assert!(ws.path.join(path).is_file(), "moved {path}");
+        }
+    }
+
+    /// A spawn without a process, which sweeps the workspace like any other.
+    async fn dry_spawn(mgr: &RuntimeManager, ws: &WorkspaceRecord) -> Result<RuntimeAgentInfo> {
+        let config = SpawnConfig {
+            agent_id: ws.agent_id.clone(),
+            workspace_id: ws.id.clone(),
+            workspace_path: ws.path.clone(),
+            role: ws.role,
+            compute: ws.compute.clone(),
+            mode: AdapterMode::StructuredStream,
+            initial_prompt: None,
+            append_system_prompt: None,
+            mcp_config_path: None,
+            settings_path: None,
+            json_schema: None,
+            resume_session_id: None,
+            agy_mode: None,
+            env: BTreeMap::new(),
+            cli_binary_override: None,
+            extra_args: Vec::new(),
+            agent_token: None,
+            operator_dir: None,
+        };
+        mgr.spawn_agent(config, true).await
+    }
+
+    fn write_file(path: &Path) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        fs::write(path, "{}\n").expect("file");
+    }
+
+    /// `copy_ignored` takes patterns: what Relay copied by one is not planted.
+    #[tokio::test]
+    async fn a_spawn_leaves_what_copy_ignored_copied_by_pattern() {
+        let dir = tempdir().expect("tempdir");
+        let (store, git, ws) = init_test_repo(dir.path());
+        let settings = "[workspace]\ncopy_ignored = [\"packages/*/.claude/settings.local.json\"]\n";
+        fs::write(dir.path().join("relay.toml"), settings).expect("relay.toml");
+        let copied = "packages/a/.claude/settings.local.json";
+        write_file(&dir.path().join(copied));
+        write_file(&ws.path.join(copied));
+        // One that the pattern matches but the repository does not have, so Relay did not copy
+        // it, and one beside the copied file.
+        let planted = [
+            "packages/b/.claude/settings.local.json",
+            "packages/a/.claude/settings.json",
+        ];
+        planted
+            .iter()
+            .for_each(|path| write_file(&ws.path.join(path)));
+
+        let mgr = RuntimeManager::new(dir.path(), store, git);
+        dry_spawn(&mgr, &ws).await.expect("spawn");
+
+        assert!(ws.path.join(copied).is_file(), "moved what Relay copied");
+        for path in planted {
+            assert!(!ws.path.join(path).exists(), "{path}");
+        }
+    }
+
+    /// Takes a right on a folder away from the user, until it is dropped.
+    struct Denied(std::path::PathBuf);
+
+    impl Denied {
+        /// `rights` as `icacls` names them; `mode` is what Unix leaves the folder with.
+        #[allow(unused_variables)]
+        fn new(folder: std::path::PathBuf, rights: &str, mode: u32) -> Self {
+            #[cfg(windows)]
+            {
+                let user = std::env::var("USERNAME").expect("user");
+                let done = Command::new("icacls")
+                    .arg(&folder)
+                    .args(["/deny", &format!("{user}:({rights})")])
+                    .output()
+                    .expect("icacls");
+                assert!(done.status.success(), "{done:?}");
+            }
+            #[cfg(unix)]
+            fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                .expect("chmod");
+            Self(folder)
+        }
+
+        /// No listing; it can still be moved (Unix: that takes the right to write in it).
+        fn listing(folder: std::path::PathBuf) -> Self {
+            Self::new(folder, "RD", 0o300)
+        }
+    }
+
+    impl Drop for Denied {
+        fn drop(&mut self) {
+            #[cfg(windows)]
+            if let Ok(user) = std::env::var("USERNAME") {
+                let _ = Command::new("icacls")
+                    .arg(&self.0)
+                    .args(["/remove:d", &user])
+                    .output();
+            }
+            #[cfg(unix)]
+            let _ =
+                fs::set_permissions(&self.0, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        }
+    }
+
+    /// An agent or a test suite can leave either behind, and every later spawn of the
+    /// workspace failed.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test]
+    async fn a_folder_with_an_odd_name_or_that_cannot_be_listed_does_not_stop_a_spawn() {
+        let dir = tempdir().expect("tempdir");
+        let (store, git, ws) = init_test_repo(dir.path());
+        #[cfg(windows)]
+        let odd: std::ffi::OsString =
+            std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xD800, 0x62]);
+        #[cfg(not(windows))]
+        let odd: std::ffi::OsString =
+            std::os::unix::ffi::OsStringExt::from_vec(vec![b'a', 0xff, b'b']);
+        let below_odd = ws.path.join(odd).join("inner/.claude/settings.json");
+        write_file(&below_odd);
+        let planted = ws.path.join("sub/.claude/settings.json");
+        write_file(&planted);
+        write_file(&ws.path.join("locked/file.txt"));
+        let locked = Denied::listing(ws.path.join("locked"));
+        // Root may list anything.
+        let refused = fs::read_dir(&locked.0).is_err();
+        // A guarded one may be read by its name, so it is moved unseen.
+        write_file(&ws.path.join("closed/.claude/settings.json"));
+        let mut closed = Denied::listing(ws.path.join("closed/.claude"));
+
+        let mgr = RuntimeManager::new(dir.path(), Arc::clone(&store) as Arc<dyn StateStore>, git);
+        dry_spawn(&mgr, &ws).await.expect("spawn");
+
+        assert!(!planted.exists());
+        assert!(!below_odd.exists(), "not swept below the odd name");
+        assert!(!closed.0.exists(), "left the folder that cannot be listed");
+        // Where it is now, for its rights to be given back.
+        closed.0 = dir
+            .path()
+            .join(".relay/quarantine/worker-backend/closed/.claude");
+        if refused {
+            let said = store
+                .list_messages(Some(CHANNEL_GATE_EVENTS))
+                .expect("messages");
+            assert!(
+                said.iter()
+                    .any(|m| m.body.contains("could not look into `locked`")),
+                "{said:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_can_be_neither_listed_nor_moved_is_named() {
+        let dir = tempdir().expect("tempdir");
+        let (store, git, ws) = init_test_repo(dir.path());
+        write_file(&ws.path.join("stuck/.claude/settings.json"));
+        // Neither it may be deleted, nor may its parent delete it.
+        let parent = Denied::new(ws.path.join("stuck"), "DC", 0o500);
+        let stuck = Denied::new(ws.path.join("stuck/.claude"), "RD,DE", 0o000);
+        // Root may do all of it.
+        if fs::read_dir(&stuck.0).is_ok() {
+            return;
+        }
+
+        let mgr = RuntimeManager::new(dir.path(), Arc::clone(&store) as Arc<dyn StateStore>, git);
+        dry_spawn(&mgr, &ws).await.expect("spawn");
+
+        assert!(stuck.0.exists(), "{}", parent.0.display());
+        let said = store
+            .list_messages(Some(CHANNEL_GATE_EVENTS))
+            .expect("messages");
+        assert!(
+            said.iter()
+                .any(|m| m.body.contains("could not look into `stuck/.claude`")),
+            "{said:?}"
+        );
+    }
+
+    /// A junction on Windows (no privilege needed), a symlink elsewhere.
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        assert!(Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .expect("mklink")
+            .status
+            .success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+    }
+
+    #[tokio::test]
+    async fn the_sweep_does_not_write_through_a_link_below_quarantine() {
+        for linked in [
+            ".relay/quarantine",
+            ".relay/quarantine/worker-backend",
+            ".relay/quarantine/worker-backend/sub",
+        ] {
+            let dir = tempdir().expect("tempdir");
+            let (store, git, ws) = init_test_repo(dir.path());
+            let planted = ws.path.join("sub/.claude/settings.json");
+            write_file(&planted);
+            let outside = tempdir().expect("outside");
+            // `mklink` takes no forward slash.
+            let link = dir
+                .path()
+                .join(linked.split('/').collect::<std::path::PathBuf>());
+            fs::create_dir_all(link.parent().expect("parent")).expect("folder");
+            link_dir(outside.path(), &link);
+
+            let mgr = RuntimeManager::new(dir.path(), store, git);
+            let err = dry_spawn(&mgr, &ws).await.expect_err(linked).to_string();
+
+            assert!(err.contains("is a link"), "{linked}: {err}");
+            assert!(planted.is_file(), "{linked}");
+            let written = fs::read_dir(outside.path()).expect("outside").count();
+            assert_eq!(written, 0, "{linked}: wrote through the link");
+        }
     }
 
     #[tokio::test]

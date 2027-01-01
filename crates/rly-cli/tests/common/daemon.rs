@@ -22,6 +22,9 @@ use tokio_tungstenite::tungstenite::Message;
 use super::operator::try_operator_lock;
 use super::{rly_bin, run_rly_ok};
 
+/// How much of the daemon's log a failed test prints.
+const LOG_LINES_SHOWN: usize = 60;
+
 /// Killed on drop, so a failing test never leaves a daemon behind.
 pub struct Daemon {
     root: PathBuf,
@@ -206,6 +209,18 @@ impl Drop for Daemon {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        // A failed test says what the daemon logged, whichever assertion it was.
+        if std::thread::panicking() {
+            let log = self.log();
+            let lines: Vec<&str> = log.lines().collect();
+            let last = &lines[lines.len().saturating_sub(LOG_LINES_SHOWN)..];
+            eprintln!(
+                "--- rlyd.log, the last {} of {} lines ---\n{}\n--- end of rlyd.log ---",
+                last.len(),
+                lines.len(),
+                last.join("\n")
+            );
         }
     }
 }

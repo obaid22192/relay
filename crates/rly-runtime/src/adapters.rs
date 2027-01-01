@@ -17,6 +17,7 @@ pub use agy::{confinement_of, AntigravityAdapter, AGY_CONFINE_ENV};
 pub use claude::ClaudeAdapter;
 pub(crate) use decoder::StreamDecoder;
 pub use ephemeral::{materialize_ephemeral_configs, EphemeralConfigFiles};
+pub(crate) use ephemeral::{quarantine_planted_config, Sweep, Swept};
 pub use permission::{carry_extra_args, permission_mode_args};
 pub use pty::{GenericPtyAdapter, PtySession};
 

@@ -1,4 +1,7 @@
 mod ancestry;
+mod checkout;
+#[cfg(target_os = "linux")]
+mod escaped;
 pub mod indexer;
 pub mod lease;
 mod promote;
@@ -8,12 +11,13 @@ mod sandbox;
 #[cfg(all(test, windows))]
 mod sandbox_tests;
 mod shadow_lock;
+mod sync;
 mod workspace;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,10 +32,14 @@ use rly_core::{
     SHADOW_MAIN_REF,
 };
 
+pub use checkout::{sync_checkout_again, CheckoutRetry};
 pub use indexer::{TreeSitterIndexer, MAX_INDEXED_FILE_BYTES};
 pub use lease::SoftLeaseEngine;
 pub use promote::{default_promote_branch, PROMOTED_STATE_IDS_META_KEY};
+pub use reverify::forget_reverify_requests;
+pub use sandbox::hide_daemon_lock;
 use sandbox::SandboxPlan;
+pub use sync::{pending_base_tree, sync_workspace};
 
 /// Bus channel where Shadow Gate publishes integration, conflict, and failure diagnostics.
 pub const GATE_EVENTS_CHANNEL: &str = "#gate-events";
@@ -232,21 +240,42 @@ impl ShadowGateEngine {
         // After the queue, so that fixes in it are part of what gets re-verified. Also when the
         // gate could not run a state of it: that one may stay queued for good, and is no part of
         // what the promote commits.
-        if !is_cancelled() {
-            match self.reverify_for_promote(&shadow_path, &mut shadow_main, &is_cancelled) {
-                // A pass goes first: listed last, it would read as healing a rejection above.
-                Ok(Some(result)) if result.state.is_integrated() => processed.insert(0, result),
-                Ok(result) => processed.extend(result),
-                Err(err) => {
-                    let failure = GateRunFailure {
-                        state_node_id: None,
-                        workspace_id: None,
-                        error: err.to_string(),
-                    };
-                    not_run.push((failure, err));
+        let requests = match is_cancelled() {
+            true => Ok(Default::default()),
+            false => reverify::pending(self.store.as_ref()),
+        };
+        let mut passed = Vec::new();
+        let mut reverify_failed = |err: RlyError| {
+            let failure = GateRunFailure {
+                state_node_id: None,
+                workspace_id: None,
+                error: err.to_string(),
+            };
+            not_run.push((failure, err));
+        };
+        match requests {
+            // Each one once: what it asks for is planned from what the ones before it left.
+            Ok(requests) => {
+                for request in &requests {
+                    if is_cancelled() {
+                        break;
+                    }
+                    match self.reverify_for_promote(
+                        request,
+                        &shadow_path,
+                        &mut shadow_main,
+                        &is_cancelled,
+                    ) {
+                        Ok(Some(result)) if result.state.is_integrated() => passed.push(result),
+                        Ok(result) => processed.extend(result),
+                        Err(err) => reverify_failed(err),
+                    }
                 }
             }
+            Err(err) => reverify_failed(err),
         }
+        // A pass goes first: listed last, it would read as healing a rejection above.
+        processed.splice(0..0, passed);
 
         // No verdict at all: the run ends in the error, as a run that cannot start does.
         if processed.is_empty() {
@@ -519,55 +548,56 @@ impl ShadowGateEngine {
     /// Compute the exact 3-way merge base for `candidate`:
     /// 1. Walk `candidate`'s ancestors in the same workspace for the most recent
     ///    `VerificationState::Integrated` node's `git_tree_sha`.
-    /// 2. Fall back to `workspace.base_tree_sha`.
+    /// 2. Fall back to `workspace.base_tree_sha`, as it was before any sync.
     /// 3. Fall back to `git.head_tree_sha()`.
-    fn compute_merge_base(&self, candidate: &StateNode) -> Result<String> {
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(candidate.id.clone());
-        for parent_id in &candidate.parents {
-            if visited.insert(parent_id.clone()) {
-                queue.push_back(parent_id.clone());
-            }
-        }
+    ///
+    /// With a `rly ws sync` in between, the base has what the sync brought in when shadow-main
+    /// has it too. When shadow-main does not, the base stays without it, so that the branch's
+    /// commits are part of the change that is merged; the sync is returned, for shadow-main's
+    /// base to take them in when the candidate passes.
+    fn compute_merge_base(&self, candidate: &StateNode) -> Result<(String, Option<sync::Synced>)> {
+        let store = self.store.as_ref();
+        let git = self.git.as_ref();
+        let (integrated, synced) = sync::lineage(store, git, candidate, |node| {
+            node.verification.is_integrated()
+        })?;
+        let integrated = integrated.map(|node| node.git_tree_sha);
 
-        let mut best_integrated: Option<StateNode> = None;
-
-        while let Some(ancestor_id) = queue.pop_front() {
-            let Some(node) = self.store.get_state_node(&ancestor_id)? else {
-                continue;
+        if let Some(synced) = synced {
+            let shadow_base = store.get_meta(promote::SHADOW_BASE_META_KEY)?;
+            let has_it = match &shadow_base {
+                Some(shadow_base) => synced.is_in(git, shadow_base)?,
+                None => false,
             };
-            if node.workspace_id != candidate.workspace_id {
-                continue;
-            }
-            if node.verification.is_integrated() {
-                let is_newer = match &best_integrated {
-                    None => true,
-                    Some(best) => (node.timestamp_ms, &node.id) > (best.timestamp_ms, &best.id),
-                };
-                if is_newer {
-                    best_integrated = Some(node);
-                }
-                continue;
-            }
-            for parent_id in &node.parents {
-                if visited.insert(parent_id.clone()) {
-                    queue.push_back(parent_id.clone());
-                }
-            }
+            return Ok(match (has_it, integrated) {
+                (true, Some(tree)) => (synced.brought_up(git, &tree)?, None),
+                (true, None) => (synced.onto, None),
+                (false, Some(tree)) => (tree, Some(synced)),
+                (false, None) => (synced.before.clone(), Some(synced)),
+            });
         }
 
-        if let Some(integrated) = best_integrated {
-            return Ok(integrated.git_tree_sha);
-        }
+        let base = match integrated {
+            Some(tree) => tree,
+            None => sync::first_base(store, git, &candidate.workspace_id)?,
+        };
+        Ok((base, None))
+    }
 
-        if let Some(ws) = self.store.get_workspace(&candidate.workspace_id)? {
-            if !ws.base_tree_sha.trim().is_empty() {
-                return Ok(ws.base_tree_sha);
-            }
+    /// A candidate that carries synced commits passed: shadow-main has them now, and so has the
+    /// tree it was built on, which a promote compares with the target.
+    fn take_into_shadow_base(&self, synced: &sync::Synced) -> Result<()> {
+        let Some(base) = self.store.get_meta(promote::SHADOW_BASE_META_KEY)? else {
+            return Ok(());
+        };
+        if let MergeTreeOutcome::Clean { tree_sha } =
+            self.git
+                .merge_trees_in_memory(&synced.before, &base, &synced.onto)?
+        {
+            self.store
+                .set_meta(promote::SHADOW_BASE_META_KEY, &tree_sha)?;
         }
-
-        self.git.head_tree_sha()
+        Ok(())
     }
 
     fn post_gate_event(&self, state_node_id: &str, body: String) -> Result<()> {
@@ -671,7 +701,7 @@ impl ShadowGateEngine {
             return Ok(CandidateOutcome::Cancelled);
         }
 
-        let base_tree = self.compute_merge_base(&candidate)?;
+        let (base_tree, synced) = self.compute_merge_base(&candidate)?;
         let merge_start = Instant::now();
         let merge_outcome =
             self.git
@@ -734,6 +764,9 @@ impl ShadowGateEngine {
                 if exec.exit_code == 0 {
                     self.git.update_ref(SHADOW_MAIN_REF, &merged_tree_sha)?;
                     *shadow_main = merged_tree_sha.clone();
+                    if let Some(synced) = &synced {
+                        self.take_into_shadow_base(synced)?;
+                    }
 
                     let summary = format!(
                         "VERIFIED_INTEGRATED: workspace `{}` (state {}, agent `{}`) passed in {}ms; shadow-main advanced to {}",
@@ -873,6 +906,7 @@ impl ShadowGate for ShadowGateEngine {
             conflict_nodes,
             run_error: None,
             shadow_base_notes: rly_core::shadow_base_notes(self.store.as_ref()),
+            reverifications: rly_core::reverifications(self.store.as_ref()),
         })
     }
 

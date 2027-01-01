@@ -1,3 +1,4 @@
+mod activity;
 mod approvals;
 pub mod auth;
 pub mod bus;
@@ -8,6 +9,7 @@ pub mod routes;
 pub mod selfheal;
 pub mod server;
 pub mod state;
+mod stopping;
 pub mod telemetry;
 mod text;
 mod tokens;
@@ -29,6 +31,14 @@ mod wave6_tests;
 mod wave7_tests;
 #[cfg(test)]
 mod wave8_tests;
+#[cfg(test)]
+mod wave8b_tests;
+#[cfg(test)]
+mod wave8c_tests;
+#[cfg(test)]
+mod wave8d_tests;
+#[cfg(test)]
+mod wave8e_tests;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -37,8 +47,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rly_core::{
-    ensure_relay_dirs, ensure_supported_git, load_config, now_ms, relay_db_path, DaemonLockInfo,
-    GitCliPlumbing, GitPlumbing, Result, RlyError, SqliteStateStore, StateStore, TeamUpRequest,
+    ensure_relay_dirs, ensure_supported_git, load_config, now_ms, DaemonLockInfo, GitCliPlumbing,
+    GitPlumbing, Result, RlyError, SqliteStateStore, StateStore, TeamUpRequest,
     DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT,
 };
 use rly_gate::ShadowGateEngine;
@@ -49,6 +59,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::state::{DaemonState, RuntimeBackend};
+use crate::stopping::{wait_for, wait_for_task};
 
 pub use lock::{read_live_daemon_lock, reap_stale_lock};
 
@@ -78,6 +89,8 @@ impl DaemonConfig {
 pub struct DaemonHandle {
     lock_info: DaemonLockInfo,
     state: Arc<DaemonState>,
+    /// The store in `state`, as what it is, so that [`Self::shutdown`] can close it.
+    database: Arc<SqliteStateStore>,
     server_task: Option<JoinHandle<()>>,
     listener_task: Option<JoinHandle<()>>,
     watcher_task: Option<JoinHandle<()>>,
@@ -110,47 +123,51 @@ impl DaemonHandle {
         Arc::clone(&self.state)
     }
 
-    /// Gracefully stop all managed agents, shut down the HTTP/WS server, and remove
-    /// `.relay/daemon.json` and the operator file.
-    pub async fn shutdown(mut self) -> Result<()> {
-        self.state.request_shutdown();
+    /// Gracefully stop all managed agents, shut down the HTTP/WS server, close the database, and
+    /// then remove `.relay/daemon.json` and the operator file: who sees them gone can start
+    /// another daemon. Each wait has a limit, and the log names the ones that take long.
+    pub async fn shutdown(self) -> Result<()> {
+        let secs = Duration::from_secs;
+        let state = self.state;
+        state.request_shutdown();
 
         // An agent that is started after `stop_all` would go on running.
         let started = async {
-            while self.state.is_starting_agents().await {
+            while state.is_starting_agents().await {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        let _ = tokio::time::timeout(Duration::from_secs(5), started).await;
-        let stop_res = self.state.runtime.stop_all().await;
+        wait_for("agents that are being started", secs(5), started).await;
+        let stop_res = wait_for("agents to stop", secs(15), state.runtime.stop_all()).await;
 
-        if let Some(handle) = self.server_task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
-        }
-        if let Some(handle) = self.listener_task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        }
-        if let Some(handle) = self.watcher_task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        }
+        wait_for_task("open HTTP requests", secs(5), self.server_task).await;
+        wait_for_task("the agent event listener", secs(2), self.listener_task).await;
+        wait_for_task("the workspace watcher", secs(2), self.watcher_task).await;
         // The verification itself was cancelled. Wait until results that were already in are
         // recorded and routed, also for runs and promotions requested over the API.
-        if let Some(handle) = self.gate_task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.state.gate_run_lock.lock()).await;
-        if let Some(handle) = self.saver_task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        }
-        telemetry::save(&self.state).await;
+        wait_for_task("the gate worker", secs(5), self.gate_task).await;
+        let gate = "the gate run or promote in progress";
+        drop(wait_for(gate, secs(5), state.gate_run_lock.lock()).await);
+        wait_for_task("the telemetry to be saved", secs(2), self.saver_task).await;
+        let save = telemetry::save(&state);
+        wait_for("the last telemetry to be saved", secs(5), save).await;
 
-        let lock_res = lock::remove_lock_file(&self.state.repo_root, Some(self.lock_info.pid));
+        let repo_root = state.repo_root.clone();
+        drop(state);
+        if !stopping::close_store(self.database).await {
+            // The files stay: they name the process that has the database locked. Once it is
+            // dead, the next daemon removes them.
+            return stop_res.unwrap_or(Ok(()));
+        }
+
+        let lock_res = lock::remove_lock_file(&repo_root, Some(self.lock_info.pid));
         let operator_res = match &self.lock_info.operator_lock {
             Some(path) => lock::remove_operator_lock(path),
             None => Ok(()),
         };
+        info!(pid = self.lock_info.pid, "rlyd stopped");
 
-        stop_res?;
+        stop_res.unwrap_or(Ok(()))?;
         let _ = lock_res?;
         operator_res
     }
@@ -194,8 +211,12 @@ pub(crate) async fn start_daemon_with_git(
     let _ = lock::reap_stale_lock(&config.repo_root)?;
 
     ensure_relay_dirs(&config.repo_root)?;
-    let store: Arc<dyn StateStore> =
-        Arc::new(SqliteStateStore::open(&relay_db_path(&config.repo_root))?);
+    let database = {
+        let repo_root = config.repo_root.clone();
+        let opened = tokio::task::spawn_blocking(move || stopping::open_store(&repo_root)).await;
+        Arc::new(opened.map_err(|err| RlyError::Daemon(format!("cannot open the store: {err}")))??)
+    };
+    let store: Arc<dyn StateStore> = database.clone();
     let git: Arc<dyn GitPlumbing> = Arc::new(GitCliPlumbing::new(&config.repo_root)?);
     let relay_cfg = load_config(&config.repo_root)?;
     let gate = Arc::new(ShadowGateEngine::new(
@@ -236,6 +257,10 @@ pub(crate) async fn start_daemon_with_git(
         let _ = lock::remove_operator_lock(&operator_file);
         return Err(err);
     }
+    // A gate run of `rly` without a daemon may be going on, and hid only the file that was there.
+    if let Err(err) = rly_gate::hide_daemon_lock(&config.repo_root) {
+        warn!(error = %err, "the verification command may be able to read .relay/daemon.json");
+    }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = Arc::new(DaemonState::new(
@@ -256,6 +281,9 @@ pub(crate) async fn start_daemon_with_git(
     // What previous daemons left behind, before anything can touch it.
     if let Err(err) = telemetry::restore(&state).await {
         warn!(error = %err, "cannot restore telemetry");
+    }
+    if let Err(err) = state.restore_permission_modes().await {
+        warn!(error = %err, "cannot restore permission modes");
     }
     if let Err(err) = selfheal::restore(&state).await {
         warn!(error = %err, "cannot restore self-heal state");
@@ -278,6 +306,7 @@ pub(crate) async fn start_daemon_with_git(
     let handle = DaemonHandle {
         lock_info,
         state,
+        database,
         server_task: Some(server_task),
         listener_task: Some(listener_task),
         watcher_task,
@@ -322,7 +351,14 @@ pub(crate) async fn start_daemon_with_git(
 /// perform graceful shutdown.
 ///
 /// If the process has no logging yet (`rly daemon serve`), the daemon's log goes to stderr.
+///
+/// The daemon runs on threads of its own. When this returns, the process can end: nothing of the
+/// daemon holds it up.
 pub async fn run_daemon_forever(config: DaemonConfig) -> Result<()> {
+    stopping::on_own_runtime(serve_until_stopped(config)).await
+}
+
+async fn serve_until_stopped(config: DaemonConfig) -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)

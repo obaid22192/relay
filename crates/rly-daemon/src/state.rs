@@ -16,21 +16,25 @@ use rly_core::{
     RuntimeAgentInfo, SelfHealStatus, ShadowGate, SpawnAgentRequest, SpawnConfig, StateNode,
     StateStore, StreamEvent, TeamAgentSpec, TeamBlueprint, TeamControlRequest, TeamControlResponse,
     TeamUpRequest, TeamUpResponse, VerificationState, WorkspaceRecord, WorkspaceStatus,
-    NODES_REF_PREFIX,
+    WorkspaceSyncRequest, WorkspaceSyncResponse, NODES_REF_PREFIX,
 };
-use rly_gate::{ShadowGateEngine, SoftLeaseEngine};
+use rly_gate::{CheckoutRetry, ShadowGateEngine, SoftLeaseEngine, SHADOW_INDEX_ID};
 use rly_runtime::{
     carry_extra_args, confinement_of, is_pid_alive, permission_mode_args, RuntimeManager, Successor,
 };
 use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
 use tracing::warn;
 
+use crate::activity::ActivityLog;
 use crate::approvals::{self, Lead};
 use crate::bus;
-use crate::leases::{lock, LeaseTracker};
-use crate::selfheal::{self, OpenPrompt};
+use crate::leases::{self, lock, LeaseTracker};
+use crate::selfheal::{self, OpenPrompt, RetryDelays};
 use crate::telemetry::{self, SessionWindow, TelemetryMap};
 use crate::tokens::AgentTokens;
+
+/// `daemon_state` namespace: key = agent id, value = the permission mode of its blueprint entry.
+const NS_PERMISSION_MODES: &str = "agent_permission_modes";
 
 /// Deferred action attached to a `PendingApproval` so resolving with `approve = true`
 /// executes the exact pending handoff, compute escalation, worker spawn, or fork.
@@ -317,6 +321,8 @@ pub struct DaemonState {
     pub(crate) tokens: AgentTokens,
     pub soft_leases: Arc<SoftLeaseEngine>,
     pub lease_tracker: LeaseTracker,
+    /// What each agent did last.
+    pub(crate) activity: ActivityLog,
     /// Requests an automatic Shadow Gate run (see `selfheal::spawn_gate_worker`).
     pub gate_trigger: Notify,
     /// Held for a whole gate run including its post-processing.
@@ -324,6 +330,8 @@ pub struct DaemonState {
     gate_activity: std::sync::Mutex<GateActivity>,
     /// Of the last gate run, if it ended in an error.
     gate_error: std::sync::Mutex<Option<GateRunError>>,
+    /// How long the gate worker waits after such a run. Changed by tests only.
+    pub(crate) gate_retry: std::sync::Mutex<RetryDelays>,
     /// Closed-loop self-heal state keyed by workspace id. Change it through `selfheal` only, which
     /// also writes it to the store (same for `open_prompts`).
     pub self_heal: RwLock<BTreeMap<String, SelfHealStatus>>,
@@ -376,6 +384,8 @@ impl DaemonState {
             gate_run_lock: Mutex::new(()),
             gate_activity: std::sync::Mutex::new(GateActivity::default()),
             gate_error: std::sync::Mutex::new(None),
+            gate_retry: std::sync::Mutex::new(RetryDelays::default()),
+            activity: ActivityLog::default(),
             self_heal: RwLock::new(BTreeMap::new()),
             open_prompts: RwLock::new(BTreeMap::new()),
             checkpoint_lock: std::sync::Mutex::new(()),
@@ -494,17 +504,23 @@ impl DaemonState {
             return;
         }
         let queue = self.store.list_ready_queue().unwrap_or_default();
+        let state_ids: Vec<String> = queue.into_iter().map(|node| node.id).collect();
+        let error = err.to_string();
         let failed_at_ms = now_ms();
-        let mut last = lock(&self.gate_error);
-        let next = last.as_ref().and_then(|e| e.next_attempt_at_ms);
-        *last = Some(GateRunError {
-            error: err.to_string(),
-            state_ids: queue.into_iter().map(|node| node.id).collect(),
-            attempts: last.as_ref().map_or(0, |e| e.attempts) + 1,
-            failed_at_ms,
-            // For `rly gate run` between two automatic runs.
-            next_attempt_at_ms: next.filter(|at| *at > failed_at_ms),
-        });
+        {
+            let mut last = lock(&self.gate_error);
+            let next = last.as_ref().and_then(|e| e.next_attempt_at_ms);
+            *last = Some(GateRunError {
+                error: error.clone(),
+                state_ids: state_ids.clone(),
+                attempts: last.as_ref().map_or(0, |e| e.attempts) + 1,
+                failed_at_ms,
+                // For `rly gate run` between two automatic runs.
+                next_attempt_at_ms: next.filter(|at| *at > failed_at_ms),
+            });
+        }
+        // After it is on record, for clients that answer the event with a look at the status.
+        self.broadcast(DaemonEvent::GateRunFailed { error, state_ids });
     }
 
     /// The gate worker runs the gate again after `delay`.
@@ -610,6 +626,7 @@ impl DaemonState {
             .map(blueprint_permission_args)
             .collect::<Result<Vec<_>>>()?;
         for spec in &blueprint.agents {
+            validate_workspace_name(&spec.name)?;
             self.check_case(spec.name.trim()).await?;
         }
         *self.active_team.write().await = Some(blueprint.team.name.clone());
@@ -766,12 +783,50 @@ impl DaemonState {
             operator_dir: self.operator_dir(),
         };
         let dry_run = policy.dry_run;
+        self.save_permission_mode(&agent_id, policy.permission_mode.as_deref());
         self.agent_policies.write().await.insert(agent_id, policy);
 
         let info = self.runtime.spawn_agent(config, dry_run).await?;
         self.register_telemetry_from_info(&info).await;
         selfheal::deliver_missed(self, &info).await;
         Ok((ws, info))
+    }
+
+    /// Keep the permission mode that the blueprint gives `agent_id` for the next daemon, which
+    /// may be asked to switch the agent to another CLI before anything starts it again.
+    fn save_permission_mode(&self, agent_id: &str, mode: Option<&str>) {
+        let saved = match mode {
+            Some(mode) => serde_json::to_string(mode)
+                .map_err(RlyError::from)
+                .and_then(|json| {
+                    self.store
+                        .put_daemon_state(NS_PERMISSION_MODES, agent_id, &json)
+                }),
+            None => self
+                .store
+                .delete_daemon_state(NS_PERMISSION_MODES, Some(agent_id))
+                .map(|_| ()),
+        };
+        // It costs a later switch the mode, which gives fewer permissions, not the start.
+        if let Err(err) = saved {
+            warn!(agent_id, error = %err, "failed to save the permission mode");
+        }
+    }
+
+    /// Take over the permission modes of the agents of previous daemons. Must run before any agent
+    /// starts.
+    pub async fn restore_permission_modes(self: &Arc<Self>) -> Result<()> {
+        let rows = self
+            .blocking(|state| state.store.list_daemon_state(NS_PERMISSION_MODES))
+            .await?;
+        let mut policies = self.agent_policies.write().await;
+        for (agent_id, json) in rows {
+            match serde_json::from_str(&json) {
+                Ok(mode) => policies.entry(agent_id).or_default().permission_mode = Some(mode),
+                Err(err) => warn!(agent_id, error = %err, "unreadable permission mode"),
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_agent(&self, agent_id: &str) -> Result<RuntimeAgentInfo> {
@@ -915,24 +970,33 @@ impl DaemonState {
             .cloned()
             .unwrap_or_default();
 
+        let running = self.runtime.get_agent(agent_id).await;
+        let current = match &running {
+            Some(agent) => Some(agent.compute.clone()),
+            None => {
+                let workspace = self.store.get_workspace(&workspace_id)?;
+                workspace.map(|workspace| workspace.compute)
+            }
+        };
         let target_compute = ComputeProfile {
             cli: req.cli.clone(),
             model: req.model.clone(),
-            effort: req.effort.unwrap_or(EffortLevel::High),
+            // A switch that names none is not about the effort (`KNOWN-LIMITS.md` 6.20).
+            effort: req
+                .effort
+                .or(current.as_ref().map(|compute| compute.effort))
+                .unwrap_or(EffortLevel::High),
         };
-        let running = self.runtime.get_agent(agent_id).await;
-        let from = match &running {
-            Some(agent) => Some(agent.compute.cli.clone()),
-            None => {
-                let workspace = self.store.get_workspace(&workspace_id)?;
-                workspace.map(|workspace| workspace.compute.cli)
-            }
-        };
-        let from = from.as_deref().unwrap_or(&target_compute.cli);
+        let from = current
+            .as_ref()
+            .map_or(target_compute.cli.as_str(), |compute| &compute.cli);
         let extra_args =
             policy.args_on(from, &target_compute.cli, req.permission_mode.as_deref())?;
+        // The program of the running process is one of its CLI.
+        let same_cli = from.eq_ignore_ascii_case(&target_compute.cli);
+        let program = policy.cli_binary_override.filter(|_| same_cli);
         let respawn = Respawn {
-            cli_binary_override: req.cli_binary_override.or(policy.cli_binary_override),
+            cli_binary_override: req.cli_binary_override.or(program),
             extra_args: Some(extra_args.clone()),
             dry_run: policy.dry_run,
         };
@@ -1482,10 +1546,6 @@ impl DaemonState {
         git_tree_sha: String,
         req: CheckpointApiRequest,
     ) -> Result<StateNode> {
-        // The head as it is now: the snapshot may have waited for the one of a handoff, whose
-        // state is recorded by now (`KNOWN-LIMITS.md` 7.5).
-        let now = self.store.get_workspace(&ws.id)?;
-        let parents: Vec<String> = now.and_then(|ws| ws.head_state_id).into_iter().collect();
         let verification = if req.ready_for_gate {
             VerificationState::Queued
         } else {
@@ -1495,7 +1555,9 @@ impl DaemonState {
         let node = StateNode {
             id: state_id,
             git_tree_sha,
-            parents,
+            // The store takes the head as it is then: the snapshot may have waited for the one of
+            // a handoff, whose state is recorded by now (`KNOWN-LIMITS.md` 7.5).
+            parents: Vec::new(),
             workspace_id: ws.id.clone(),
             agent_id: req.agent_id.unwrap_or(ws.agent_id),
             role: ws.role,
@@ -1508,8 +1570,7 @@ impl DaemonState {
             verification,
         };
 
-        self.store.insert_state_node(&node)?;
-        self.store.update_workspace_head(&ws.id, Some(&node.id))?;
+        let node = self.store.append_state_node(&node)?;
         self.broadcast(DaemonEvent::StateNodeCreated { node: node.clone() });
         if node.ready_for_gate && self.config.gate.auto_run {
             self.gate_trigger.notify_one();
@@ -1530,12 +1591,15 @@ impl DaemonState {
             .get_state_node(&req.state_id)?
             .ok_or_else(|| RlyError::StateNodeNotFound(req.state_id.clone()))?;
 
-        self.git.rewind_tree(&ws.id, &ws.path, &node.git_tree_sha)?;
+        // The head has a part in what the files are measured against.
+        leases::while_base_moves(self, &ws.id, || {
+            self.git.rewind_tree(&ws.id, &ws.path, &node.git_tree_sha)?;
+            self.store.update_workspace_head(&ws.id, Some(&node.id))
+        })?;
         // The rewind is done either way: a link that cannot be made is not a reason to say no.
         if let Err(err) = rly_core::relink_dependencies(&self.repo_root, &ws.path, &self.config) {
             warn!(workspace = %ws.name, error = %err, "cannot link dependencies after a rewind");
         }
-        self.store.update_workspace_head(&ws.id, Some(&node.id))?;
         self.broadcast_workspace(&ws.id);
 
         Ok(RewindApiResponse {
@@ -1544,6 +1608,73 @@ impl DaemonState {
             target_state_id: node.id,
             target_tree_sha: node.git_tree_sha,
         })
+    }
+
+    /// `rly ws sync`: bring the commits of a branch into a workspace, also while its agent runs. An
+    /// agent that did not ask for it itself is told on its direct channel, because its files change
+    /// under it.
+    pub async fn sync_workspace(
+        self: &Arc<Self>,
+        caller: &Caller,
+        req: WorkspaceSyncRequest,
+    ) -> Result<WorkspaceSyncResponse> {
+        let agents = self.runtime.list_agents().await;
+        let caller = caller.clone();
+        self.blocking(move |state| {
+            let _serial = state.lock_checkpoints();
+            let synced = leases::while_base_moves(state, &req.workspace, || {
+                rly_gate::sync_workspace(
+                    state.store.as_ref(),
+                    state.git.as_ref(),
+                    &state.config,
+                    &req,
+                )
+            })?;
+            if let Some(state_id) = &synced.state_id {
+                state.announce_sync(&caller, &agents, &synced, state_id);
+            }
+            Ok(synced)
+        })
+        .await
+    }
+
+    /// The sync is done either way: nothing that fails here is a reason to call it failed.
+    fn announce_sync(
+        &self,
+        caller: &Caller,
+        agents: &[RuntimeAgentInfo],
+        synced: &WorkspaceSyncResponse,
+        state_id: &str,
+    ) {
+        match self.store.get_state_node(state_id) {
+            Ok(Some(node)) => self.broadcast(DaemonEvent::StateNodeCreated { node }),
+            Ok(None) => {}
+            Err(err) => warn!(state_id, error = %err, "cannot announce the state of a sync"),
+        }
+        self.broadcast_workspace(&synced.workspace_id);
+        let ws = match self.store.get_workspace(&synced.workspace_id) {
+            Ok(Some(ws)) => ws,
+            Ok(None) => return,
+            Err(err) => {
+                warn!(workspace = %synced.workspace_name, error = %err, "cannot tell of a sync");
+                return;
+            }
+        };
+        if let Err(err) = rly_core::relink_dependencies(&self.repo_root, &ws.path, &self.config) {
+            warn!(workspace = %ws.name, error = %err, "cannot link dependencies after a sync");
+        }
+        self.say_what_was_left_out(&ws, state_id, None);
+
+        let mut working: Vec<&str> = agents
+            .iter()
+            .filter(|agent| agent.workspace_id == ws.id)
+            .map(|agent| agent.agent_id.as_str())
+            .collect();
+        if working.is_empty() {
+            working.push(&ws.agent_id);
+        }
+        working.retain(|agent| caller.agent_id() != Some(*agent));
+        selfheal::say_synced(self, caller, &working, synced, state_id);
     }
 
     /// `fork`, or in an autonomous team an approval for it, if an agent wants the workspace for a CLI
@@ -1670,6 +1801,25 @@ impl DaemonState {
         });
         work.await
             .map_err(|err| RlyError::Daemon(format!("promote task failed: {err}")))?
+    }
+
+    /// `rly sync`: bring the checkout up to what a promote left it behind of. Like a promote, it
+    /// waits for the gate and goes on without its client.
+    pub async fn sync_checkout(self: &Arc<Self>) -> Result<CheckoutRetry> {
+        let state = Arc::clone(self);
+        let work = tokio::spawn(async move {
+            let _serial = state.gate_run_lock.lock().await;
+            if state.is_shutting_down() {
+                return Err(RlyError::Daemon("rlyd is shutting down".to_string()));
+            }
+            state
+                .blocking(|state| {
+                    rly_gate::sync_checkout_again(state.store.as_ref(), state.git.as_ref())
+                })
+                .await
+        });
+        work.await
+            .map_err(|err| RlyError::Daemon(format!("checkout sync task failed: {err}")))?
     }
 
     pub async fn gate_status(&self) -> Result<GateStatus> {
@@ -1834,11 +1984,12 @@ impl DaemonState {
         };
         {
             let mut map = self.telemetry.write().await;
-            // The agent's totals go on, whether this or an earlier daemon started them.
+            // The agent's totals go on, whether this or an earlier daemon started them. Its gate
+            // failures in a row do not: they are those of the process before, and would have this
+            // one replaced after its first turn (`KNOWN-LIMITS.md` 4.6).
             if let Some(previous) = map.get(&info.agent_id) {
                 tel.usage = previous.usage.clone();
                 tel.handoff_count = previous.handoff_count.max(info.handoff_count);
-                tel.consecutive_gate_failures = previous.consecutive_gate_failures;
             }
             telemetry::begin_session(self, &mut tel, info.pid, None);
             map.insert(info.agent_id.clone(), tel.clone());
@@ -1866,6 +2017,7 @@ impl DaemonState {
             handoff_count: 0,
             warn_triggered: false,
             compact_triggered: false,
+            auto_handoff_off: false,
             updated_at_ms: now_ms(),
         }
     }
@@ -2068,6 +2220,16 @@ fn validate_workspace_name(name: &str) -> Result<()> {
     {
         return Err(RlyError::InvalidArgument(format!(
             "workspace name `{name}` contains invalid path characters"
+        )));
+    }
+    // It would share the private Git index of the gate's own workspace (`KNOWN-LIMITS.md` 6.25).
+    // Windows drops dots and spaces at the end of a file name.
+    if name
+        .trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(SHADOW_INDEX_ID)
+    {
+        return Err(RlyError::InvalidArgument(format!(
+            "workspace name `{name}` is taken by the Shadow Gate's own workspace; choose another one"
         )));
     }
     Ok(())

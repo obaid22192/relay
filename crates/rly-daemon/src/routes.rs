@@ -15,13 +15,15 @@ use rly_core::{
     HookPreEditRequest, JsonRpcRequest, JsonRpcResponse, LeaseReleaseRequest, LeaseTouchRequest,
     LeasesQuery, PromoteApiRequest, PromptAgentRequest, ResolveApprovalRequest, RewindApiRequest,
     RlyError, SpawnAgentRequest, StatesQuery, TeamControlRequest, TeamUpRequest,
-    TelemetryIngestRequest, API_CODE_AGENT_TOKEN_REQUIRED, API_CODE_OPERATOR_REQUIRED,
-    API_CODE_OTHER_AGENT, ENV_AGENT_TOKEN, ROUTE_WS, RPC_AGENTS_HANDOFF, RPC_AGENTS_LIST,
-    RPC_ALERTS_LIST, RPC_BUS_MESSAGES, RPC_BUS_SEND, RPC_DASHBOARD, RPC_ERROR_AGENT_TOKEN_REQUIRED,
+    TelemetryIngestRequest, WorkspaceSyncRequest, WorkspaceSyncResponse,
+    API_CODE_AGENT_TOKEN_REQUIRED, API_CODE_OPERATOR_REQUIRED, API_CODE_OTHER_AGENT,
+    ENV_AGENT_TOKEN, ROUTE_WS, RPC_AGENTS_HANDOFF, RPC_AGENTS_LIST, RPC_ALERTS_LIST,
+    RPC_BUS_MESSAGES, RPC_BUS_SEND, RPC_DASHBOARD, RPC_ERROR_AGENT_TOKEN_REQUIRED,
     RPC_ERROR_OPERATOR_REQUIRED, RPC_ERROR_OTHER_AGENT, RPC_GATE_HEAL, RPC_GATE_STATUS,
     RPC_HOOK_PRE_EDIT, RPC_LEASES_LIST, RPC_LEASES_RELEASE, RPC_LEASES_TOUCH, RPC_PROMOTE,
     RPC_STATES_LIST, WS_PROTOCOL,
 };
+use rly_gate::CheckoutRetry;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -363,6 +365,16 @@ pub async fn rewind(
     Ok(Json(resp))
 }
 
+/// `POST /api/v1/workspaces/sync`
+pub async fn sync_workspace(
+    State(state): State<Arc<DaemonState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<WorkspaceSyncRequest>,
+) -> ApiResult<WorkspaceSyncResponse> {
+    auth::check_sync(&state, &caller, &req).await?;
+    Ok(Json(state.sync_workspace(&caller, req).await?))
+}
+
 /// `POST /api/v1/fork`
 pub async fn fork(
     State(state): State<Arc<DaemonState>>,
@@ -395,6 +407,54 @@ pub async fn promote(
 ) -> ApiResult<rly_core::PromoteResult> {
     let result = state.promote(req).await?;
     Ok(Json(result))
+}
+
+/// To be a constant of `rly_core`, beside the others.
+pub const ROUTE_CHECKOUT_SYNC: &str = "/api/v1/checkout/sync";
+
+/// The answer of [`ROUTE_CHECKOUT_SYNC`], as `rly sync --json` prints it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckoutSyncResponse {
+    pub result: CheckoutSyncResult,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutSyncResult {
+    NothingToDo,
+    Synced,
+    /// The branch has other commits since, so what the promote left open does not fit any more.
+    MovedOn,
+}
+
+/// `POST /api/v1/checkout/sync`: `rly sync`, between the promotes and gate runs of this daemon.
+pub async fn sync_checkout(
+    State(state): State<Arc<DaemonState>>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<CheckoutSyncResponse> {
+    auth::check_checkout_sync(&state, &caller).await?;
+    let (result, branch, commit) = match state.sync_checkout().await? {
+        CheckoutRetry::NothingPending => (CheckoutSyncResult::NothingToDo, None, None),
+        CheckoutRetry::Synced { branch, commit } => {
+            (CheckoutSyncResult::Synced, Some(branch), Some(commit))
+        }
+        CheckoutRetry::MovedOn { branch } => (CheckoutSyncResult::MovedOn, Some(branch), None),
+        CheckoutRetry::NotCheckedOut { branch } => {
+            return Err(RlyError::InvalidArgument(format!(
+                "the checkout that a promote left behind is that of `{branch}`, which is not \
+                 checked out now. Nothing was changed. Next: `git switch {branch}`, then `rly \
+                 sync` again"
+            ))
+            .into())
+        }
+    };
+    Ok(Json(CheckoutSyncResponse {
+        result,
+        branch,
+        commit,
+    }))
 }
 
 /// `POST /api/v1/hook/pre-edit`
@@ -493,10 +553,11 @@ type RpcResult = std::result::Result<Value, (i32, String)>;
 
 /// Every method `rpc_dispatch` knows. A method that is not listed is not dispatched, so that none
 /// can be added without a test asking which token it needs.
-pub(crate) const RPC_METHODS: [&str; 21] = [
+pub(crate) const RPC_METHODS: [&str; 22] = [
     "status",
     "checkpoint",
     "rewind",
+    "workspaces.sync",
     "fork",
     "gate.run",
     "agents.compute",
@@ -664,6 +725,17 @@ pub(crate) async fn call_method(
             }
             Err(e) => Err((-32602, format!("invalid params for rewind: {e}"))),
         },
+
+        "workspaces.sync" => {
+            let params: WorkspaceSyncRequest = rpc_params(method, req.params)?;
+            let allowed = auth::check_sync(&state, &caller, &params).await;
+            allowed.map_err(rpc_error)?;
+            state
+                .sync_workspace(&caller, params)
+                .await
+                .and_then(|v| Ok(serde_json::to_value(v)?))
+                .map_err(|e| (-32000, e.to_string()))
+        }
 
         "fork" => match serde_json::from_value::<ForkApiRequest>(req.params) {
             Ok(params) => match auth::check_fork(&state, &caller, &params).await {

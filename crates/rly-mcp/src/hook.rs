@@ -192,17 +192,24 @@ pub fn workspace_from_file_path(file_path: &str) -> Option<String> {
     (!name.is_empty() && !file.is_empty()).then(|| name.to_string())
 }
 
-/// Human-readable text: the daemon's `injected_context`, or an equivalent rendering of the
-/// structured fields when it is empty.
+/// Human-readable text: the daemon's `injected_context`, or a rendering of the structured fields
+/// when it is empty. Of an edit that may happen, the lease warnings are not in that rendering: the
+/// daemon leaves out what it has said before (`KNOWN-LIMITS.md` 4.4), and only the fields still
+/// have it.
 pub fn hook_context_text(resp: &HookPreEditResponse) -> String {
     let injected = resp.injected_context.trim();
     if !injected.is_empty() {
         return injected.to_string();
     }
-    let mut lines: Vec<String> = resp.collisions.iter().map(|c| c.message.clone()).collect();
+    let (mut lines, alerts) = if resp.allow {
+        (Vec::new(), &[][..])
+    } else {
+        let collisions = resp.collisions.iter().map(|c| c.message.clone());
+        (collisions.collect(), resp.alerts.as_slice())
+    };
     for (title, messages) in [
-        ("#ast-alerts:", &resp.alerts),
-        ("#team-decisions:", &resp.team_decisions),
+        ("#ast-alerts:", alerts),
+        ("#team-decisions:", resp.team_decisions.as_slice()),
     ] {
         if !messages.is_empty() {
             lines.push(title.to_string());
@@ -231,12 +238,12 @@ fn collision_reason(resp: &HookPreEditResponse) -> String {
     messages.join("\n")
 }
 
-/// Text pushed into the model's context: exactly what the daemon chose to inject for this edit,
-/// or at least the collisions. Alert history alone (`alerts`) is not worth repeating to the model
-/// on every edit.
+/// Text pushed into the model's context: exactly what the daemon chose to inject for this edit.
+/// An empty text with collisions means that the agent has read those warnings already; only an
+/// edit that is refused must always say why. Alert history (`alerts`) is never repeated here.
 fn model_context(resp: &HookPreEditResponse) -> String {
     match resp.injected_context.trim() {
-        "" => collision_reason(resp),
+        "" if !resp.allow => collision_reason(resp),
         injected => injected.to_string(),
     }
 }
@@ -504,7 +511,38 @@ mod tests {
         };
         assert_eq!(claude_pre_edit_output(&resp), None);
         assert_eq!(agy_pre_edit_output(&resp, &post), None);
-        assert!(hook_context_text(&resp).contains(ALERT));
+        assert_eq!(hook_context_text(&resp), "");
+        let refused = HookPreEditResponse {
+            allow: false,
+            ..resp
+        };
+        assert!(hook_context_text(&refused).contains(ALERT));
+    }
+
+    /// `KNOWN-LIMITS.md` 4.4: the daemon warns of a lease once, and says so by injecting nothing
+    /// the next time. The collision itself is still in its answer.
+    #[test]
+    fn a_warning_the_daemon_does_not_repeat_is_not_made_up_from_the_collisions() {
+        let post = HookStdinPayload {
+            event_name: Some("PostToolUse".to_string()),
+            tool_result: Some("ok".to_string()),
+            ..Default::default()
+        };
+        let silent = |allow: bool| HookPreEditResponse {
+            injected_context: String::new(),
+            ..collision_response(allow)
+        };
+        assert_eq!(claude_pre_edit_output(&silent(true)), None);
+        assert_eq!(agy_pre_edit_output(&silent(true), &post), None);
+        assert_eq!(hook_context_text(&silent(true)), "");
+
+        // A refused edit says why, whatever was said before.
+        let claude = claude_pre_edit_output(&silent(false)).unwrap();
+        let reason = &claude["hookSpecificOutput"]["permissionDecisionReason"];
+        assert!(reason.as_str().unwrap().contains(ALERT));
+        let agy = agy_pre_edit_output(&silent(false), &HookStdinPayload::default()).unwrap();
+        assert!(agy["reason"].as_str().unwrap().contains(ALERT));
+        assert_eq!(hook_context_text(&silent(false)), ALERT);
     }
 
     #[test]

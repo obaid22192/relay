@@ -14,7 +14,7 @@ use rly_core::{
     handoff_required_scope, needs_own_token, required_scope, ws_bearer_from_protocols, AdapterMode,
     AgentRole, ApiErrorBody, BusMessagesQuery, BusSendRequest, Caller, CheckpointApiRequest,
     ForkApiRequest, HookPreEditRequest, RewindApiRequest, RlyError, TeamControlRequest, TokenScope,
-    API_CODE_UNAUTHORIZED,
+    WorkspaceSyncRequest, API_CODE_UNAUTHORIZED,
 };
 use rly_runtime::permission_mode_args;
 
@@ -303,6 +303,30 @@ pub async fn check_fork(
     }
     let what = format!("a fork of `{}`", req.workspace);
     check_workspace(state, caller, &req.workspace, &what).await
+}
+
+/// A sync writes into the workspace, so an agent asks for one of its own only. What it brings in are
+/// the commits of a branch, which every agent can read. A Lead keeps the workspaces of its team up
+/// to date.
+pub async fn check_sync(
+    state: &DaemonState,
+    caller: &Caller,
+    req: &WorkspaceSyncRequest,
+) -> Result<(), ApiError> {
+    if recorded_role(state, caller).await == Some(AgentRole::Lead) {
+        return Ok(());
+    }
+    let what = format!("a sync of `{}`", req.workspace);
+    check_workspace(state, caller, &req.workspace, &what).await
+}
+
+/// The checkout is the user's own, and what is brought into it was promoted already: a Lead may ask
+/// for that, other agents have no business there.
+pub async fn check_checkout_sync(state: &DaemonState, caller: &Caller) -> Result<(), ApiError> {
+    let lead = recorded_role(state, caller).await == Some(AgentRole::Lead);
+    only_operator_if(caller, !lead, || {
+        "a sync of the checkout by anyone but a Lead".to_string()
+    })
 }
 
 /// `req` as `caller` may ask for it, with the full id of the state. A rewind puts the files of that

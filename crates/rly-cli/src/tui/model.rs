@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use rly_core::{
     AgentStatus, AgentTelemetry, ComputeProfile, DaemonEvent, DashboardSnapshot, EffortLevel,
-    PendingApproval, RuntimeAgentInfo, SelfHealPhase, SelfHealStatus, SemanticAlert, StateNode,
-    StreamEvent, TeamBlueprint, WorkspaceRecord,
+    GateRunError, PendingApproval, RuntimeAgentInfo, SelfHealPhase, SelfHealStatus, SemanticAlert,
+    StateNode, StreamEvent, TeamBlueprint, WorkspaceRecord,
 };
 
 use crate::format::restored_agents;
@@ -240,6 +240,27 @@ pub enum Selected<'a> {
     Nothing,
 }
 
+/// From the moment the event stream stands until what the agents did before is filled in from a
+/// snapshot (`KNOWN-LIMITS.md` 9.5). Snapshot and stream overlap, and an event has no id.
+#[derive(Debug, Clone)]
+struct CatchUp {
+    /// When the handshake began. Everything after it is on the stream, except for what happened
+    /// during the handshake.
+    since_ms: u64,
+    arrived: BTreeMap<String, Arrived>,
+    /// From the first snapshot since: agents of which an event in it may still be on its way here.
+    unsettled: Option<BTreeMap<String, Activity>>,
+}
+
+/// What the stream brought of one agent.
+#[derive(Debug, Clone)]
+enum Arrived {
+    /// Only pieces of a text, whose beginning may be missing.
+    Pieces(Vec<String>),
+    /// Something that is shown as it is.
+    Complete,
+}
+
 #[derive(Debug, Clone)]
 pub struct Model {
     pub snapshot: DashboardSnapshot,
@@ -248,6 +269,7 @@ pub struct Model {
     pub activity: BTreeMap<String, Activity>,
     thresholds: BTreeMap<String, (f64, f64)>,
     pub connection: Connection,
+    catch_up: Option<CatchUp>,
     pub focus: Panel,
     selected_agent: Option<String>,
     selected_state: Option<String>,
@@ -273,6 +295,7 @@ impl Model {
             activity: BTreeMap::new(),
             thresholds: BTreeMap::new(),
             connection,
+            catch_up: None,
             focus: Panel::Agents,
             selected_agent: None,
             selected_state: None,
@@ -300,6 +323,10 @@ impl Model {
                 }
             }
         }
+        self.take_recent_activity();
+        for alert in std::mem::take(&mut self.snapshot.recent_alerts) {
+            self.add_alert(alert);
+        }
         for alert in fetched.alerts {
             self.add_alert(alert);
         }
@@ -314,6 +341,86 @@ impl Model {
                 })
                 .collect();
         }
+    }
+
+    /// The event stream stands. It brings what happened after `since_ms`.
+    pub fn connected(&mut self, since_ms: u64) {
+        self.connection = Connection::Live;
+        self.catch_up = Some(CatchUp {
+            since_ms,
+            arrived: BTreeMap::new(),
+            unsettled: None,
+        });
+    }
+
+    /// Show what the agents did that no event told of.
+    fn take_recent_activity(&mut self) {
+        let mut recent: BTreeMap<String, Activity> = BTreeMap::new();
+        for entry in std::mem::take(&mut self.snapshot.recent_activity) {
+            let last = recent.get(&entry.agent_id);
+            if let Some(activity) = next_activity(last, entry.stream, entry.at_ms) {
+                recent.insert(entry.agent_id, activity);
+            }
+        }
+        if self.connection != Connection::Live {
+            for (agent_id, activity) in recent {
+                self.fill_in(agent_id, activity, None, false);
+            }
+            return;
+        }
+        let made_at_ms = self.snapshot.generated_at_ms;
+        let Some(mut catch_up) = self.catch_up.take_if(|c| c.since_ms <= made_at_ms) else {
+            return;
+        };
+        // The second snapshot is only a sign that the events in the first one have arrived.
+        if let Some(unsettled) = catch_up.unsettled {
+            for (agent_id, activity) in unsettled {
+                let arrived = catch_up.arrived.remove(&agent_id);
+                self.fill_in(agent_id, activity, arrived, true);
+            }
+            return;
+        }
+        let since_ms = catch_up.since_ms;
+        let (unsettled, before): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            recent.into_iter().partition(|(_, a)| a.at_ms >= since_ms);
+        for (agent_id, activity) in before {
+            let arrived = catch_up.arrived.remove(&agent_id);
+            self.fill_in(agent_id, activity, arrived, false);
+        }
+        if !unsettled.is_empty() {
+            catch_up.unsettled = Some(unsettled);
+            self.catch_up = Some(catch_up);
+        }
+    }
+
+    /// Show `recent`, from a snapshot, together with what `arrived` on the stream. With `overlap`,
+    /// the first pieces that arrived may be at the end of `recent` too.
+    fn fill_in(
+        &mut self,
+        agent_id: String,
+        recent: Activity,
+        arrived: Option<Arrived>,
+        overlap: bool,
+    ) {
+        let shown = self.activity.get(&agent_id);
+        let activity = match arrived {
+            Some(Arrived::Complete) => return,
+            None if shown.is_some_and(|shown| shown.at_ms >= recent.at_ms) => return,
+            None => recent,
+            Some(Arrived::Pieces(pieces)) => {
+                let before = match (recent.streaming, overlap) {
+                    (false, _) => "",
+                    (true, false) => &recent.text,
+                    (true, true) => without_pieces(&recent.text, &pieces),
+                };
+                Activity {
+                    text: newest_chars(format!("{before}{}", pieces.concat())),
+                    at_ms: shown.map_or(recent.at_ms, |shown| shown.at_ms),
+                    streaming: true,
+                }
+            }
+        };
+        self.activity.insert(agent_id, activity);
     }
 
     /// Apply one event. Returns whether the snapshot has to be fetched again to show its effect.
@@ -361,6 +468,23 @@ impl Model {
             }
             DaemonEvent::GateUpdate { .. } => {
                 self.snapshot.gate_activity = Default::default();
+                true
+            }
+            DaemonEvent::GateRunFailed { error, state_ids } => {
+                self.snapshot.gate_activity = Default::default();
+                let now_ms = self.now_ms;
+                let retries = self.snapshot.self_heal.auto_run;
+                let last = &mut self.snapshot.status.gate.run_error;
+                // The next snapshot has the daemon's own count and the time of its next attempt.
+                *last = Some(GateRunError {
+                    error,
+                    state_ids,
+                    attempts: last
+                        .as_ref()
+                        .map_or(1, |last| last.attempts.saturating_add(1)),
+                    failed_at_ms: now_ms,
+                    next_attempt_at_ms: retries.then_some(now_ms),
+                });
                 true
             }
             DaemonEvent::ApprovalRequired { approval } => {
@@ -430,60 +554,26 @@ impl Model {
     }
 
     fn record_activity(&mut self, agent_id: String, stream: StreamEvent) {
-        let mut streaming = false;
-        let text = match stream {
-            StreamEvent::AssistantText { text, is_delta } => {
-                streaming = is_delta;
-                match self.activity.get(&agent_id) {
-                    Some(last) if is_delta && last.streaming => format!("{}{text}", last.text),
-                    _ => text,
-                }
-            }
-            StreamEvent::ToolUse {
-                tool_name, input, ..
-            } => {
-                let target = ["file_path", "path", "command", "pattern", "TargetFile"]
-                    .iter()
-                    .find_map(|key| input.get(key)?.as_str());
-                match target {
-                    Some(target) => format!("tool {tool_name}: {target}"),
-                    None => format!("tool {tool_name}"),
-                }
-            }
-            StreamEvent::ToolResult {
-                content,
-                is_error: true,
-                ..
-            } => format!("tool failed: {content}"),
-            StreamEvent::TurnComplete {
-                result_text,
-                is_error,
-                ..
-            } => {
-                let outcome = if is_error { "turn failed" } else { "turn done" };
-                match result_text {
-                    Some(text) => format!("{outcome}: {text}"),
-                    None => outcome.to_string(),
-                }
-            }
-            StreamEvent::SessionInit { .. } => "session started".to_string(),
-            StreamEvent::Error { message, .. } => format!("error: {message}"),
-            StreamEvent::Exited { exit_code } => match exit_code {
-                Some(code) => format!("exited with code {code}"),
-                None => "exited".to_string(),
-            },
-            StreamEvent::ToolResult { .. } | StreamEvent::Usage { .. } => return,
+        let piece = match &stream {
+            StreamEvent::AssistantText {
+                text,
+                is_delta: true,
+            } => Some(text.clone()),
+            _ => None,
         };
-        // Of a long message the newest part says what the agent is doing now.
-        let surplus = text.chars().count().saturating_sub(ACTIVITY_CHARS);
-        self.activity.insert(
-            agent_id,
-            Activity {
-                text: text.chars().skip(surplus).collect(),
-                at_ms: self.now_ms,
-                streaming,
-            },
-        );
+        let last = self.activity.get(&agent_id);
+        let Some(activity) = next_activity(last, stream, self.now_ms) else {
+            return;
+        };
+        if let Some(catch_up) = &mut self.catch_up {
+            let arrived = catch_up.arrived.entry(agent_id.clone());
+            let arrived = arrived.or_insert_with(|| Arrived::Pieces(Vec::new()));
+            match (arrived, piece) {
+                (Arrived::Pieces(pieces), Some(piece)) => pieces.push(piece),
+                (arrived, _) => *arrived = Arrived::Complete,
+            }
+        }
+        self.activity.insert(agent_id, activity);
     }
 
     // --- Lookups ---------------------------------------------------------------------------
@@ -653,6 +743,78 @@ impl Model {
     }
 }
 
+/// What is shown of an agent after `stream`; `None` when that changes nothing.
+fn next_activity(last: Option<&Activity>, stream: StreamEvent, at_ms: u64) -> Option<Activity> {
+    let mut streaming = false;
+    let text = match stream {
+        StreamEvent::AssistantText { text, is_delta } => {
+            streaming = is_delta;
+            match last {
+                Some(last) if is_delta && last.streaming => format!("{}{text}", last.text),
+                _ => text,
+            }
+        }
+        StreamEvent::ToolUse {
+            tool_name, input, ..
+        } => {
+            let target = ["file_path", "path", "command", "pattern", "TargetFile"]
+                .iter()
+                .find_map(|key| input.get(key)?.as_str());
+            match target {
+                Some(target) => format!("tool {tool_name}: {target}"),
+                None => format!("tool {tool_name}"),
+            }
+        }
+        StreamEvent::ToolResult {
+            content,
+            is_error: true,
+            ..
+        } => format!("tool failed: {content}"),
+        StreamEvent::TurnComplete {
+            result_text,
+            is_error,
+            ..
+        } => {
+            let outcome = if is_error { "turn failed" } else { "turn done" };
+            match result_text {
+                Some(text) => format!("{outcome}: {text}"),
+                None => outcome.to_string(),
+            }
+        }
+        StreamEvent::SessionInit { .. } => "session started".to_string(),
+        StreamEvent::Error { message, .. } => format!("error: {message}"),
+        StreamEvent::Exited { exit_code } => match exit_code {
+            Some(code) => format!("exited with code {code}"),
+            None => "exited".to_string(),
+        },
+        StreamEvent::ToolResult { .. } | StreamEvent::Usage { .. } => return None,
+    };
+    Some(Activity {
+        text: newest_chars(text),
+        at_ms,
+        streaming,
+    })
+}
+
+/// Of a long message the newest part says what the agent is doing now.
+fn newest_chars(text: String) -> String {
+    let surplus = text.chars().count().saturating_sub(ACTIVITY_CHARS);
+    text.chars().skip(surplus).collect()
+}
+
+/// `text` without as many of the first `pieces` as it ends with.
+fn without_pieces<'a>(text: &'a str, pieces: &[String]) -> &'a str {
+    let is_cut = text.chars().count() >= ACTIVITY_CHARS;
+    (1..=pieces.len())
+        .rev()
+        .find_map(|count| {
+            let end = pieces[..count].concat();
+            let all_of_it = is_cut && end.ends_with(text);
+            text.strip_suffix(&end).or(all_of_it.then_some(""))
+        })
+        .unwrap_or(text)
+}
+
 fn position<'a>(mut ids: impl Iterator<Item = &'a String>, wanted: Option<&String>) -> usize {
     wanted
         .and_then(|wanted| ids.position(|id| id == wanted))
@@ -662,7 +824,9 @@ fn position<'a>(mut ids: impl Iterator<Item = &'a String>, wanted: Option<&Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::fixture::{alert, busy_model, empty_snapshot, fetched, node, NOW_MS};
+    use crate::tui::fixture::{
+        alert, busy_model, busy_snapshot, empty_snapshot, fetched, node, NOW_MS,
+    };
     use rly_core::{AgentStatus, ContextPolicy, GateRunOutcome, PromoteResult, VerificationState};
     use serde_json::json;
 
@@ -701,6 +865,168 @@ mod tests {
             model.activity["worker-a"].text.chars().count(),
             ACTIVITY_CHARS
         );
+    }
+
+    fn recent(agent_id: &str, at_ms: u64, stream: StreamEvent) -> rly_core::AgentActivity {
+        rly_core::AgentActivity {
+            agent_id: agent_id.to_string(),
+            at_ms,
+            stream,
+        }
+    }
+
+    fn delta(text: &str) -> StreamEvent {
+        StreamEvent::AssistantText {
+            text: text.to_string(),
+            is_delta: true,
+        }
+    }
+
+    /// `KNOWN-LIMITS.md` 9.5.
+    #[test]
+    fn a_dashboard_that_is_opened_late_shows_what_happened_before() {
+        let mut snapshot = busy_snapshot();
+        snapshot.recent_alerts = vec![alert("a"), alert("b")];
+        snapshot.recent_activity = vec![
+            recent("worker-a", NOW_MS - 9_000, delta("Reading ")),
+            recent("worker-b", NOW_MS - 8_000, delta("Testing")),
+            recent("worker-a", NOW_MS - 7_000, delta("the code")),
+        ];
+        let mut first = fetched(snapshot.clone());
+        // The list of alerts has one of them too.
+        first.alerts = vec![alert("b"), alert("c")];
+        for connection in [Connection::OneShot, Connection::Connecting] {
+            let mut model = Model::new(first.clone(), connection, NOW_MS);
+            for _ in 0..2 {
+                let shown = &model.activity["worker-a"];
+                assert_eq!(shown.text, "Reading the code");
+                assert_eq!(shown.at_ms, NOW_MS - 7_000, "its age is the event's");
+                assert_eq!(model.activity["worker-b"].text, "Testing");
+                let ids: Vec<_> = model.alerts.iter().map(|a| a.id.as_str()).collect();
+                assert_eq!(ids, ["a", "b", "c"]);
+                model.apply_fetched(fetched(snapshot.clone()));
+            }
+        }
+    }
+
+    /// A model that showed `shown` of worker-a, lost the stream, and has it again since
+    /// `SINCE`; then the events of `arrived` came.
+    fn reconnected(shown: &str, arrived: &[StreamEvent]) -> Model {
+        let mut model = busy_model();
+        model.activity.clear();
+        model.apply_event(stream("worker-a", delta(shown)));
+        model.connection = Connection::Live.lost();
+        model.connected(SINCE);
+        model.now_ms = SINCE + 50;
+        for event in arrived {
+            model.apply_event(stream("worker-a", event.clone()));
+        }
+        model
+    }
+
+    const SINCE: u64 = NOW_MS + 1_000;
+
+    fn take(model: &mut Model, made_at_ms: u64, recent: &[rly_core::AgentActivity]) {
+        let mut snapshot = model.snapshot.clone();
+        snapshot.generated_at_ms = made_at_ms;
+        snapshot.recent_activity = recent.to_vec();
+        model.apply_fetched(fetched(snapshot));
+    }
+
+    fn whole(text: &str) -> StreamEvent {
+        StreamEvent::AssistantText {
+            text: text.to_string(),
+            is_delta: false,
+        }
+    }
+
+    /// The daemon keeps the pieces of a text as one, with the time of the last.
+    #[test]
+    fn what_a_reconnect_missed_is_filled_in_without_doubling_what_arrived() {
+        let (before, after) = (SINCE - 10, SINCE + 10);
+        let long = "0123456789".repeat(40);
+        let long_end = format!("{}!", &long[long.len() - (ACTIVITY_CHARS - 1)..]);
+        // Shown before, arrived before the snapshot, in the snapshot, arrived after it, result.
+        type Events<'a> = &'a [StreamEvent];
+        type Case<'a> = (&'a str, Events<'a>, (u64, StreamEvent), Events<'a>, &'a str);
+        let cases: [Case; 11] = [
+            ("one ", &[], (before, delta("one two ")), &[], "one two "),
+            ("one ", &[], (before, whole("done")), &[delta("new")], "new"),
+            // Missed, and then pieces arrived.
+            (
+                "one ",
+                &[delta("3 ")],
+                (before, delta("one 2 ")),
+                &[delta("4")],
+                "one 2 3 4",
+            ),
+            // One text across the reconnect: the snapshot has the first piece that arrived too.
+            (
+                "one ",
+                &[delta("3 ")],
+                (after, delta("one 2 3 ")),
+                &[delta("4")],
+                "one 2 3 4",
+            ),
+            // The snapshot has one that is still on its way.
+            (
+                "one ",
+                &[delta("3 ")],
+                (after, delta("one 2 3 4")),
+                &[delta("4")],
+                "one 2 3 4",
+            ),
+            (
+                "one ",
+                &[],
+                (after, delta("one 2 3")),
+                &[delta("3")],
+                "one 2 3",
+            ),
+            // Happened during the handshake: no event will come.
+            ("one ", &[], (after, delta("one 2")), &[], "one 2"),
+            (
+                "one ",
+                &[],
+                (after, delta("one 2 ")),
+                &[delta("3")],
+                "one 2 3",
+            ),
+            ("one ", &[], (after, whole("done")), &[], "done"),
+            // What arrived is complete as it is.
+            (
+                "one ",
+                &[whole("done")],
+                (before, delta("one 2 ")),
+                &[delta("new")],
+                "new",
+            ),
+            // Longer than what is kept.
+            (
+                "",
+                &[delta(&long)],
+                (after, delta(&long)),
+                &[delta("!")],
+                &long_end,
+            ),
+        ];
+        for (index, (shown, early, (at_ms, in_snapshot), late, expected)) in
+            cases.into_iter().enumerate()
+        {
+            let mut model = reconnected(shown, early);
+            let recent = [recent("worker-a", at_ms, in_snapshot)];
+            // One that was on its way before the connection stood says nothing about the gap.
+            take(&mut model, SINCE - 1, &[]);
+            take(&mut model, SINCE + 60, &recent);
+            for event in late {
+                model.apply_event(stream("worker-a", event.clone()));
+            }
+            for made_at_ms in [SINCE + 300, SINCE + 5_000] {
+                take(&mut model, made_at_ms, &recent);
+                assert_eq!(model.activity["worker-a"].text, expected, "case {index}");
+            }
+            assert!(model.catch_up.is_none(), "case {index}");
+        }
     }
 
     #[test]
@@ -748,6 +1074,37 @@ mod tests {
             },
         }));
         assert!(!model.snapshot.gate_activity.running);
+    }
+
+    /// `KNOWN-LIMITS.md` 9.6.
+    #[test]
+    fn a_gate_run_that_ends_in_an_error_shows_it_before_the_next_snapshot() {
+        let mut model = busy_model();
+        let failed = |error: &str| DaemonEvent::GateRunFailed {
+            error: error.to_string(),
+            state_ids: vec!["01JSTATEAAA3".to_string()],
+        };
+        assert!(model.snapshot.gate_activity.running);
+        assert!(
+            model.apply_event(failed("shadow lock timed out")),
+            "a refetch"
+        );
+        assert!(!model.snapshot.gate_activity.running);
+        let shown = model.snapshot.status.gate.run_error.clone().unwrap();
+        assert_eq!(shown.error, "shadow lock timed out");
+        assert_eq!(shown.state_ids, ["01JSTATEAAA3"]);
+        assert_eq!((shown.attempts, shown.failed_at_ms), (1, NOW_MS));
+        assert!(shown.next_attempt_at_ms.is_some(), "`auto_run` tries again");
+
+        model.snapshot.self_heal.auto_run = false;
+        model.apply_event(failed("again"));
+        let shown = model.snapshot.status.gate.run_error.clone().unwrap();
+        assert_eq!((shown.error.as_str(), shown.attempts), ("again", 2));
+        assert_eq!(shown.next_attempt_at_ms, None);
+
+        // The snapshot has the last word.
+        model.apply_fetched(fetched(empty_snapshot()));
+        assert_eq!(model.snapshot.status.gate.run_error, None);
     }
 
     #[test]

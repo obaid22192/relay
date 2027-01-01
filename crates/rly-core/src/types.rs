@@ -138,6 +138,50 @@ pub struct ConflictDetail {
     pub conflict_markers: Option<String>,
 }
 
+/// One path that differs between two trees ([`GitPlumbing::changed_entries`]). A side that
+/// does not have the path has mode `000000` and an id of zeros.
+///
+/// [`GitPlumbing::changed_entries`]: crate::traits::GitPlumbing::changed_entries
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedEntry {
+    pub path: String,
+    /// Git's mode as six octal digits: `100644`, `100755`, `120000` (a link), `160000` (a
+    /// submodule), `000000` (not there).
+    pub old_mode: String,
+    pub new_mode: String,
+    pub old_id: String,
+    pub new_id: String,
+}
+
+impl ChangedEntry {
+    /// The link mode of Git.
+    pub const LINK_MODE: &'static str = "120000";
+
+    pub fn is_link_on_either_side(&self) -> bool {
+        self.old_mode == Self::LINK_MODE || self.new_mode == Self::LINK_MODE
+    }
+
+    /// Same content, other mode.
+    pub fn is_mode_change_only(&self) -> bool {
+        self.old_id == self.new_id && self.old_mode != self.new_mode
+    }
+}
+
+/// The last re-verification for one promote target (`GateStatus::reverifications`): the states
+/// of a refused promote, verified again on top of what the target has now. Its verdict is not
+/// the stored verification of any state, so it is shown on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReverificationNote {
+    /// The branch the promote was for.
+    pub target_branch: String,
+    /// The states that were verified again, oldest first.
+    pub state_ids: Vec<String>,
+    pub passed: bool,
+    /// One line: the command's result, or why it did not run.
+    pub summary: String,
+    pub finished_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationReport {
     pub command: String,
@@ -638,6 +682,11 @@ pub struct RelayConfig {
 pub struct AgentsConfig {
     #[serde(default)]
     pub agy: AgyConfig,
+    /// `guard = [".cursor", "plugins.json"]`: more file or folder names that an agent must not
+    /// plant in a subfolder of its workspace, besides the agent-configuration names Relay
+    /// knows (`KNOWN-LIMITS.md` 6.4). One path component each, compared without case.
+    #[serde(default)]
+    pub guard: Vec<String>,
 }
 
 /// `[agents.agy]` — how Relay confines headless `agy` agents (`KNOWN-LIMITS.md` 6.3).
@@ -819,6 +868,9 @@ pub struct GateStatus {
     /// rewritten, or the work conflicts with the checked-out branch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadow_base_notes: Vec<String>,
+    /// The last re-verification per promote target, by branch name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverifications: Vec<ReverificationNote>,
 }
 
 /// A gate run that ended in an error instead of verdicts. It says nothing about the states' code.

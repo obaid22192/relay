@@ -131,6 +131,18 @@ pub fn load_config(repo_root: &Path) -> Result<RelayConfig> {
     Ok(config)
 }
 
+/// The comment at the top of a new `relay.toml`: what the settings below do not say themselves.
+const CONFIG_FILE_NOTES: &str = "\
+# Relay configuration (relay.toml)
+#
+# [verification] command: the Shadow Gate runs it in a shell and waits for that shell. Whatever
+# the command leaves running is stopped when the shell exits, so a command that needs
+# background work must wait for it itself.
+#
+# [verification] timeout_secs: after the timeout Relay stops the command's processes and reads
+# the rest of its output, so a run can take a few seconds longer than this.
+";
+
 pub fn write_default_config(repo_root: &Path, config: &RelayConfig) -> Result<PathBuf> {
     let config_path = repo_root.join(RELAY_CONFIG_FILE);
     let fs_path = to_fs_path(&config_path);
@@ -145,7 +157,7 @@ pub fn write_default_config(repo_root: &Path, config: &RelayConfig) -> Result<Pa
     }
 
     let rendered = toml::to_string_pretty(config)?;
-    let body = format!("# Relay configuration (relay.toml)\n\n{rendered}");
+    let body = format!("{CONFIG_FILE_NOTES}\n{rendered}");
     fs::write(&fs_path, body)?;
     Ok(config_path)
 }
@@ -463,6 +475,14 @@ mod tests {
         let written_path = write_default_config(repo, &custom).unwrap();
         assert_eq!(written_path, repo.join(RELAY_CONFIG_FILE));
         assert_eq!(load_config(repo).unwrap(), custom);
+
+        // The two things the settings do not say themselves (`KNOWN-LIMITS.md` 3.2, 3.3).
+        let written = fs::read_to_string(to_fs_path(&written_path)).unwrap();
+        assert!(
+            written.contains("stopped when the shell exits"),
+            "{written}"
+        );
+        assert!(written.contains("a few seconds longer"), "{written}");
 
         // Calling write_default_config again must NOT overwrite existing relay.toml.
         write_default_config(repo, &RelayConfig::default()).unwrap();

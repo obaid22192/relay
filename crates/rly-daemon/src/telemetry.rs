@@ -7,11 +7,11 @@
 //! A context handoff only helps an agent whose fresh session is well below its threshold. Of any
 //! other, each new process would be handed off as soon as it has read its brief, and so on without
 //! end. The daemon finds that out from the first such process, says so once, and leaves the agent
-//! alone (see [`context_handoff_helps`]).
+//! alone (see [`context_handoff_helps`]), which `AgentTelemetry::auto_handoff_off` shows.
 //!
-//! An agent's telemetry is saved to the store, so that its bill, handoff count and gate-failure
-//! count go on after a restart of `rlyd`. Its context gauge does not: the process it measured is
-//! gone, so the gauge reads zero until the agent's next process reports one.
+//! An agent's telemetry is saved to the store, so that its bill and handoff count go on after a
+//! restart of `rlyd`. Its context gauge does not: the process it measured is gone, so the gauge
+//! reads zero until the agent's next process reports one.
 
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
@@ -165,7 +165,7 @@ pub async fn restore(state: &Arc<DaemonState>) -> Result<()> {
         tel.status = AgentStatus::Stopped;
         tel.pid = None;
         tel.session_id = None;
-        let window = new_session(&mut tel, None, false);
+        let window = new_session(&mut tel, None);
         lock(&state.session_windows).insert(agent_id.clone(), window);
         refresh_utilization(state, &mut tel);
         agents.insert(agent_id, tel);
@@ -193,8 +193,6 @@ pub struct SessionWindow {
     pub first_context: u64,
     /// Whether the process was started by a context handoff.
     pub after_context_handoff: bool,
-    /// The agent is not handed off for its context any more. Outlives the process.
-    pub context_handoffs_off: bool,
 }
 
 impl SessionWindow {
@@ -237,7 +235,7 @@ fn note_session(
     let mut windows = lock(&state.session_windows);
     let window = windows.entry(tel.agent_id.clone()).or_default();
     if pid.is_some() && window.pid != pid {
-        *window = new_session(tel, pid, window.context_handoffs_off);
+        *window = new_session(tel, pid);
     }
     update(window);
 }
@@ -250,37 +248,32 @@ pub(crate) fn begin_session(
     pid: Option<u32>,
     handoff: Option<HandoffTrigger>,
 ) {
-    use HandoffTrigger::{AgentRequested, ConsecutiveGateFailures, ContextThreshold};
+    use HandoffTrigger::{ComputeEscalation, ContextThreshold};
     {
         let mut windows = lock(&state.session_windows);
         let window = windows.entry(tel.agent_id.clone()).or_default();
         if window.registered || pid.is_none() || window.pid != pid {
-            *window = new_session(tel, pid, window.context_handoffs_off);
+            *window = new_session(tel, pid);
         }
         window.registered = true;
         window.after_context_handoff = handoff == Some(ContextThreshold);
-        // Started or handed off by a person, or on another compute, the agent gets a new chance.
-        window.context_handoffs_off &= matches!(
-            handoff,
-            Some(ContextThreshold | ConsecutiveGateFailures | AgentRequested)
-        );
+    }
+    // Started again, or on another compute, the agent gets a new chance. After any other handoff,
+    // also one that a person asked for, its session is as full as the one before.
+    if matches!(handoff, None | Some(ComputeEscalation)) {
+        tel.auto_handoff_off = false;
     }
     refresh_utilization(state, tel);
 }
 
 /// Nothing is in the context of a new process, but the agent's bill goes on.
-fn new_session(
-    tel: &mut AgentTelemetry,
-    pid: Option<u32>,
-    context_handoffs_off: bool,
-) -> SessionWindow {
+fn new_session(tel: &mut AgentTelemetry, pid: Option<u32>) -> SessionWindow {
     tel.usage.context_used = 0;
     tel.warn_triggered = false;
     tel.compact_triggered = false;
     SessionWindow {
         pid,
         billed_before: tel.usage.billed_tokens(),
-        context_handoffs_off,
         ..SessionWindow::default()
     }
 }
@@ -456,6 +449,8 @@ async fn is_from_replaced_process(state: &DaemonState, observed: &Observed) -> b
 }
 
 async fn handle_stream_event(state: &Arc<DaemonState>, observed: Observed) {
+    // First, so that whoever asks for a snapshot after the event finds it there.
+    state.activity.record(&observed.agent_id, &observed.event);
     state.broadcast(DaemonEvent::AgentStream {
         agent_id: observed.agent_id.clone(),
         stream: observed.event.clone(),
@@ -706,24 +701,31 @@ async fn context_handoff_helps(
     tel: &AgentTelemetry,
     policy: &ContextPolicy,
 ) -> bool {
+    if tel.auto_handoff_off {
+        return false;
+    }
     let agent_id = tel.agent_id.as_str();
     let window = tel.usage.context_window;
     let threshold = f64::from(policy.compact_at) * window as f64;
-    let fresh = {
-        let mut sessions = lock(&state.session_windows);
-        let Some(session) = sessions.get_mut(agent_id) else {
-            return true;
+    let session = session_window(state, agent_id);
+    let fresh = session.first_context;
+    if !session.after_context_handoff || (fresh as f64) < threshold * FRESH_SESSION_SHARE {
+        return true;
+    }
+    {
+        let mut tel_map = state.telemetry.write().await;
+        let Some(tel) = tel_map.get_mut(agent_id) else {
+            return false;
         };
-        if session.context_handoffs_off {
+        // Found out, and said, by another evaluation in the meantime.
+        if std::mem::replace(&mut tel.auto_handoff_off, true) {
             return false;
         }
-        let has_room = (session.first_context as f64) < threshold * FRESH_SESSION_SHARE;
-        if !session.after_context_handoff || has_room {
-            return true;
-        }
-        session.context_handoffs_off = true;
-        session.first_context
-    };
+        tel.updated_at_ms = now_ms();
+        state.broadcast(DaemonEvent::TelemetryUpdate {
+            telemetry: tel.clone(),
+        });
+    }
 
     let (name, compact_at) = (one_line(agent_id), policy.compact_at * 100.0);
     warn!(
@@ -734,8 +736,8 @@ async fn context_handoff_helps(
         "Automatic context handoffs of `{name}` are off. They do not help: its threshold is \
          {threshold:.0} tokens (compact_at {compact_at:.1}% of {window}), and the session that the \
          last one started already began with {fresh}. Raise `compact_at`, or start the agent with \
-         less in its context. They are on again when the agent is started again, or handed off by \
-         a person (`rly handoff {name}`)."
+         less in its context. They are on again when the agent is started again, or switched to \
+         another CLI or model (`rly compute {name}`). `rly handoff {name}` still hands it off."
     );
     post(state, CHANNEL_HANDOFFS, notice.clone());
     if let Some(lead) = selfheal::lead_agent(state).await {
@@ -788,7 +790,10 @@ async fn evaluate_policy_and_act(
                 policy.compact_at * 100.0
             ),
         )
-    } else if tel.consecutive_gate_failures >= CONSECUTIVE_GATE_FAILURE_THRESHOLD {
+    } else if tel.consecutive_gate_failures >= CONSECUTIVE_GATE_FAILURE_THRESHOLD
+        // Then the Lead decides, and has been asked to. A full context is another matter.
+        && !selfheal::is_exhausted(state, &tel.workspace_id).await
+    {
         (
             HandoffTrigger::ConsecutiveGateFailures,
             format!(

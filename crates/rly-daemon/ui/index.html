@@ -205,8 +205,7 @@ pre {
     </section>
     <section class="panel" aria-labelledby="alerts-title">
       <h2 id="alerts-title">Soft-lease alerts</h2>
-      <p id="alerts-empty" class="muted">None since this page was opened. <code>rly alerts</code> lists earlier
-        ones.</p>
+      <p id="alerts-empty" class="muted">None yet.</p>
       <ul id="alerts" class="rows"></ul>
     </section>
   </div>
@@ -234,7 +233,7 @@ const REFRESH_EVERY_MS = 5000;   // Even without an event, in case one was misse
 const REFRESH_GAP_MS = 500;      // Between two fetches, however many events arrive.
 const FETCH_TIMEOUT_MS = 15000;
 const REJECTED_SHOWN = 10;
-const ALERTS_KEPT = 20;
+const ALERTS_KEPT = 50;
 const ACTIVITY_CHARS = 300;
 const WS_PROTOCOL = "rly.v1";    // The one rlyd selects.
 const WS_BEARER_PREFIX = "rly.bearer.";
@@ -257,7 +256,7 @@ let selectedNode = null;         // Last known version, in case it leaves the sn
 let opener = null;               // Gets the focus back when the detail closes.
 let fullState = null;            // The one state that was fetched with its full report.
 let reportProblem = null;
-const activity = new Map();      // Agent id -> { text, at, streaming }
+const activity = new Map();      // Agent id -> { text, at, streaming, live }
 let alerts = [];                 // Newest first.
 
 // --- Token ---------------------------------------------------------------------------------
@@ -358,6 +357,7 @@ async function refresh() {
       fetchedAt = Date.now();
       clockOffset = result.generated_at_ms - fetchedAt;
       problem = null;
+      takeRecent(result);
     } else if (error.status === 401) {
       askForToken("rlyd did not accept the token. It may have been restarted since the token was made.");
       return;
@@ -403,6 +403,7 @@ function openSocket() {
     failures = 0;
     connection = "live";
     shuttingDown = false;
+    for (const last of activity.values()) last.live = false;
     render();
     // Whatever happened before the connection stood is only in the snapshot.
     requestRefresh();
@@ -441,11 +442,11 @@ function onEvent(data) {
   }
   switch (event.event) {
     case "agent_stream":
-      recordActivity(event.agent_id, event.stream);
+      recordActivity(event.agent_id, event.stream, now(), true);
       renderSoon();
       break;
     case "semantic_alert":
-      alerts = [event.alert, ...alerts.filter((a) => a.id !== event.alert.id)].slice(0, ALERTS_KEPT);
+      addAlerts([event.alert]);
       renderSoon();
       break;
     case "bus_message":
@@ -459,7 +460,26 @@ function onEvent(data) {
   }
 }
 
-function recordActivity(agentId, stream) {
+function addAlerts(more) {
+  const byId = new Map([...alerts, ...more].map((a) => [a.id, a]));
+  alerts = [...byId.values()]
+    .sort((a, b) => b.timestamp_ms - a.timestamp_ms || (a.id < b.id ? 1 : -1))
+    .slice(0, ALERTS_KEPT);
+}
+
+/** What happened before the connection stood. What an agent has done since is newer. */
+function takeRecent({ recent_alerts, recent_activity }) {
+  addAlerts(recent_alerts);
+  const missed = recent_activity.filter((a) => !activity.get(a.agent_id)?.live);
+  for (const { agent_id } of missed) {
+    const last = activity.get(agent_id);
+    if (last) last.streaming = false;   // Its text is in the snapshot again.
+  }
+  for (const a of missed) recordActivity(a.agent_id, a.stream, a.at_ms, false);
+}
+
+/** `live`: it came as an event over the connection that stands now, not in a snapshot. */
+function recordActivity(agentId, stream, at, live) {
   const last = activity.get(agentId);
   let text;
   let streaming = false;
@@ -487,7 +507,7 @@ function recordActivity(agentId, stream) {
     case "exited": text = stream.exit_code === null ? "exited" : "exited with code " + stream.exit_code; break;
     default: return;
   }
-  activity.set(agentId, { text: text.slice(-ACTIVITY_CHARS), at: now(), streaming });
+  activity.set(agentId, { text: text.slice(-ACTIVITY_CHARS), at, streaming, live });
 }
 
 // --- DOM helpers ---------------------------------------------------------------------------

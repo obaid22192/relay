@@ -513,6 +513,62 @@ pub fn workspace_name_key(name: &str) -> String {
     name.trim_end_matches(['.', ' ']).to_lowercase()
 }
 
+fn insert_state_node_with(conn: &Connection, node: &StateNode) -> Result<()> {
+    let parents_json = serde_json::to_string(&node.parents)?;
+    let compute_json = serde_json::to_string(&node.compute)?;
+    let touched_symbols_json = serde_json::to_string(&node.touched_symbols)?;
+    let verification_status = verification_status_key(&node.verification);
+    let verification_json = serde_json::to_string(&node.verification)?;
+
+    conn.execute(
+        "INSERT INTO state_nodes ( \
+            id, git_tree_sha, parents_json, workspace_id, agent_id, role, compute_json, \
+            timestamp_ms, intent, handoff_id, ready_for_gate, touched_symbols_json, \
+            verification_status, verification_json \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            node.id,
+            node.git_tree_sha,
+            parents_json,
+            node.workspace_id,
+            node.agent_id,
+            node.role.to_string(),
+            compute_json,
+            node.timestamp_ms as i64,
+            node.intent,
+            node.handoff_id,
+            i64::from(node.ready_for_gate),
+            touched_symbols_json,
+            verification_status,
+            verification_json,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Store key of [`reverifications`]: a JSON list of [`ReverificationNote`].
+pub const REVERIFICATIONS_META_KEY: &str = "reverifications";
+
+/// The last re-verification per promote target (`GateStatus::reverifications`). Empty if there
+/// is none, or nothing readable.
+pub fn reverifications(store: &dyn StateStore) -> Vec<crate::types::ReverificationNote> {
+    let raw = store.get_meta(REVERIFICATIONS_META_KEY).ok().flatten();
+    raw.and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Keep `note` as the last re-verification for its target branch, in place of an earlier one.
+pub fn record_reverification(
+    store: &dyn StateStore,
+    note: crate::types::ReverificationNote,
+) -> Result<()> {
+    let mut notes = reverifications(store);
+    notes.retain(|kept| kept.target_branch != note.target_branch);
+    notes.push(note);
+    notes.sort_by(|a, b| a.target_branch.cmp(&b.target_branch));
+    store.set_meta(REVERIFICATIONS_META_KEY, &serde_json::to_string(&notes)?)
+}
+
 /// Store key of [`shadow_base_notes`]: a JSON list of sentences.
 pub const SHADOW_BASE_NOTES_META_KEY: &str = "shadow_base_notes";
 
@@ -659,6 +715,18 @@ impl StateStore for SqliteStateStore {
         Ok(())
     }
 
+    fn update_workspace_base(&self, workspace_id: &str, base_tree_sha: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE workspaces SET base_tree_sha = ?1 WHERE id = ?2 OR name = ?2",
+            params![base_tree_sha, workspace_id],
+        )?;
+        if affected == 0 {
+            return Err(RlyError::WorkspaceNotFound(workspace_id.to_string()));
+        }
+        Ok(())
+    }
+
     fn update_workspace_compute(&self, workspace_id: &str, compute: &ComputeProfile) -> Result<()> {
         let conn = self.lock_conn()?;
         let compute_json = serde_json::to_string(compute)?;
@@ -695,36 +763,46 @@ impl StateStore for SqliteStateStore {
 
     fn insert_state_node(&self, node: &StateNode) -> Result<()> {
         let conn = self.lock_conn()?;
-        let parents_json = serde_json::to_string(&node.parents)?;
-        let compute_json = serde_json::to_string(&node.compute)?;
-        let touched_symbols_json = serde_json::to_string(&node.touched_symbols)?;
-        let verification_status = verification_status_key(&node.verification);
-        let verification_json = serde_json::to_string(&node.verification)?;
+        insert_state_node_with(&conn, node)
+    }
 
-        conn.execute(
-            "INSERT INTO state_nodes ( \
-                id, git_tree_sha, parents_json, workspace_id, agent_id, role, compute_json, \
-                timestamp_ms, intent, handoff_id, ready_for_gate, touched_symbols_json, \
-                verification_status, verification_json \
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                node.id,
-                node.git_tree_sha,
-                parents_json,
-                node.workspace_id,
-                node.agent_id,
-                node.role.to_string(),
-                compute_json,
-                node.timestamp_ms as i64,
-                node.intent,
-                node.handoff_id,
-                i64::from(node.ready_for_gate),
-                touched_symbols_json,
-                verification_status,
-                verification_json,
-            ],
+    fn append_state_node(&self, node: &StateNode) -> Result<StateNode> {
+        let mut conn = self.lock_conn()?;
+        // The write lock from the start, so that another process reads the head after this.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let found: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT id, head_state_id FROM workspaces WHERE id = ?1 OR name = ?1",
+                params![node.workspace_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((workspace_id, head)) = found else {
+            return Err(RlyError::WorkspaceNotFound(node.workspace_id.clone()));
+        };
+        let mut node = node.clone();
+        // A state that waited for the lock has an earlier time than the one recorded meanwhile,
+        // and lists sort by time: never older than its parent.
+        if let Some(head) = &head {
+            let parent_time: Option<i64> = tx
+                .query_row(
+                    "SELECT timestamp_ms FROM state_nodes WHERE id = ?1",
+                    params![head],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(parent_time) = parent_time {
+                node.timestamp_ms = node.timestamp_ms.max(parent_time as u64);
+            }
+        }
+        node.parents = head.into_iter().collect();
+        insert_state_node_with(&tx, &node)?;
+        tx.execute(
+            "UPDATE workspaces SET head_state_id = ?1 WHERE id = ?2",
+            params![node.id, workspace_id],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(node)
     }
 
     fn get_state_node(&self, id_or_prefix: &str) -> Result<Option<StateNode>> {
@@ -1355,6 +1433,172 @@ mod tests {
             }],
             verification,
         }
+    }
+
+    #[test]
+    fn a_new_state_takes_the_head_as_its_parent_and_becomes_the_head() {
+        let store = SqliteStateStore::open_in_memory().unwrap();
+        store
+            .insert_workspace(&sample_workspace("ws1", "alpha", 0, 1))
+            .unwrap();
+
+        // What the caller read before is not used: the parent is the head at that moment.
+        let first = store
+            .append_state_node(&sample_node(
+                "n1",
+                "ws1",
+                1,
+                false,
+                VerificationState::Unverified,
+            ))
+            .unwrap();
+        assert!(first.parents.is_empty(), "{first:?}");
+        let second = store
+            .append_state_node(&sample_node(
+                "n2",
+                "ws1",
+                2,
+                false,
+                VerificationState::Unverified,
+            ))
+            .unwrap();
+        assert_eq!(second.parents, ["n1"]);
+        // One that waited and carries an earlier time is not older than its parent.
+        assert_eq!(third_time(&store), 2);
+        // By name too, as `update_workspace_head` takes it.
+        let third = store
+            .append_state_node(&sample_node(
+                "n3",
+                "alpha",
+                3,
+                false,
+                VerificationState::Unverified,
+            ))
+            .unwrap();
+        assert_eq!(third.parents, ["n2"]);
+
+        let head = store.get_workspace("ws1").unwrap().unwrap().head_state_id;
+        assert_eq!(head.as_deref(), Some("n3"));
+        assert_eq!(store.get_state_node("n2").unwrap().unwrap().parents, ["n1"]);
+    }
+
+    /// The time stored for a state appended with time 1 after one with time 2; it is rewound
+    /// afterwards so that the caller's history is as before.
+    fn third_time(store: &SqliteStateStore) -> u64 {
+        let late = store
+            .append_state_node(&sample_node(
+                "late",
+                "ws1",
+                1,
+                false,
+                VerificationState::Unverified,
+            ))
+            .unwrap();
+        store.update_workspace_head("ws1", Some("n2")).unwrap();
+        late.timestamp_ms
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_stored_leaves_the_head_where_it_was() {
+        let store = SqliteStateStore::open_in_memory().unwrap();
+        store
+            .insert_workspace(&sample_workspace("ws1", "alpha", 0, 1))
+            .unwrap();
+        let node = sample_node("n1", "ws1", 1, false, VerificationState::Unverified);
+        store.append_state_node(&node).unwrap();
+
+        // The same id again is refused, and so is a workspace that is not there.
+        assert!(store.append_state_node(&node).is_err());
+        let stray = sample_node("n9", "nowhere", 2, false, VerificationState::Unverified);
+        assert!(matches!(
+            store.append_state_node(&stray),
+            Err(RlyError::WorkspaceNotFound(_))
+        ));
+
+        let head = store.get_workspace("ws1").unwrap().unwrap().head_state_id;
+        assert_eq!(head.as_deref(), Some("n1"));
+        assert!(store.get_state_node("n9").unwrap().is_none());
+    }
+
+    #[test]
+    fn states_of_one_workspace_from_many_threads_form_one_line() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        let store = std::sync::Arc::new(SqliteStateStore::open(&path).unwrap());
+        store
+            .insert_workspace(&sample_workspace("ws1", "alpha", 0, 1))
+            .unwrap();
+
+        // Two connections, as the daemon and a `rly` command have.
+        let other = std::sync::Arc::new(SqliteStateStore::open(&path).unwrap());
+        let threads: Vec<_> = (0..4)
+            .map(|thread| {
+                let store = if thread % 2 == 0 {
+                    store.clone()
+                } else {
+                    other.clone()
+                };
+                std::thread::spawn(move || {
+                    for step in 0..10 {
+                        let id = format!("n{thread}_{step}");
+                        let node = sample_node(&id, "ws1", 1, false, VerificationState::Unverified);
+                        store.append_state_node(&node).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        // From the head back, every state is met once.
+        let mut at = store.get_workspace("ws1").unwrap().unwrap().head_state_id;
+        let mut seen = 0;
+        while let Some(id) = at {
+            let node = store.get_state_node(&id).unwrap().unwrap();
+            assert!(node.parents.len() <= 1, "{node:?}");
+            at = node.parents.first().cloned();
+            seen += 1;
+        }
+        assert_eq!(seen, 40);
+    }
+
+    #[test]
+    fn the_base_of_a_workspace_can_be_moved() {
+        let store = SqliteStateStore::open_in_memory().unwrap();
+        store
+            .insert_workspace(&sample_workspace("ws1", "alpha", 0, 1))
+            .unwrap();
+        store
+            .update_workspace_base("alpha", "tree_after_sync")
+            .unwrap();
+        let base = store.get_workspace("ws1").unwrap().unwrap().base_tree_sha;
+        assert_eq!(base, "tree_after_sync");
+        assert!(matches!(
+            store.update_workspace_base("nowhere", "tree"),
+            Err(RlyError::WorkspaceNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn the_last_reverification_is_kept_per_target() {
+        let store = SqliteStateStore::open_in_memory().unwrap();
+        assert!(reverifications(&store).is_empty());
+        let note = |target: &str, passed: bool, at: u64| crate::types::ReverificationNote {
+            target_branch: target.to_string(),
+            state_ids: vec!["n1".to_string()],
+            passed,
+            summary: "exit 1".to_string(),
+            finished_at_ms: at,
+        };
+        record_reverification(&store, note("release", false, 1)).unwrap();
+        record_reverification(&store, note("main", false, 2)).unwrap();
+        record_reverification(&store, note("release", true, 3)).unwrap();
+
+        let kept = reverifications(&store);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept[0].target_branch, "main");
+        assert!(kept[1].passed && kept[1].finished_at_ms == 3, "{kept:?}");
     }
 
     #[test]

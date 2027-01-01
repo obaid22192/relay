@@ -67,6 +67,12 @@ pub const ROUTE_DASHBOARD: &str = "/api/v1/dashboard";
 pub const ROUTE_STATES: &str = "/api/v1/states";
 /// `GET` -> `Vec<WorkspaceRecord>`.
 pub const ROUTE_WORKSPACES: &str = "/api/v1/workspaces";
+/// `POST` [`WorkspaceSyncRequest`] -> [`WorkspaceSyncResponse`]: `rly ws sync`.
+pub const ROUTE_WORKSPACES_SYNC: &str = "/api/v1/workspaces/sync";
+/// `POST`, no body: `rly sync` beside a running daemon. Brings the checkout in line after a
+/// promote that could not (`rly_gate::sync_checkout_again`), between gate runs. The operator's
+/// only. Answer: `{"result": "nothing_to_do" | "synced" | "moved_on", "branch", "commit"}`.
+pub const ROUTE_CHECKOUT_SYNC: &str = "/api/v1/checkout/sync";
 /// `GET` -> the static operator web page (HTML with inline CSS and JS, no secrets in it).
 /// Served **without** authentication; the page asks for the bearer token and sends it with
 /// every API call. Sub-paths (`/ui/...`) are reserved for its assets.
@@ -134,6 +140,10 @@ pub struct AgentTelemetry {
     pub handoff_count: u32,
     pub warn_triggered: bool,
     pub compact_triggered: bool,
+    /// The daemon no longer hands this agent off for context by itself: its fresh session was
+    /// already at the limit (`KNOWN-LIMITS.md` 5.4). A person's `rly handoff` still works.
+    #[serde(default)]
+    pub auto_handoff_off: bool,
     pub updated_at_ms: u64,
 }
 
@@ -210,12 +220,17 @@ pub enum DaemonEvent {
         workspace: WorkspaceRecord,
     },
     /// The Shadow Gate started working through these queued states, in this order.
-    /// `GateUpdate` follows when the run ends with an outcome. A run that ends in an error
-    /// sends nothing more, so clients take the idle state from `GateActivity` in the next
-    /// snapshot, not from `GateUpdate` alone. A run over an empty queue has no ids.
+    /// `GateUpdate` follows when the run ends with an outcome, `GateRunFailed` when it ends
+    /// in an error. A run over an empty queue has no ids.
     GateRunStarted {
         state_ids: Vec<String>,
         started_at_ms: u64,
+    },
+    /// The gate run ended in an error, not in verdicts: the gate is idle again and these
+    /// states are still queued. The same as `GateStatus::run_error`.
+    GateRunFailed {
+        error: String,
+        state_ids: Vec<String>,
     },
     /// `rly promote` committed verified states to a branch.
     Promoted {
@@ -465,6 +480,38 @@ pub struct RewindApiRequest {
     pub state_id: String,
 }
 
+/// `rly ws sync <workspace> [--onto <branch>]`: bring the commits of a branch into a workspace
+/// with a three-way merge (the workspace's base, the branch, the workspace's head state), so
+/// that work which only fits together with the branch's new commits can be verified and
+/// promoted (`KNOWN-LIMITS.md` 2.5). Refused while the workspace has edits that no checkpoint
+/// holds. It never queues anything for the gate by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSyncRequest {
+    /// Workspace id or name.
+    pub workspace: String,
+    /// The branch to take the commits from. `None`: the branch `rly promote` would commit to.
+    #[serde(default)]
+    pub onto: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSyncResponse {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub onto_branch: String,
+    /// The commit of `onto_branch` that the workspace now builds on.
+    pub onto_commit: String,
+    /// Nothing to bring in: the workspace already builds on that commit's tree.
+    pub up_to_date: bool,
+    /// The checkpoint the sync made (not queued for the gate). `None` when `up_to_date`.
+    #[serde(default)]
+    pub state_id: Option<String>,
+    /// Files that both sides changed and that now hold conflict markers, for the agent or a
+    /// person to resolve before the next checkpoint is queued.
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewindApiResponse {
     pub workspace_id: String,
@@ -672,4 +719,21 @@ pub struct DashboardSnapshot {
     pub leases: Vec<SemanticLease>,
     /// The branch `rly promote` would commit to by default.
     pub promote_target_branch: String,
+    /// The newest semantic alerts, oldest first (at most 50), so that a page or TUI opened
+    /// later shows them too (`KNOWN-LIMITS.md` 9.5).
+    #[serde(default)]
+    pub recent_alerts: Vec<crate::semantic::SemanticAlert>,
+    /// The newest stream events per agent, grouped by agent and oldest first within each (at
+    /// most 20 each; pieces of one text are joined, long texts cut). Kept in memory by `rlyd`,
+    /// so empty after it restarts.
+    #[serde(default)]
+    pub recent_activity: Vec<AgentActivity>,
+}
+
+/// One entry of [`DashboardSnapshot::recent_activity`]: what `DaemonEvent::AgentStream` carried.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentActivity {
+    pub agent_id: String,
+    pub at_ms: u64,
+    pub stream: StreamEvent,
 }

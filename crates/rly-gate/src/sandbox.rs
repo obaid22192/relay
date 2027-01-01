@@ -163,6 +163,26 @@ fn remove_repositories(folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Label `.relay/daemon.json`, which holds a token, so that a confined verification command
+/// cannot read it. Each gate run does this for the file that is there; whoever writes a new one
+/// calls this, because a command may be running then (`KNOWN-LIMITS.md` 6.21). No file: nothing
+/// to do. Without a sandbox (anywhere but Windows) it does nothing.
+pub fn hide_daemon_lock(repo_root: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows::hide_file(&rly_core::daemon_lock_path(repo_root)).map_err(|err| {
+            rly_core::RlyError::Verification(format!(
+                "cannot keep .relay/daemon.json from the verification command: {err}"
+            ))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = repo_root;
+        Ok(())
+    }
+}
+
 /// A confined run that has been set up. Never made on platforms without a sandbox.
 pub(crate) struct Confinement {
     #[cfg(windows)]
@@ -356,9 +376,7 @@ pub(crate) mod windows {
             label_tree(folder, HIDDEN, cancel).map_err(|e| at(folder, e))?;
         }
         for file in &plan.hidden_files {
-            if file.is_file() {
-                set_label(file, HIDDEN, false).map_err(|e| at(file, e))?;
-            }
+            hide_file(file)?;
         }
 
         // What an earlier run could have replaced with a link to somewhere else.
@@ -401,6 +419,14 @@ pub(crate) mod windows {
             writable,
             own,
         })
+    }
+
+    /// [`HIDDEN`] on `file`, when there is one.
+    pub(super) fn hide_file(file: &Path) -> io::Result<()> {
+        if file.is_file() {
+            set_label(file, HIDDEN, false).map_err(|e| at(file, e))?;
+        }
+        Ok(())
     }
 
     fn at(path: &Path, err: io::Error) -> io::Error {

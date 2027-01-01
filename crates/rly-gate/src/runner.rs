@@ -57,7 +57,8 @@ where
 ///
 /// The run ends when the shell exits, `timeout_secs` elapses or `is_cancelled()` becomes `true`,
 /// and in all three cases the entire spawned process tree (Windows Job Object / Unix process
-/// group) is terminated. **Background processes do not survive the shell:** its exit code is the
+/// group, and on Linux whatever left the group: see `escaped.rs`) is terminated. **Background
+/// processes do not survive the shell:** its exit code is the
 /// verdict, so whatever it left running is killed at once rather than waited for. A command that
 /// needs background work to finish must wait for it itself.
 ///
@@ -120,6 +121,9 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Last, so that the configuration cannot take it off.
+    #[cfg(target_os = "linux")]
+    tree_guard.mark(&mut cmd);
     match &confinement {
         Some(confinement) => confinement.configure(&mut cmd, extra_env),
         // On Windows the shell does not run before it is in the job: what it started before
@@ -486,6 +490,10 @@ mod platform {
     pub struct ProcessTreeGuard {
         pgid: Option<libc::pid_t>,
         disarmed: bool,
+        /// For what leaves the group. macOS and other Unix have no way to find it: a process
+        /// that calls `setsid` there outlives the run (`KNOWN-LIMITS.md` 3.1).
+        #[cfg(target_os = "linux")]
+        mark: crate::escaped::Mark,
     }
 
     impl ProcessTreeGuard {
@@ -493,7 +501,15 @@ mod platform {
             Self {
                 pgid: None,
                 disarmed: false,
+                #[cfg(target_os = "linux")]
+                mark: crate::escaped::Mark::new(),
             }
+        }
+
+        /// Give the command what [`Self::terminate`] finds it by.
+        #[cfg(target_os = "linux")]
+        pub fn mark(&self, cmd: &mut std::process::Command) {
+            self.mark.set(cmd);
         }
 
         pub fn attach(&mut self, child: &Child) {
@@ -522,6 +538,8 @@ mod platform {
             }
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(target_os = "linux")]
+            self.mark.kill_survivors(self.pgid);
         }
     }
 
@@ -534,6 +552,8 @@ mod platform {
                     unsafe {
                         let _ = libc::killpg(pgid, libc::SIGKILL);
                     }
+                    #[cfg(target_os = "linux")]
+                    self.mark.kill_survivors(self.pgid);
                 }
             }
         }

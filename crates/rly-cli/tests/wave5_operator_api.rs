@@ -303,6 +303,8 @@ async fn dashboard_agrees_with_the_detail_routes_and_truncates_reports() {
             "nodes",
             "nodes_total",
             "promote_target_branch",
+            "recent_activity",
+            "recent_alerts",
             "self_heal",
             "status",
             "workspaces",

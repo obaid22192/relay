@@ -4,9 +4,9 @@ use crate::error::Result;
 use crate::runtime::ComputeEvent;
 use crate::semantic::SemanticAlert;
 use crate::types::{
-    AgentMessage, ComputeProfile, GateRunOutcome, GateStatus, HandoffBrief, MergeTreeOutcome,
-    PromoteRequest, PromoteResult, RelayConfig, SemanticLease, StateNode, VerificationRunRecord,
-    VerificationState, WorkspaceDriverKind, WorkspaceEnv, WorkspaceRecord,
+    AgentMessage, ChangedEntry, ComputeProfile, GateRunOutcome, GateStatus, HandoffBrief,
+    MergeTreeOutcome, PromoteRequest, PromoteResult, RelayConfig, SemanticLease, StateNode,
+    VerificationRunRecord, VerificationState, WorkspaceDriverKind, WorkspaceEnv, WorkspaceRecord,
 };
 
 pub const RELAY_DIR: &str = ".relay";
@@ -43,9 +43,36 @@ pub trait StateStore: Send + Sync {
     fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>>;
     fn update_workspace_head(&self, workspace_id: &str, head_state_id: Option<&str>) -> Result<()>;
     fn update_workspace_compute(&self, workspace_id: &str, compute: &ComputeProfile) -> Result<()>;
+    /// Set the tree a workspace's work is measured against (`WorkspaceRecord::base_tree_sha`),
+    /// after `rly ws sync` brought a branch's commits in. The default is an error, for the
+    /// stand-ins in tests that never ask.
+    fn update_workspace_base(&self, workspace_id: &str, _base_tree_sha: &str) -> Result<()> {
+        Err(crate::error::RlyError::InvalidArgument(format!(
+            "update_workspace_base is not implemented for this store (workspace {workspace_id})"
+        )))
+    }
     fn next_port_offset(&self, base: u16, step: u16) -> Result<u16>;
 
     fn insert_state_node(&self, node: &StateNode) -> Result<()>;
+    /// Record `node` as the next state of its workspace, in one step: its parent becomes the
+    /// head the workspace has at that moment (whatever `node.parents` says), and the
+    /// workspace's head becomes `node`. Returns the node as stored. Use this for every
+    /// checkpoint: reading the head, inserting and moving the head as three calls lets a
+    /// second checkpoint of the same workspace take the same parent, and the history then
+    /// loses one of the two.
+    ///
+    /// The default does the three calls one after another, for stores in tests; the SQLite
+    /// store does them in one transaction.
+    fn append_state_node(&self, node: &StateNode) -> Result<StateNode> {
+        let workspace = self
+            .get_workspace(&node.workspace_id)?
+            .ok_or_else(|| crate::error::RlyError::WorkspaceNotFound(node.workspace_id.clone()))?;
+        let mut node = node.clone();
+        node.parents = workspace.head_state_id.into_iter().collect();
+        self.insert_state_node(&node)?;
+        self.update_workspace_head(&workspace.id, Some(&node.id))?;
+        Ok(node)
+    }
     fn get_state_node(&self, id_or_prefix: &str) -> Result<Option<StateNode>>;
     fn list_state_nodes(&self, workspace_id: Option<&str>) -> Result<Vec<StateNode>>;
     fn list_ready_queue(&self) -> Result<Vec<StateNode>>;
@@ -149,6 +176,16 @@ pub trait GitPlumbing: Send + Sync {
     fn delete_ref(&self, ref_name: &str) -> Result<()>;
     fn list_tracked_files(&self, tree_sha: &str) -> Result<Vec<String>>;
 
+    /// Every path that differs between two trees, with its mode and object id on both sides
+    /// (`git diff-tree -r --raw`, renames not followed). A change of mode alone is listed: a
+    /// regular file turned into a link with the same bytes has the same id and another mode.
+    /// The default is an error, for the stand-ins in tests that never ask.
+    fn changed_entries(&self, _old_tree: &str, _new_tree: &str) -> Result<Vec<ChangedEntry>> {
+        Err(crate::error::RlyError::InvalidArgument(
+            "changed_entries is not implemented for this Git stand-in".to_string(),
+        ))
+    }
+
     /// Read the UTF-8 (lossy) content of `file_path` (forward slashes, tree-relative) as
     /// stored in `tree_sha`. Returns `Ok(None)` when the path does not exist in the tree.
     /// Blob content is returned verbatim (typically LF line endings).
@@ -196,6 +233,39 @@ pub trait GitPlumbing: Send + Sync {
         ours_tree: &str,
         theirs_tree: &str,
     ) -> Result<MergeTreeOutcome>;
+
+    /// The same merge, for writing into a workspace (`rly ws sync`): the merged tree also when
+    /// the two sides conflict, and the files that conflict. In that tree a conflicting text
+    /// file holds both versions between conflict markers, and a file Git cannot merge by lines
+    /// is the `ours` version.
+    fn merge_trees_with_markers(
+        &self,
+        base_tree: &str,
+        ours_tree: &str,
+        theirs_tree: &str,
+    ) -> Result<(String, Vec<String>)> {
+        match self.merge_trees_in_memory(base_tree, ours_tree, theirs_tree)? {
+            MergeTreeOutcome::Clean { tree_sha } => Ok((tree_sha, Vec::new())),
+            MergeTreeOutcome::Conflict {
+                conflicts,
+                raw_output,
+            } => {
+                // `git merge-tree --write-tree` prints the tree it wrote first.
+                let tree = raw_output.lines().next().unwrap_or_default().trim();
+                let is_object_id =
+                    matches!(tree.len(), 40 | 64) && tree.chars().all(|c| c.is_ascii_hexdigit());
+                if !is_object_id {
+                    return Err(crate::error::RlyError::InvalidArgument(format!(
+                        "the merge did not name the tree it wrote: {tree}"
+                    )));
+                }
+                let mut files: Vec<String> = conflicts.into_iter().map(|c| c.file_path).collect();
+                files.sort();
+                files.dedup();
+                Ok((tree.to_string(), files))
+            }
+        }
+    }
 
     /// Create a canonical Git commit object pointing at `tree_sha` with the given `parents` and `message`.
     fn commit_tree(&self, tree_sha: &str, parents: &[String], message: &str) -> Result<String>;

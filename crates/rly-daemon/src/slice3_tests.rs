@@ -356,6 +356,8 @@ impl Fixture {
     }
 
     pub(crate) async fn stop(self) -> TestRepo {
+        // The daemon waits for whoever still uses its store.
+        drop(self.state);
         self.handle.shutdown().await.expect("shutdown");
         self.repo
     }

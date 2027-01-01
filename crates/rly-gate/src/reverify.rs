@@ -1,48 +1,109 @@
 //! Re-verification asked for by a refused promote: the next gate run verifies exactly the tree
 //! that promote would commit, so that the promote after it can.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use rly_core::{
-    GateCandidateResult, MergeTreeOutcome, Result, RlyError, StateStore, VerificationReport,
-    VerificationState, SHADOW_MAIN_REF,
+    now_ms, GateCandidateResult, MergeTreeOutcome, Result, ReverificationNote, RlyError,
+    StateStore, VerificationReport, VerificationState, SHADOW_MAIN_REF,
 };
 
 use crate::promote::{self, PromotePlan};
 use crate::{ancestry, ShadowGateEngine};
 
-/// Store metadata key: `[target_branch, workspace_id | null]`, empty when nothing is asked for.
+/// Store metadata key: a JSON list of [`Request`]s, empty when nothing is asked for.
 const REQUEST_META_KEY: &str = "reverify_request";
 
-/// Ask the next gate run to verify what this promote would commit. The last request wins.
+/// What a refused promote asked to have verified: its target branch, and its workspace or
+/// `None` for all of them.
+pub(crate) type Request = (String, Option<String>);
+
+/// The pending requests, one per target branch and workspace.
+pub(crate) fn pending(store: &dyn StateStore) -> Result<BTreeSet<Request>> {
+    let Some(raw) = store
+        .get_meta(REQUEST_META_KEY)?
+        .filter(|raw| !raw.is_empty())
+    else {
+        return Ok(BTreeSet::new());
+    };
+    match serde_json::from_str(&raw) {
+        Ok(requests) => Ok(requests),
+        // A store from before there was a list holds the one request itself.
+        Err(_) => Ok(BTreeSet::from([serde_json::from_str::<Request>(&raw)?])),
+    }
+}
+
+fn save(store: &dyn StateStore, requests: &BTreeSet<Request>) -> Result<()> {
+    let raw = match requests.is_empty() {
+        true => String::new(),
+        false => serde_json::to_string(requests)?,
+    };
+    store.set_meta(REQUEST_META_KEY, &raw)
+}
+
+/// Ask the next gate run to verify what this promote would commit.
 pub(crate) fn request(
     store: &dyn StateStore,
     target_branch: &str,
     workspace_id: Option<&str>,
 ) -> Result<()> {
-    let request = serde_json::to_string(&(target_branch, workspace_id))?;
-    store.set_meta(REQUEST_META_KEY, &request)
+    let mut requests = pending(store)?;
+    requests.insert((target_branch.to_string(), workspace_id.map(str::to_string)));
+    save(store, &requests)
 }
 
-pub(crate) fn clear(store: &dyn StateStore) -> Result<()> {
-    store.set_meta(REQUEST_META_KEY, "")
-}
-
-fn pending(store: &dyn StateStore) -> Result<Option<(String, Option<String>)>> {
-    match store.get_meta(REQUEST_META_KEY)? {
-        Some(raw) if !raw.is_empty() => Ok(Some(serde_json::from_str(&raw)?)),
-        _ => Ok(None),
+/// The request for this target and workspace is answered, or there is nothing left to verify.
+pub(crate) fn done(
+    store: &dyn StateStore,
+    target_branch: &str,
+    workspace_id: Option<&str>,
+) -> Result<()> {
+    let mut requests = pending(store)?;
+    if requests.remove(&(target_branch.to_string(), workspace_id.map(str::to_string))) {
+        save(store, &requests)?;
     }
+    Ok(())
+}
+
+/// Forget every re-verification that refused promotes asked for, and return how many there
+/// were. For requests that stay because their attempt ends in an error every time, and for
+/// work that will not be promoted after all. A new refused promote asks again.
+pub fn forget_reverify_requests(store: &dyn StateStore) -> Result<usize> {
+    // A list that cannot be read is forgotten too: it would fail every gate run.
+    let count = pending(store).map_or(0, |requests| requests.len());
+    save(store, &BTreeSet::new())?;
+    Ok(count)
+}
+
+/// Keep the outcome for `rly gate status`: it is the stored verification of no state, so
+/// nothing else there shows it (`KNOWN-LIMITS.md` 2.12).
+fn note(
+    store: &dyn StateStore,
+    target_branch: &str,
+    plan: &PromotePlan,
+    passed: bool,
+    summary: &str,
+) -> Result<()> {
+    let note = ReverificationNote {
+        target_branch: target_branch.to_string(),
+        state_ids: plan.candidates.iter().map(|n| n.id.clone()).collect(),
+        passed,
+        summary: promote::one_line(summary),
+        finished_at_ms: now_ms(),
+    };
+    rly_core::record_reverification(store, note)
 }
 
 impl ShadowGateEngine {
-    /// Serve the pending request, if any: one attempt, after which only a new refused promote
-    /// asks again. A cancelled or errored attempt keeps the request.
+    /// Serve one pending request: one attempt, after which only a new refused promote asks
+    /// again. A cancelled or errored attempt keeps the request.
     ///
     /// shadow-main and the queue change only when the verification passes. The result is filed
     /// under the newest state being promoted, whose stored verification is left as it is.
     pub(crate) fn reverify_for_promote<F>(
         &self,
+        (target, workspace_id): &Request,
         shadow_path: &Path,
         shadow_main: &mut String,
         is_cancelled: &F,
@@ -51,24 +112,20 @@ impl ShadowGateEngine {
         F: Fn() -> bool,
     {
         let store = self.store.as_ref();
-        let Some((target, workspace_id)) = pending(store)? else {
-            return Ok(None);
+        let workspace = workspace_id.as_deref();
+        let plan = match promote::plan_promote(store, self.git.as_ref(), target, workspace) {
+            Ok(plan) => plan,
+            // Nothing to verify any more; the next promote says why.
+            Err(RlyError::NothingToPromote(_) | RlyError::PromoteConflict(_)) => {
+                done(store, target, workspace)?;
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
         };
-        let plan =
-            match promote::plan_promote(store, self.git.as_ref(), &target, workspace_id.as_deref())
-            {
-                Ok(plan) => plan,
-                // Nothing to verify any more; the next promote says why.
-                Err(RlyError::NothingToPromote(_) | RlyError::PromoteConflict(_)) => {
-                    clear(store)?;
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            };
         let Some(latest) = plan.candidates.last().cloned() else {
             return Ok(None);
         };
-        let scope = workspace_id.map_or(String::new(), |ws| format!(" of workspace `{ws}`"));
+        let scope = workspace.map_or(String::new(), |ws| format!(" of workspace `{ws}`"));
 
         let (merged_tree_sha, state) = match &plan.tree {
             MergeTreeOutcome::Conflict {
@@ -94,7 +151,12 @@ impl ShadowGateEngine {
             }
             MergeTreeOutcome::Clean { tree_sha } => {
                 if promote::is_verified_tree(store, tree_sha, &self.config.verification.command)? {
-                    clear(store)?;
+                    // A pass all the same: an earlier red one for this target is over.
+                    let summary = format!(
+                        "REVERIFIED: the work{scope} was verified on top of `{target}` already; `rly promote --branch {target}` commits tree {tree_sha}"
+                    );
+                    note(store, target, &plan, true, &summary)?;
+                    done(store, target, workspace)?;
                     return Ok(None);
                 }
                 let Some(exec) =
@@ -156,8 +218,9 @@ impl ShadowGateEngine {
             }
         }
         self.materialize_shadow(shadow_path, shadow_main)?;
+        note(store, target, &plan, state.is_integrated(), &summary)?;
         self.post_gate_event(&latest.id, summary)?;
-        clear(store)?;
+        done(store, target, workspace)?;
 
         Ok(Some(GateCandidateResult {
             state_node_id: latest.id,
@@ -166,7 +229,7 @@ impl ShadowGateEngine {
             state,
             shadow_tree_sha: verified_tree,
             // The daemon must not blame or release a worker for a re-verification.
-            reverify_target: Some(target),
+            reverify_target: Some(target.clone()),
         }))
     }
 

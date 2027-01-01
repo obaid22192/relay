@@ -33,8 +33,8 @@ use rly_core::{
     ROUTE_AGENTS, ROUTE_AGENTS_SPAWN, ROUTE_ALERTS, ROUTE_APPROVALS, ROUTE_BUS_MESSAGES,
     ROUTE_BUS_SEND, ROUTE_CHECKPOINTS, ROUTE_FORK, ROUTE_GATE_HEAL, ROUTE_GATE_STATUS,
     ROUTE_HOOK_PRE_EDIT, ROUTE_LEASES, ROUTE_LEASES_RELEASE, ROUTE_LEASES_TOUCH, ROUTE_REWIND,
-    ROUTE_RPC, ROUTE_STATUS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, RPC_ERROR_AGENT_TOKEN_REQUIRED,
-    RPC_ERROR_OTHER_AGENT,
+    ROUTE_RPC, ROUTE_STATUS, ROUTE_TEAMS_UP, ROUTE_TEAM_CONTROL, ROUTE_WORKSPACES_SYNC,
+    RPC_ERROR_AGENT_TOKEN_REQUIRED, RPC_ERROR_OTHER_AGENT,
 };
 use serde_json::{json, Value};
 
@@ -399,6 +399,11 @@ fn writes(name: &str, ws: &str, state_id: &str) -> Vec<(&'static str, String, Va
             ROUTE_REWIND,
             ROUTE_REWIND.to_string(),
             json!({ "workspace": ws, "state_id": state_id }),
+        ),
+        (
+            ROUTE_WORKSPACES_SYNC,
+            ROUTE_WORKSPACES_SYNC.to_string(),
+            json!({ "workspace": ws }),
         ),
         (
             ROUTE_FORK,

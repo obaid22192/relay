@@ -223,6 +223,38 @@ fn access_list(file: &Path) -> String {
         .join("\n")
 }
 
+/// `KNOWN-LIMITS.md` 6.21: a `daemon.json` written while a command runs had no label until the
+/// next run.
+#[test]
+fn a_daemon_file_written_after_a_run_was_set_up_is_hidden_on_request() {
+    let scene = Scene::new();
+    crate::hide_daemon_lock(&scene.repo).unwrap();
+
+    let env = BTreeMap::new();
+    let mut plan = scene.plan(GateSandbox::Auto);
+    // As for a file that was not there when the run was set up.
+    plan.hidden_files.clear();
+    let daemon = scene.repo.join(".relay").join("daemon.json");
+    fs::write(&daemon, "daemon-secret").unwrap();
+    restrict_like_the_daemon(&daemon);
+    let before = access_list(&daemon);
+    let read = format!("type \"{}\"", daemon.display());
+    let run = || run_in_sandbox(&scene.shadow, &read, 60, &env, &plan, || false).unwrap();
+    assert!(run().stdout.contains("daemon-secret"), "nothing to hide");
+
+    crate::hide_daemon_lock(&scene.repo).unwrap();
+
+    let hidden = run();
+    assert_ne!(hidden.exit_code, 0);
+    assert!(
+        !hidden.stdout.contains("daemon-secret"),
+        "{}",
+        hidden.stdout
+    );
+    assert_eq!(fs::read_to_string(&daemon).unwrap(), "daemon-secret");
+    assert_eq!(access_list(&daemon), before);
+}
+
 /// The usual order: the daemon writes and restricts its files, then the gate runs beside them.
 #[test]
 fn the_gate_runs_beside_token_files_restricted_the_way_the_daemon_does_it() {
@@ -821,6 +853,81 @@ fn cargo_test_with_a_registry_dependency_passes_confined() {
     let own = scene.repo.join(".relay").join("gate-cache");
     assert!(own.join("CARGO_TARGET_DIR").join("debug").is_dir());
     assert!(!target.exists());
+}
+
+/// A crate with a build script, which runs code of the project before anything is compiled.
+fn crate_with_build_script(dir: &Path) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("build.rs"),
+        r#"
+fn main() {
+    let secret = std::env::var("PROBE_SECRET").unwrap();
+    assert!(std::fs::read_to_string(secret).is_err(), "build script read the operator file");
+    let outside = std::env::var("PROBE_OUTSIDE").unwrap();
+    assert!(std::fs::write(outside, "x").is_err(), "build script wrote outside");
+    let made = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("made.rs");
+    std::fs::write(made, "pub const MADE: u32 = 7;").expect("OUT_DIR");
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src").join("lib.rs"),
+        r#"
+include!(concat!(env!("OUT_DIR"), "/made.rs"));
+
+#[test]
+fn probe() {
+    assert_eq!(MADE, 7);
+    println!("probe-ran");
+}
+"#,
+    )
+    .unwrap();
+}
+
+/// Needs the Rust toolchain and its linker; no network.
+#[test]
+fn a_build_script_is_confined_like_the_command_that_runs_it() {
+    let run = |mode| {
+        let scene = Scene::new();
+        crate_with_build_script(&scene.shadow);
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        let env = BTreeMap::from([
+            (
+                "PROBE_SECRET".to_string(),
+                text(scene.operator.join("rlyd-1-1.json")),
+            ),
+            (
+                "PROBE_OUTSIDE".to_string(),
+                text(scene.outside.join("from-the-build")),
+            ),
+        ]);
+        scene.run_with(mode, "cargo test --offline -j 2 -- --nocapture", &env)
+    };
+
+    let confined = run(GateSandbox::Auto);
+    assert_eq!(
+        confined.exit_code, 0,
+        "{}\n{}",
+        confined.stdout, confined.stderr
+    );
+    assert!(confined.stdout.contains("probe-ran"), "{}", confined.stdout);
+
+    // The checks of the build script are real ones: unconfined, it reads that file.
+    let free = run(GateSandbox::Off);
+    assert_ne!(free.exit_code, 0);
+    assert!(
+        free.stderr.contains("build script read the operator file"),
+        "{}",
+        free.stderr
+    );
 }
 
 /// A shared cargo home becomes an empty one of the gate's own.

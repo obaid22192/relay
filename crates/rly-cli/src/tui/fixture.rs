@@ -92,6 +92,7 @@ pub fn empty_snapshot() -> DashboardSnapshot {
                 conflict_nodes: Vec::new(),
                 run_error: None,
                 shadow_base_notes: Vec::new(),
+                reverifications: Vec::new(),
             },
         },
         workspaces: Vec::new(),
@@ -106,6 +107,8 @@ pub fn empty_snapshot() -> DashboardSnapshot {
         },
         leases: Vec::new(),
         promote_target_branch: "main".to_string(),
+        recent_alerts: Vec::new(),
+        recent_activity: Vec::new(),
     }
 }
 
@@ -156,6 +159,7 @@ pub fn busy_snapshot() -> DashboardSnapshot {
             handoff_count: 1,
             warn_triggered: true,
             compact_triggered: false,
+            auto_handoff_off: false,
             updated_at_ms: NOW_MS - 1_000,
         });
         snapshot.workspaces.push(WorkspaceRecord {

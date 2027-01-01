@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::path::Path;
 
 use rly_core::{
-    is_relay_config_path, ConflictDetail, GitPlumbing, MergeTreeOutcome, PromoteRequest,
-    PromoteResult, RelayConfig, Result, RlyError, StateNode, StateStore, RELAY_DIR,
+    is_relay_config_path, ChangedEntry, ConflictDetail, GitPlumbing, MergeTreeOutcome,
+    PromoteRequest, PromoteResult, RelayConfig, Result, RlyError, StateNode, StateStore, RELAY_DIR,
     SHADOW_MAIN_REF,
 };
 
-use crate::{ancestry, reverify};
+use crate::{ancestry, checkout, reverify, sync};
 
 /// Store metadata key tracking all StateNode IDs that have already been promoted to Git.
 pub const PROMOTED_STATE_IDS_META_KEY: &str = "promoted_state_ids";
@@ -162,6 +163,9 @@ pub fn execute_promote(
     config: &RelayConfig,
     req: &PromoteRequest,
 ) -> Result<PromoteResult> {
+    // A checkout that an earlier promote left behind would count as uncommitted changes below.
+    // Failing to bring it up is reported there.
+    let _ = checkout::sync_checkout_again(store, git);
     let workspace_id = resolve_workspace_filter(store, req.workspace_id.as_deref())?;
     let current_branch = git.current_branch()?;
     let requested = determine_target_branch(req, config, &current_branch);
@@ -190,8 +194,15 @@ pub fn execute_promote(
     let plan = plan_promote(store, git, &target_branch, workspace_id.as_deref())?;
 
     if is_current_branch && !git.is_working_tree_clean()? {
+        let behind = match checkout::is_pending(store) {
+            true => {
+                " (an earlier promote could not bring it up to date: `rly sync` says what is in \
+                 the way)"
+            }
+            false => "",
+        };
         return Err(RlyError::DirtyWorkingTree(format!(
-            "cannot promote onto checked-out branch `{target_branch}` while canonical working tree has uncommitted changes"
+            "cannot promote onto checked-out branch `{target_branch}` while canonical working tree has uncommitted changes{behind}"
         )));
     }
 
@@ -212,12 +223,17 @@ pub fn execute_promote(
             };
             return Err(RlyError::PromoteConflict(match refused {
                 _ if !elsewhere.is_empty() => refusal.missing_branches_message(&plan, &elsewhere),
-                MergeTreeOutcome::Clean { tree_sha } => unverified_message(
-                    &plan,
-                    &target_branch,
-                    workspace_id.as_deref(),
-                    other_command(store, tree_sha, &config.verification.command)?,
-                ),
+                MergeTreeOutcome::Clean { tree_sha } => {
+                    let message = unverified_message(
+                        &plan,
+                        &target_branch,
+                        workspace_id.as_deref(),
+                        other_command(store, tree_sha, &config.verification.command)?,
+                    );
+                    // Also only wording.
+                    let unmerged = unmerged_in_shadow_base(store, git, &plan).unwrap_or_default();
+                    message + &refusal.rounds_come_back(&unmerged)
+                }
                 MergeTreeOutcome::Conflict {
                     conflicts,
                     raw_output,
@@ -282,25 +298,34 @@ pub fn execute_promote(
         PROMOTED_BRANCHES_META_KEY,
         &serde_json::to_string(&promoted_branches)?,
     )?;
-    reverify::clear(store)?;
+    reverify::done(store, &target_branch, workspace_id.as_deref())?;
 
-    sync_checkout(
+    if let Err(cause) = sync_checkout(
         git,
         &plan,
         &tree_sha,
         &target_branch,
         is_current_branch,
         ignore_case,
-    )
-    .map_err(|cause| {
-        RlyError::CheckoutNotSynced(format!(
+    ) {
+        // For `sync_checkout_again`. Failing to keep it must not hide what happened.
+        let old_tree = plan
+            .branch_tip
+            .is_some()
+            .then_some(plan.target_tree.as_str());
+        let _ = checkout::keep(store, &target_branch, old_tree, &commit_sha, &tree_sha);
+        return Err(RlyError::CheckoutNotSynced(format!(
             "branch `{target_branch}` did move to `{commit_sha}` and the promote is recorded, \
-                 but the working tree was left as it was, because of local changes made meanwhile \
-                 or a locked index ({cause}). Do not commit before bringing it in line: run `git \
-                 status`, then, once local edits are saved, `git restore --staged --worktree \
-                 <files>` for the files the promote changed, or `git reset --hard`"
-        ))
-    })?;
+             but the working tree was left as it was, because of local changes made meanwhile \
+             or a locked index ({cause}). Do not commit before bringing it in line: `rly sync` \
+             does it once the index is free and your own edits of the files the promote changed \
+             are out of the way. By hand: run `git status`, then, once local edits are saved, \
+             `git restore --staged --worktree <files>` for those files, or `git reset --hard`"
+        )));
+    }
+    if is_current_branch {
+        let _ = checkout::synced(store, &target_branch);
+    }
 
     Ok(PromoteResult {
         commit_sha,
@@ -311,32 +336,161 @@ pub fn execute_promote(
     })
 }
 
-/// The paths of Relay's configuration that are not the same in `old_tree` and `new_tree`
-/// (added, changed or deleted; a rename is one of each), sorted.
+/// The paths that change Relay's configuration from `old_tree` to `new_tree` (added, changed,
+/// deleted or given another mode; a rename is one of each), sorted: the configuration files
+/// themselves, and what stands behind them where one of them is a link.
 fn config_changes(git: &dyn GitPlumbing, old_tree: &str, new_tree: &str) -> Result<Vec<String>> {
     if old_tree == new_tree {
         return Ok(Vec::new());
     }
-    let listed = |tree: &str| -> Result<BTreeSet<String>> {
-        let mut files = git.list_tracked_files(tree)?;
-        files.retain(|path| is_relay_config_path(path));
-        Ok(files.into_iter().collect())
+    let changed = git.changed_entries(old_tree, new_tree)?;
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut behind = behind_config_links(git, old_tree)?;
+    behind.extend(behind_config_links(git, new_tree)?);
+    let paths: BTreeSet<String> = changed
+        .into_iter()
+        .map(|entry| entry.path)
+        .filter(|path| {
+            let lower = path.to_lowercase();
+            is_relay_config_path(path) || behind.iter().any(|place| is_at_or_under(&lower, place))
+        })
+        .collect();
+    Ok(paths.into_iter().collect())
+}
+
+/// Git's empty tree in the hash of `like`: what differs from it is every entry of a tree.
+pub(crate) fn empty_tree(like: &str) -> &'static str {
+    match like.len() {
+        64 => "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+        _ => "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    }
+}
+
+/// `path` is `place` or inside it; `""` is the whole tree. Both in lower case.
+fn is_at_or_under(path: &str, place: &str) -> bool {
+    place.is_empty()
+        || path
+            .strip_prefix(place)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// What reading Relay's configuration out of `tree` goes through by way of links, in lower
+/// case: where each link among the configuration paths leads, the links met on the way, and the
+/// same for every link in one of those places. Without case, because the checkout may be on a
+/// file system that has none.
+fn behind_config_links(git: &dyn GitPlumbing, tree: &str) -> Result<BTreeSet<String>> {
+    // Lower case to the path as the tree has it.
+    let links: BTreeMap<String, String> = git
+        .changed_entries(empty_tree(tree), tree)?
+        .into_iter()
+        .filter(|entry| entry.new_mode == ChangedEntry::LINK_MODE)
+        .map(|entry| (entry.path.to_lowercase(), entry.path))
+        .collect();
+    let target_of = |link: &str| -> Result<Option<String>> {
+        let Some(path) = links.get(link) else {
+            return Ok(None);
+        };
+        // A target that cannot be read stands for the folder of its link.
+        Ok(Some(git.read_tree_file(tree, path)?.unwrap_or_default()))
     };
-    let old = listed(old_tree)?;
-    let new = listed(new_tree)?;
-    let mut changed = Vec::new();
-    for path in old.union(&new) {
-        let mut same = false;
-        if old.contains(path) && new.contains(path) {
-            // A listed file that cannot be read counts as changed.
-            let before = git.read_tree_file(old_tree, path)?;
-            same = before.is_some() && before == git.read_tree_file(new_tree, path)?;
-        }
-        if !same {
-            changed.push(path.clone());
+    let mut queue: Vec<String> = links
+        .iter()
+        .filter(|(_, path)| is_relay_config_path(path))
+        .map(|(link, _)| link.clone())
+        .collect();
+    let mut followed: HashSet<String> = queue.iter().cloned().collect();
+    let mut places = BTreeSet::new();
+    while let Some(link) = queue.pop() {
+        for place in follow_link(git.repo_root(), &link, &target_of)? {
+            for inside in links.keys().filter(|l| is_at_or_under(l, &place)) {
+                if followed.insert(inside.clone()) {
+                    queue.push(inside.clone());
+                }
+            }
+            places.insert(place);
         }
     }
-    Ok(changed)
+    Ok(places)
+}
+
+/// How many links one path may go through, as a system that resolves it allows.
+const MAX_LINK_HOPS: usize = 40;
+
+/// Where the link at `link` leads inside the repository: the place it ends at, and every link
+/// passed on the way. `target_of` gives the target of a link of the tree, `None` for any other
+/// path. Nothing for the end when it is outside the repository.
+fn follow_link(
+    repo_root: &Path,
+    link: &str,
+    target_of: &dyn Fn(&str) -> Result<Option<String>>,
+) -> Result<Vec<String>> {
+    let root = repo_root.to_string_lossy().replace('\\', "/");
+    let root = root
+        .trim_start_matches("//?/")
+        .trim_end_matches('/')
+        .to_lowercase();
+    // The parts of a target, and whether they start at the top of the repository. `None` for an
+    // absolute target elsewhere.
+    let parts = |target: &str| -> Option<(bool, VecDeque<String>)> {
+        let target = target.replace('\\', "/").to_lowercase();
+        let absolute = target.starts_with('/') || target.get(1..2) == Some(":");
+        let rest = match absolute {
+            false => target.as_str(),
+            true => target
+                .strip_prefix(&root)
+                .filter(|rest| rest.is_empty() || rest.starts_with('/'))?,
+        };
+        Some((absolute, rest.split('/').map(str::to_string).collect()))
+    };
+    // Where the walk stands, and what is still to walk.
+    let mut at: Vec<String> = link.split('/').map(str::to_string).collect();
+    at.pop(); // A target is relative to the folder of its link.
+    let mut passed = Vec::new();
+    let Some(target) = target_of(link)? else {
+        return Ok(passed);
+    };
+    let Some((from_top, mut todo)) = parts(&target) else {
+        return Ok(passed);
+    };
+    if from_top {
+        at.clear();
+    }
+    let mut hops = 0;
+    while let Some(part) = todo.pop_front() {
+        match part.as_str() {
+            "" | "." => {}
+            ".." => {
+                if at.pop().is_none() {
+                    return Ok(passed);
+                }
+            }
+            _ => {
+                at.push(part);
+                let here = at.join("/");
+                let Some(target) = target_of(&here)? else {
+                    continue;
+                };
+                passed.push(here);
+                hops += 1;
+                let Some((from_top, mut next)) = parts(&target) else {
+                    return Ok(passed);
+                };
+                if hops > MAX_LINK_HOPS {
+                    return Ok(passed);
+                }
+                at.pop();
+                if from_top {
+                    at.clear();
+                }
+                next.append(&mut todo);
+                todo = next;
+            }
+        }
+    }
+    passed.push(at.join("/"));
+    Ok(passed)
 }
 
 /// How many paths a refusal names before it only counts them.
@@ -345,7 +499,7 @@ const CONFIG_PATHS_SHOWN: usize = 10;
 /// `text` with every line break and other control character made a space. For what an agent
 /// chose and Relay prints or commits, where such a character could start a line of its own or
 /// write over one.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let breaks = |c: char| c.is_control() || c == '\u{2028}' || c == '\u{2029}';
     text.replace(breaks, " ")
 }
@@ -353,7 +507,8 @@ fn one_line(text: &str) -> String {
 /// The `git diff` that shows what was refused. It is pasted into a shell, and the file names are
 /// the agent's: they are named only when no shell (`cmd` included, hence double quotes) would
 /// read anything into them. Otherwise pathspecs cover whatever [`is_relay_config_path`] accepts,
-/// in any case of letters.
+/// in any case of letters, and where a refused path is none of those (behind a link), the whole
+/// change is shown.
 fn review_command(paths: &[String], target_tree: &str, tree_sha: &str) -> String {
     let plain = |path: &String| {
         path.chars()
@@ -361,6 +516,8 @@ fn review_command(paths: &[String], target_tree: &str, tree_sha: &str) -> String
     };
     let specs: Vec<String> = if paths.len() <= CONFIG_PATHS_SHOWN && paths.iter().all(plain) {
         paths.iter().map(|path| format!("\"{path}\"")).collect()
+    } else if !paths.iter().all(|path| is_relay_config_path(path)) {
+        return format!("git diff {target_tree} {tree_sha}");
     } else {
         // The last two: Windows short names.
         ["relay.toml", RELAY_DIR, "relay~*", ".relay~*"]
@@ -502,6 +659,37 @@ fn missing_dependency(
     Ok(Vec::new())
 }
 
+/// The promoted branches that the target lacks and that shadow-main was built with. While they
+/// stay unmerged, new work is verified together with theirs, so that each promote to the target
+/// is refused once more (`KNOWN-LIMITS.md` 2.4).
+fn unmerged_in_shadow_base(
+    store: &dyn StateStore,
+    git: &dyn GitPlumbing,
+    plan: &PromotePlan,
+) -> Result<Vec<String>> {
+    let (true, Some(_), Some(shadow_base)) = (plan.moved, &plan.branch_tip, &plan.shadow_base)
+    else {
+        return Ok(Vec::new());
+    };
+    let root = git.repo_root();
+    let mut unmerged = Vec::new();
+    for (branch, promoted) in branches_missing_from(store, git, &plan.parent_commit)? {
+        let Some(from) = ancestry::merge_base(root, &plan.parent_commit, &promoted)? else {
+            continue;
+        };
+        let (Some(from), Some(theirs)) = (
+            ancestry::commit_tree_sha(root, &from)?,
+            ancestry::commit_tree_sha(root, &promoted)?,
+        ) else {
+            continue;
+        };
+        if from != theirs && sync::already_has(git, &from, shadow_base, &theirs)? {
+            unmerged.push(branch);
+        }
+    }
+    Ok(unmerged)
+}
+
 /// The promote that was refused.
 struct Refusal<'a> {
     target: &'a str,
@@ -510,6 +698,30 @@ struct Refusal<'a> {
 }
 
 impl Refusal<'_> {
+    /// What to add where the refusal will be back for as long as `branches` are unmerged.
+    fn rounds_come_back(&self, branches: &[String]) -> String {
+        if branches.is_empty() {
+            return String::new();
+        }
+        let target = self.target;
+        let names: Vec<String> = branches.iter().map(|b| format!("`{b}`")).collect();
+        let merges: Vec<String> = branches
+            .iter()
+            .map(|b| format!("`git merge {b}`"))
+            .collect();
+        let switch = if target == self.current_branch {
+            String::new()
+        } else {
+            format!("`git switch {target}`, ")
+        };
+        format!(
+            ". The work promoted to {} is not in `{target}`, and new checkpoints are verified \
+             with it, so this comes back until it is merged: {switch}{} ends it",
+            names.join(" and "),
+            merges.join(", ")
+        )
+    }
+
     /// The target lacks the work of `branches`. A conflict shows that the change needs it; a
     /// clean merge only shows that it was verified together with it.
     fn missing_branches_message(&self, plan: &PromotePlan, branches: &[String]) -> String {
@@ -912,57 +1124,18 @@ fn validate_selective_dependencies(
     Ok(())
 }
 
+/// The tree that a selective promote measures the workspace's work against: its last promoted
+/// state, else the tree it was made from. With a `rly ws sync` since then, that has what the
+/// sync brought in.
 fn find_workspace_promoted_base(
     store: &dyn StateStore,
     git: &dyn GitPlumbing,
     latest: &StateNode,
     promoted_set: &HashSet<String>,
 ) -> Result<String> {
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(latest.id.clone());
-    for parent_id in &latest.parents {
-        if visited.insert(parent_id.clone()) {
-            queue.push_back(parent_id.clone());
-        }
-    }
-
-    let mut best_promoted: Option<StateNode> = None;
-    while let Some(ancestor_id) = queue.pop_front() {
-        let Some(node) = store.get_state_node(&ancestor_id)? else {
-            continue;
-        };
-        if node.workspace_id != latest.workspace_id {
-            continue;
-        }
-        if node.verification.is_integrated() && promoted_set.contains(&node.id) {
-            let replace = match &best_promoted {
-                None => true,
-                Some(best) => (node.timestamp_ms, &node.id) > (best.timestamp_ms, &best.id),
-            };
-            if replace {
-                best_promoted = Some(node);
-            }
-            continue;
-        }
-        for parent_id in &node.parents {
-            if visited.insert(parent_id.clone()) {
-                queue.push_back(parent_id.clone());
-            }
-        }
-    }
-
-    if let Some(promoted) = best_promoted {
-        return Ok(promoted.git_tree_sha);
-    }
-
-    if let Some(ws) = store.get_workspace(&latest.workspace_id)? {
-        if !ws.base_tree_sha.trim().is_empty() {
-            return Ok(ws.base_tree_sha);
-        }
-    }
-
-    git.head_tree_sha()
+    sync::base_of(store, git, latest, |node| {
+        node.verification.is_integrated() && promoted_set.contains(&node.id)
+    })
 }
 
 fn build_provenance_trailers(
@@ -1004,15 +1177,49 @@ fn build_provenance_trailers(
         .join(", ");
 
     // Agents have a say in these values, and none may start a line, or a trailer, of its own.
-    [
-        ("Agent-Id", agent_ids),
-        ("Agent-Cli", agent_clis),
-        ("Team-Blueprint", team_blueprint),
-        ("Verified-By", verified_by),
-        ("Relay-State", relay_states),
-    ]
-    .map(|(key, value)| (key.to_string(), one_line(&value)))
-    .to_vec()
+    let values = [
+        agent_ids,
+        agent_clis,
+        team_blueprint,
+        verified_by,
+        relay_states,
+    ];
+    TRAILER_KEYS
+        .iter()
+        .zip(values)
+        .map(|(key, value)| (key.to_string(), one_line(&value)))
+        .collect()
+}
+
+/// The trailers of a promote commit, in their order.
+const TRAILER_KEYS: [&str; 5] = [
+    "Agent-Id",
+    "Agent-Cli",
+    "Team-Blueprint",
+    "Verified-By",
+    "Relay-State",
+];
+
+/// `body` with every line that starts like one of Relay's trailers indented, so that it cannot
+/// pass for one: the body is what an agent wrote as its intent. Anything that a reader may show
+/// as the start of a line counts as one.
+fn indent_trailer_lines(body: &str) -> String {
+    let body = body
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
+    let is_trailer = |line: &str| {
+        TRAILER_KEYS.iter().any(|key| {
+            let Some(start) = line.get(..key.len()) else {
+                return false;
+            };
+            start.eq_ignore_ascii_case(key) && line[key.len()..].trim_start().starts_with(':')
+        })
+    };
+    let lines = body.split('\n').map(|line| match is_trailer(line) {
+        true => format!("    {line}"),
+        false => line.to_string(),
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 fn format_commit_message(
@@ -1058,6 +1265,7 @@ fn format_commit_message(
         .collect::<Vec<_>>()
         .join("\n");
 
+    let body = indent_trailer_lines(&body);
     format!("{body}\n\n{trailer_block}\n")
 }
 
@@ -1092,6 +1300,35 @@ mod config_change_tests {
         }
         let message = config_change_message(&paths("relay.toml\r.relay/x"), "o", "n", "main", None);
         assert!(!message.contains(char::is_control), "{message:?}");
+    }
+
+    #[test]
+    fn a_link_is_followed_only_as_far_as_the_repository_goes() {
+        let follow = |root: &str, links: &[(&str, &str)], link: &str| {
+            let target_of = |path: &str| -> Result<Option<String>> {
+                let found = links.iter().find(|(from, _)| *from == path);
+                Ok(found.map(|(_, to)| to.to_string()))
+            };
+            follow_link(Path::new(root), link, &target_of).unwrap()
+        };
+        let one = |root: &str, target: &str| follow(root, &[("a/link", target)], "a/link");
+        let none: [&str; 0] = [];
+
+        assert_eq!(one("/repo", "../c"), ["c"]);
+        assert_eq!(one("/repo", "./d/../e"), ["a/e"]);
+        assert_eq!(one("/repo", ".."), [""]);
+        assert_eq!(one("/repo", "../../x"), none);
+        assert_eq!(one("/repo", "/etc/x"), none);
+        assert_eq!(one("/repo", "/repository/x"), none);
+        assert_eq!(one("/repo", "/repo/conf/x"), ["conf/x"]);
+        assert_eq!(one(r"\\?\C:\Repo", r"c:\repo\Conf"), ["conf"]);
+
+        // A folder on the way that is a link is passed, and counts.
+        let through = [("a/link", "../dir/file"), ("dir", "real")];
+        assert_eq!(follow("/repo", &through, "a/link"), ["dir", "real/file"]);
+        // A loop ends.
+        let looped = [("a", "b"), ("b", "a")];
+        assert!(follow("/repo", &looped, "a").len() <= MAX_LINK_HOPS + 1);
     }
 
     #[test]

@@ -305,6 +305,7 @@ impl Ui {
                 }
             }
             Update::FullState(node) => self.model.full_state = Some(*node),
+            Update::Connected { since_ms } => self.model.connected(since_ms),
             Update::Connection(connection) => self.model.connection = connection,
             Update::ActionDone { action, result } => {
                 self.model.in_flight.retain(|running| *running != action);

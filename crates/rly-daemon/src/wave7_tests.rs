@@ -22,7 +22,7 @@ use rly_core::{
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use crate::selfheal::AUTO_RUN_SLOW_RETRY_DELAY;
+use crate::selfheal::RetryDelays;
 use crate::slice3_tests::{
     eventually, gate_config, no_watcher, Fixture, SESSION, SESSION_TS_EDITED,
 };
@@ -58,7 +58,7 @@ impl Fixture {
         }
     }
 
-    fn team(&self, name: &str, agents: Vec<TeamAgentSpec>) -> TeamUpRequest {
+    pub(crate) fn team(&self, name: &str, agents: Vec<TeamAgentSpec>) -> TeamUpRequest {
         team_in(self.repo.path(), name, agents)
     }
 
@@ -889,7 +889,7 @@ async fn a_switch_can_ask_for_a_permission_mode() {
         let answer = fx.post_as(lead, ROUTE_TEAM_CONTROL, &request).await;
         assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
         let approval = fx.state.list_approvals().await.pop().expect("approval");
-        let text = format!("effort high, permission mode {shown}, asked with");
+        let text = format!("effort low, permission mode {shown}, asked with");
         assert!(approval.reason.contains(&text), "{}", approval.reason);
         let resolved = fx.state.resolve_approval(&approval.id, true).await;
         resolved.expect("approved");
@@ -1146,7 +1146,7 @@ fn link_folder(target: &Path, link: &Path) {
 }
 
 /// Nothing can create the shadow workspace while this file is where it belongs.
-fn block_gate(fx: &Fixture) -> std::path::PathBuf {
+pub(crate) fn block_gate(fx: &Fixture) -> std::path::PathBuf {
     let shadow = shadow_dir(fx.repo.path());
     if shadow.exists() {
         fs::remove_dir_all(&shadow).expect("remove shadow");
@@ -1155,12 +1155,12 @@ fn block_gate(fx: &Fixture) -> std::path::PathBuf {
     shadow
 }
 
-async fn run_error(fx: &Fixture) -> Value {
+pub(crate) async fn run_error(fx: &Fixture) -> Value {
     let status: Value = fx.get(ROUTE_GATE_STATUS, &[]).await;
     status["run_error"].clone()
 }
 
-async fn wait_for_attempts(fx: &Fixture, attempts: u64) -> Value {
+pub(crate) async fn wait_for_attempts(fx: &Fixture, attempts: u64) -> Value {
     eventually(&format!("{attempts} attempts"), || async {
         let error = run_error(fx).await;
         (error["attempts"].as_u64() >= Some(attempts)).then_some(error)
@@ -1199,7 +1199,7 @@ async fn a_gate_run_that_ends_in_an_error_is_shown_and_is_no_verdict() {
     }
 
     // After the quick attempts it says so on the bus, once, and goes on more slowly.
-    let slow = AUTO_RUN_SLOW_RETRY_DELAY.as_millis() as u64;
+    let slow = RetryDelays::default().slow.as_millis() as u64;
     let error = eventually("the slow attempts", || async {
         let error = run_error(&fx).await;
         let next = error["next_attempt_at_ms"].as_u64()?;

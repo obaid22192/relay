@@ -3,12 +3,12 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rly_core::{
-    AgentMessage, AgentStatus, AgentTelemetry, DaemonStatusResponse, GateCandidateResult,
-    GateRunError, GateRunOutcome, GateStatus, GovernanceMode, HandoffOutcome, HookPreEditResponse,
-    LeaseReleaseResponse, LeaseTouchResponse, LeasesResponse, PromoteResult, Result, RlyError,
-    RuntimeAgentInfo, SelfHealPhase, SelfHealResponse, SemanticAlert, SemanticLease, StateNode,
-    TeamBlueprint, TeamUpResponse, VerificationReport, VerificationState, WorkspaceEnv,
-    WorkspaceRecord,
+    AgentMessage, AgentStatus, AgentTelemetry, ApprovalKind, DaemonStatusResponse,
+    GateCandidateResult, GateRunError, GateRunOutcome, GateStatus, GovernanceMode, HandoffOutcome,
+    HookPreEditResponse, LeaseReleaseResponse, LeaseTouchResponse, LeasesResponse, PendingApproval,
+    PromoteResult, ResolveApprovalResponse, Result, RlyError, RuntimeAgentInfo, SelfHealPhase,
+    SelfHealResponse, SemanticAlert, SemanticLease, StateNode, TeamBlueprint, TeamUpResponse,
+    VerificationReport, VerificationState, WorkspaceEnv, WorkspaceRecord, WorkspaceSyncResponse,
 };
 use rly_mcp::hook_context_text;
 use rly_runtime::AGY_CONFINE_ENV;
@@ -25,6 +25,32 @@ pub struct InitOutput {
     pub shadow_main_ref: String,
     pub shadow_main_tree_sha: String,
     pub verify_cmd: String,
+}
+
+/// Structured output for `rly sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncOutput {
+    pub result: SyncResult,
+    /// The branch whose checkout a promote had left behind.
+    pub branch: Option<String>,
+    /// The commit the checkout is at now, when it was synced.
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncResult {
+    NothingToDo,
+    Synced,
+    /// The branch has other commits since, so what the promote left open does not fit any more.
+    MovedOn,
+}
+
+/// Structured output for `rly gate run --forget-reverify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgetReverifyOutput {
+    /// How many requests there were.
+    pub forgotten: usize,
 }
 
 /// Structured output for `rly rewind`.
@@ -320,6 +346,71 @@ fn format_gate_candidate(out: &mut String, item: &GateCandidateResult) {
     }
 }
 
+pub fn format_sync(out: &SyncOutput) -> String {
+    let branch = out.branch.as_deref().unwrap_or("?");
+    match out.result {
+        SyncResult::NothingToDo => {
+            "Nothing to do: no promote left the checkout behind.".to_string()
+        }
+        SyncResult::Synced => format!(
+            "The checkout of `{branch}` is at commit {} now.",
+            short_sha(out.commit.as_deref().unwrap_or("?"))
+        ),
+        SyncResult::MovedOn => format!(
+            "Nothing was changed: `{branch}` has moved on since the promote that left its checkout \
+             behind, so Relay cannot bring it in line any more.\n\
+             Next: `git status` shows what differs; `git restore --staged --worktree <files>` \
+             takes the version of the last commit."
+        ),
+    }
+}
+
+pub fn format_workspace_sync(synced: &WorkspaceSyncResponse) -> String {
+    let (name, branch) = (&synced.workspace_name, &synced.onto_branch);
+    let commit = short_sha(&synced.onto_commit);
+    if synced.up_to_date {
+        return format!("Workspace `{name}` is already up to date with `{branch}` ({commit}).");
+    }
+    let mut s = format!("Synced workspace `{name}` with `{branch}` ({commit}).\n");
+    if let Some(state) = &synced.state_id {
+        let _ = writeln!(s, "  New state: {state} (not queued for the gate)");
+    }
+    if synced.conflict_files.is_empty() {
+        let _ = write!(
+            s,
+            "Next: go on working, or `rly checkpoint {name} -m \"<summary>\" --ready` to have it \
+             verified."
+        );
+        return s;
+    }
+    let _ = writeln!(
+        s,
+        "Both sides changed the same place in {} file(s):",
+        synced.conflict_files.len()
+    );
+    for file in &synced.conflict_files {
+        // The name of a file is an agent's choice, and the text goes to a terminal.
+        let file: String = file.chars().filter(|c| !c.is_control()).collect();
+        let _ = writeln!(s, "  {file}");
+    }
+    let _ = write!(
+        s,
+        "Next: resolve the conflict markers (`<<<<<<<` to `>>>>>>>`) in them, then `rly checkpoint \
+         {name} -m \"<summary>\"`. A file without markers, such as an image, has the workspace's \
+         version."
+    );
+    s
+}
+
+pub fn format_forget_reverify(forgotten: usize) -> String {
+    let what = match forgotten {
+        0 => return "No re-verification was requested; nothing to forget.".to_string(),
+        1 => "1 requested re-verification".to_string(),
+        several => format!("{several} requested re-verifications"),
+    };
+    format!("Forgot {what}. The gate did not run. A refused `rly promote` asks again.")
+}
+
 pub fn format_gate_run(outcome: &GateRunOutcome) -> String {
     let mut s = String::new();
     let integrated = outcome
@@ -449,6 +540,20 @@ pub fn format_gate_status(status: &GateStatus) -> String {
     append_status_group(&mut s, "Integrated", &status.integrated_nodes, false);
     append_status_group(&mut s, "Failed", &status.failed_nodes, true);
     append_status_group(&mut s, "Conflict", &status.conflict_nodes, true);
+    if !status.reverifications.is_empty() {
+        let _ = writeln!(s, "Re-verifications (the last one per promote target):");
+        for note in &status.reverifications {
+            let _ = writeln!(
+                s,
+                "  - {} [{}] at {}: {}",
+                note.target_branch,
+                if note.passed { "PASSED" } else { "FAILED" },
+                format_timestamp_ms(note.finished_at_ms),
+                note.summary
+            );
+            let _ = writeln!(s, "    States:   {}", note.state_ids.join(", "));
+        }
+    }
     if !status.shadow_base_notes.is_empty() {
         let _ = writeln!(
             s,
@@ -602,6 +707,10 @@ pub fn restored_agents(status: &DaemonStatusResponse) -> impl Iterator<Item = &A
     })
 }
 
+/// What `AgentTelemetry::auto_handoff_off` means to the operator.
+pub const AUTO_HANDOFF_OFF: &str = "automatic handoff is off, because a fresh session was already \
+                                    at the limit; `rly handoff` still works";
+
 pub fn format_daemon_status(status: &DaemonStatusResponse) -> String {
     let mut s = String::new();
     let _ = writeln!(
@@ -636,6 +745,14 @@ pub fn format_daemon_status(status: &DaemonStatusResponse) -> String {
             agent.status,
             pid_str
         );
+        let telemetry = status.telemetry.iter();
+        for telemetry in telemetry.filter(|t| t.agent_id == agent.agent_id && t.auto_handoff_off) {
+            let _ = writeln!(
+                s,
+                "      context {:.0}%: {AUTO_HANDOFF_OFF}",
+                telemetry.utilization * 100.0
+            );
+        }
     }
     for agent in restored_agents(status) {
         // The response does not say which role it had.
@@ -665,6 +782,67 @@ pub fn format_daemon_status(status: &DaemonStatusResponse) -> String {
         }
     }
     s.trim_end().to_string()
+}
+
+pub fn approval_kind(kind: ApprovalKind) -> &'static str {
+    match kind {
+        ApprovalKind::ContextHandoff => "context handoff",
+        ApprovalKind::ComputeEscalation => "compute escalation",
+        ApprovalKind::WorkerSpawn => "worker spawn",
+        ApprovalKind::DecisionPin => "pinned decision",
+    }
+}
+
+/// What waits for the operator. The reasons are shown whole: they are what is being approved.
+pub fn format_approvals(waiting: &[PendingApproval]) -> String {
+    if waiting.is_empty() {
+        return "No approvals are waiting.".to_string();
+    }
+    let mut s = String::new();
+    let _ = writeln!(s, "Waiting for your approval: {}", waiting.len());
+    for approval in waiting {
+        let _ = writeln!(
+            s,
+            "\n{}  {}  agent={}  since {}",
+            approval.id,
+            approval_kind(approval.kind),
+            approval.agent_id,
+            format_timestamp_ms(approval.created_at_ms)
+        );
+        let _ = writeln!(s, "  {}", indent_continuation(&approval.reason, "  "));
+        if let Some(compute) = &approval.requested_compute {
+            let _ = writeln!(
+                s,
+                "  Compute: {}/{} [{}]",
+                compute.cli, compute.model, compute.effort
+            );
+        }
+    }
+    let _ = writeln!(
+        s,
+        "\nAnswer with `rly approvals approve <id>` or `rly approvals reject <id>`."
+    );
+    s.trim_end().to_string()
+}
+
+pub fn format_approval_answer(answer: &ResolveApprovalResponse) -> String {
+    let approval = &answer.approval;
+    let verdict = if approval.approved == Some(true) {
+        "Approved"
+    } else {
+        "Rejected"
+    };
+    let mut s = format!(
+        "{verdict} {} ({}, agent={})",
+        approval.id,
+        approval_kind(approval.kind),
+        approval.agent_id
+    );
+    if let Some(outcome) = &answer.handoff {
+        s.push('\n');
+        s.push_str(&format_handoff_outcome(outcome));
+    }
+    s
 }
 
 /// Text for a list entry: the lines after the first are indented by `indent`, empty ones not.
@@ -1072,6 +1250,24 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
 
+    #[test]
+    fn a_listed_file_cannot_send_control_characters_to_the_terminal() {
+        let said = format_workspace_sync(&WorkspaceSyncResponse {
+            workspace_id: "i".to_string(),
+            workspace_name: "ws-a".to_string(),
+            onto_branch: "main".to_string(),
+            onto_commit: "c".repeat(40),
+            up_to_date: false,
+            state_id: Some("01J".to_string()),
+            conflict_files: vec!["src/\u{1b}[2Ja\r\n\u{9b}31m\u{7}é.rs".to_string()],
+        });
+        assert!(said.contains("\n  src/[2Ja31mé.rs\n"), "{said:?}");
+        assert!(
+            !said.contains(|c: char| c.is_control() && c != '\n'),
+            "{said:?}"
+        );
+    }
+
     fn sample_workspace(name: &str, port_offset: u16, head: Option<&str>) -> WorkspaceRecord {
         WorkspaceRecord {
             id: name.to_string(),
@@ -1150,6 +1346,53 @@ mod tests {
             "    - worker-b [claude/haiku low] status=stopped pid=- tokens=1234000 cost=$1.25 \
                    handoffs=1\n";
         assert!(text.contains(row), "{text}");
+    }
+
+    /// `KNOWN-LIMITS.md` 5.4.
+    #[test]
+    fn daemon_status_says_which_agent_gets_no_automatic_handoff() {
+        let mut status = crate::tui::busy_status();
+        assert!(!format_daemon_status(&status).contains("automatic handoff"));
+
+        status.telemetry[1].auto_handoff_off = true;
+        let text = format_daemon_status(&status);
+        assert_eq!(
+            text.matches("automatic handoff is off").count(),
+            1,
+            "{text}"
+        );
+        let mut lines = text
+            .lines()
+            .skip_while(|line| !line.contains("- worker-b "));
+        let after = lines.nth(1).unwrap();
+        assert!(
+            after.contains("context 90%: automatic handoff is off"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn approvals_show_the_whole_reason_and_how_to_answer() {
+        assert_eq!(format_approvals(&[]), "No approvals are waiting.");
+
+        let mut approval = crate::tui::busy_status().pending_approvals.remove(0);
+        approval.reason = format!("[Relay] first\n[Relay] \"{} END\"", "x".repeat(396));
+        approval.requested_compute = Some(ComputeProfile {
+            cli: "claude".to_string(),
+            model: "opus".to_string(),
+            effort: rly_core::EffortLevel::High,
+        });
+        let text = format_approvals(std::slice::from_ref(&approval));
+        for part in [
+            "Waiting for your approval: 1",
+            "01JAPPROVAL1  context handoff  agent=worker-b",
+            "\n  [Relay] first\n  [Relay] \"xxx",
+            "x END\"",
+            "Compute: claude/opus [high]",
+            "`rly approvals approve <id>`",
+        ] {
+            assert!(text.contains(part), "`{part}` is missing in:\n{text}");
+        }
     }
 
     #[test]
@@ -1410,6 +1653,7 @@ mod tests {
             conflict_nodes: Vec::new(),
             run_error: None,
             shadow_base_notes: Vec::new(),
+            reverifications: Vec::new(),
         };
         let text = format_gate_status(&status);
         assert!(text.contains("Shadow main:      aaaabbbbccccdddd"));
@@ -1419,6 +1663,33 @@ mod tests {
         assert!(text.contains("Conflict (0):"));
         assert!(!text.contains("No verdict"));
         assert!(!text.contains("Promoted work"));
+
+        assert!(!text.contains("Re-verifications"));
+
+        // 2.12: a re-verification is the verdict of no state, so it has its own section.
+        let note = |target: &str, passed: bool, summary: &str| rly_core::ReverificationNote {
+            target_branch: target.to_string(),
+            state_ids: vec!["01JFIRST".to_string(), "01JSECOND".to_string()],
+            passed,
+            summary: summary.to_string(),
+            finished_at_ms: 0,
+        };
+        let status = GateStatus {
+            reverifications: vec![
+                note("main", false, "cargo test: exit 101"),
+                note("release", true, "exit 0"),
+            ],
+            ..status
+        };
+        let text = format_gate_status(&status);
+        for part in [
+            "Re-verifications (the last one per promote target):\n  - main [FAILED] at 1970-",
+            ": cargo test: exit 101\n    States:   01JFIRST, 01JSECOND\n  - release [PASSED] at ",
+            ": exit 0\n",
+            "Failed (0):",
+        ] {
+            assert!(text.contains(part), "`{part}` is missing in:\n{text}");
+        }
 
         // 2.7, 2.9: what the shadow base leaves out is said.
         let status = GateStatus {
@@ -1444,6 +1715,7 @@ mod tests {
             failed_nodes: Vec::new(),
             conflict_nodes: Vec::new(),
             shadow_base_notes: Vec::new(),
+            reverifications: Vec::new(),
             run_error: Some(GateRunError {
                 error: "Git error: first\nRelay: this command ran confined. Set `[verification] \
                         sandbox = \"off\"` in relay.toml.\n"

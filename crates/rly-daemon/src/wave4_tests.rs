@@ -12,7 +12,7 @@ use rly_core::{
     new_ulid, write_default_config, AgentRole, ApiErrorBody, ApiHandoffRequest, Caller,
     ContextPolicy, GitCliPlumbing, GitPlumbing, GovernanceMode, HandoffTrigger,
     HookPreEditResponse, LeaseReleaseRequest, LeaseReleaseResponse, PromoteApiRequest,
-    PromoteResult, RelayConfig, RlyError, SelfHealPhase, StreamEvent, TelemetryConfig,
+    PromoteResult, RelayConfig, RlyError, SelfHealPhase, StateStore, StreamEvent, TelemetryConfig,
     TelemetryIngestRequest, TelemetryIngestResponse, TokenUsage, VerificationState,
     WorkspaceStatus, CHANNEL_GATE_EVENTS, CHANNEL_HANDOFFS, DAEMON_NS_OPEN_PROMPTS,
     DAEMON_NS_RELEASED_FILES, DAEMON_NS_SELF_HEAL, RELAY_CONFIG_FILE, ROUTE_GATE_RUN,
@@ -432,7 +432,7 @@ impl Fixture {
         self.finish_turn(agent, false, Some(closing)).await;
     }
 
-    async fn triggers(&self) -> Vec<HandoffTrigger> {
+    pub(crate) async fn triggers(&self) -> Vec<HandoffTrigger> {
         let calls = self.mock.handoff_calls.read().await;
         calls.iter().map(|call| call.trigger).collect()
     }
@@ -465,7 +465,7 @@ impl Fixture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_context_handoff_that_does_not_help_is_not_repeated() {
     use HandoffTrigger::{
-        AgentRequested, ConsecutiveGateFailures, ContextThreshold, UserRequested,
+        AgentRequested, ComputeEscalation, ConsecutiveGateFailures, ContextThreshold, UserRequested,
     };
 
     let fx = Fixture::start(no_watcher(lease_config())).await;
@@ -488,6 +488,8 @@ async fn a_context_handoff_that_does_not_help_is_not_repeated() {
     }
     assert_eq!(fx.notices("dm:lead-1"), notices);
     assert!(fx.telemetry("worker-1").await.compact_triggered);
+    assert!(fx.telemetry("worker-1").await.auto_handoff_off);
+    assert!(!fx.telemetry("lead-1").await.auto_handoff_off);
 
     // Gate failures still hand it off. That, or the agent's own wish, changes nothing about it.
     for _ in 0..2 {
@@ -500,17 +502,36 @@ async fn a_context_handoff_that_does_not_help_is_not_repeated() {
     assert_eq!(fx.triggers().await, expected);
     assert_eq!(fx.notices(CHANNEL_HANDOFFS).len(), 1);
 
-    // A person's handoff turns it on again, to be found useless once more.
+    // Nor does a person's: the fresh session is as full as the others.
     fx.handoff_by(UserRequested).await;
     for _ in 0..3 {
         fx.turn("worker-1", &[44_000]).await;
     }
-    expected.extend([UserRequested, ContextThreshold]);
+    expected.push(UserRequested);
+    assert_eq!(fx.triggers().await, expected);
+    assert_eq!(fx.notices(CHANNEL_HANDOFFS).len(), 1);
+
+    // Another model may have another window, so it is tried again, and found useless once more.
+    let switch = serde_json::json!({ "cli": "claude", "model": "other" });
+    let switch = serde_json::from_value(switch).expect("compute request");
+    let switched = fx.state.compute_switch_agent("worker-1", switch).await;
+    switched.expect("switch");
+    assert!(!fx.telemetry("worker-1").await.auto_handoff_off);
+    for _ in 0..3 {
+        fx.turn("worker-1", &[44_000]).await;
+    }
+    expected.extend([ComputeEscalation, ContextThreshold]);
     assert_eq!(fx.triggers().await, expected);
     assert_eq!(fx.notices(CHANNEL_HANDOFFS).len(), 2);
 
-    // So does a new start, here with a policy that leaves room.
+    // The next daemon still shows it.
+    let fx = fx.restart().await;
+    assert!(fx.telemetry("worker-1").await.auto_handoff_off);
+    let mut expected = Vec::new();
+
+    // A new start turns it on, here with a policy that leaves room.
     fx.spawn("worker-1").await;
+    assert!(!fx.telemetry("worker-1").await.auto_handoff_off);
     fx.compact_at("worker-1", 0.1).await;
     fx.turn("worker-1", &[44_000, 90_000]).await;
     assert_eq!(fx.triggers().await, expected);
@@ -973,7 +994,6 @@ async fn shutdown_cancels_a_running_verification() {
     .await;
     assert!(is_pid_alive(verifier));
 
-    let state = fx.state.clone();
     let started = Instant::now();
     let repo = fx.stop().await;
     let elapsed = started.elapsed();
@@ -982,17 +1002,17 @@ async fn shutdown_cancels_a_running_verification() {
     let response = request.await.expect("join").expect("response");
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-    // Not judged, not reported, and no longer startable on this daemon.
-    let stored = state.store.get_state_node(&node.id).expect("get node");
+    // Not judged and not reported.
+    let store = crate::stopping::open_store(repo.path()).expect("open store");
+    let stored = store.get_state_node(&node.id).expect("get node");
     let stored = stored.expect("node").verification;
     assert!(matches!(stored, VerificationState::Queued), "{stored:?}");
-    let runs = state.store.list_verification_runs(Some(&node.id));
+    let runs = store.list_verification_runs(Some(&node.id));
     assert!(runs.expect("runs").is_empty());
-    let messages = state.store.list_messages(Some(CHANNEL_GATE_EVENTS));
+    let messages = store.list_messages(Some(CHANNEL_GATE_EVENTS));
     let messages = messages.expect("messages");
     assert!(!messages.iter().any(|m| m.body.contains(SELF_HEAL_TAG)));
-    assert!(state.gate_run().await.is_err());
-    drop(state);
+    drop(store);
 
     replace_config(repo.path(), &gate_config(true, 3));
     let fx = Fixture::start_in(repo).await;

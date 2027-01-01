@@ -882,12 +882,12 @@ async fn a_rewind_leaves_the_dependency_links_of_a_workspace_in_place() {
 
 /// Stops the next snapshot of a workspace that has a new `held.txt`, until [`Self::release`]: a
 /// filter that waits for a file. So another command can be started while that snapshot runs.
-struct HeldSnapshot {
+pub(crate) struct HeldSnapshot {
     marks: tempfile::TempDir,
 }
 
 impl HeldSnapshot {
-    fn new(repo_root: &std::path::Path) -> Self {
+    pub(crate) fn new(repo_root: &std::path::Path) -> Self {
         let marks = tempfile::tempdir().expect("marks");
         let mark = |name: &str| marks.path().join(name).to_string_lossy().replace('\\', "/");
         // It ends with the folder of its marks too, so a failed test leaves no process.
@@ -900,14 +900,14 @@ impl HeldSnapshot {
         Self { marks }
     }
 
-    async fn reached(&self) {
+    pub(crate) async fn reached(&self) {
         eventually("the held snapshot", || async {
             self.marks.path().join("reached").exists().then_some(())
         })
         .await;
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         std::fs::write(self.marks.path().join("go"), "").expect("let the snapshot go on");
     }
 }

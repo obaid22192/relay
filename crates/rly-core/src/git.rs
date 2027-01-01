@@ -8,7 +8,7 @@ use std::process::{Command, Output, Stdio};
 
 use crate::error::{Result, RlyError};
 use crate::traits::{GitPlumbing, INDEXES_SUBDIR, NODES_REF_PREFIX, RELAY_DIR};
-use crate::types::{ConflictDetail, MergeTreeOutcome};
+use crate::types::{ChangedEntry, ConflictDetail, MergeTreeOutcome};
 
 const MAX_CONFLICT_MARKER_BYTES: usize = 16 * 1024;
 
@@ -350,12 +350,15 @@ impl GitCliPlumbing {
     }
 
     /// `git add -A` that leaves `junctions` (from [`Self::snapshot_junctions`]) out of the
-    /// index, together with anything the index held at those paths before.
+    /// index, together with anything the index held at those paths before, and that leaves
+    /// `kept` (files from [`Self::snapshot_outside_links`]) as the index has them: not there,
+    /// or the file Relay recorded at that path before.
     fn stage_all_except(
         &self,
         index_id: &str,
         work_tree: &Path,
         junctions: &[String],
+        kept: &[String],
     ) -> Result<()> {
         // `git add` looks into a nested repository whose gitlink is in the index, with that
         // repository's own configuration, and so runs the `filter.*.clean` programs it names:
@@ -364,7 +367,7 @@ impl GitCliPlumbing {
         // nothing.
         let links = self.gitlinks(index_id, work_tree, junctions)?;
         self.update_gitlinks(index_id, work_tree, &["--assume-unchanged"], &links)?;
-        self.add_all_except(index_id, work_tree, junctions)?;
+        self.add_all_except(index_id, work_tree, junctions, kept)?;
         self.update_gitlinks(index_id, work_tree, &["--no-assume-unchanged"], &links)?;
         self.update_gitlinks(index_id, work_tree, &["--add", "--remove"], &links)
     }
@@ -411,17 +414,23 @@ impl GitCliPlumbing {
         check_git_output(&args, output).map(drop)
     }
 
-    fn add_all_except(&self, index_id: &str, work_tree: &Path, junctions: &[String]) -> Result<()> {
-        if junctions.is_empty() {
+    fn add_all_except(
+        &self,
+        index_id: &str,
+        work_tree: &Path,
+        junctions: &[String],
+        kept: &[String],
+    ) -> Result<()> {
+        if junctions.is_empty() && kept.is_empty() {
             self.run_worktree_checked(index_id, work_tree, &["add", "-A"])?;
             return Ok(());
         }
-        let path_list = |first: Option<&str>, magic: &str| {
+        let path_list = |first: Option<&str>, magic: &str, paths: &[&String]| {
             let mut list = Vec::new();
             for spec in first
                 .map(str::to_string)
                 .into_iter()
-                .chain(junctions.iter().map(|path| format!(":({magic}){path}")))
+                .chain(paths.iter().map(|path| format!(":({magic}){path}")))
             {
                 list.extend_from_slice(spec.as_bytes());
                 list.push(0);
@@ -431,9 +440,13 @@ impl GitCliPlumbing {
         let from_stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
 
         let add = ["add", "-A", from_stdin[0], from_stdin[1]];
-        let input = path_list(Some(":(top)"), "top,exclude,literal");
+        let not_added: Vec<&String> = junctions.iter().chain(kept).collect();
+        let input = path_list(Some(":(top)"), "top,exclude,literal", &not_added);
         let output = self.run_worktree_with_stdin(index_id, work_tree, &add, &input)?;
         check_git_output(&add, output)?;
+        if junctions.is_empty() {
+            return Ok(());
+        }
 
         let forget = [
             "rm",
@@ -445,7 +458,8 @@ impl GitCliPlumbing {
             from_stdin[0],
             from_stdin[1],
         ];
-        let input = path_list(None, "top,literal");
+        let forgotten: Vec<&String> = junctions.iter().collect();
+        let input = path_list(None, "top,literal", &forgotten);
         let output = self.run_worktree_with_stdin(index_id, work_tree, &forget, &input)?;
         check_git_output(&forget, output)?;
         Ok(())
@@ -572,7 +586,7 @@ impl GitCliPlumbing {
         for junction in self.junctions_in_the_way_of(work_tree, tree_sha)? {
             remove_junction(&to_fs_path(&work_tree.join(&junction)))?;
         }
-        self.stage_all_except(index_id, work_tree, &[])?;
+        self.stage_all_except(index_id, work_tree, &[], &[])?;
         self.run_worktree_checked(
             index_id,
             work_tree,
@@ -684,6 +698,61 @@ impl GitPlumbing for GitCliPlumbing {
         Ok(files)
     }
 
+    fn changed_entries(&self, old_tree: &str, new_tree: &str) -> Result<Vec<ChangedEntry>> {
+        let args = [
+            "diff-tree",
+            "-r",
+            "-z",
+            "--raw",
+            "--no-renames",
+            "--no-abbrev",
+            // `ignore = all` for a submodule in the checkout's `.gitmodules` would hide its
+            // change.
+            "--ignore-submodules=none",
+            old_tree,
+            new_tree,
+        ];
+        let output = self.run_repo_raw(&args)?;
+        if !output.status.success() {
+            return Err(RlyError::Git {
+                command: format!("git {}", args.join(" ")),
+                exit_code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        // `:<old mode> <new mode> <old id> <new id> <status>` NUL `<path>` NUL, and so on.
+        let mut fields = output.stdout.split(|&b| b == 0);
+        let mut entries = Vec::new();
+        while let Some(header) = fields.next() {
+            if header.is_empty() {
+                continue;
+            }
+            let header = String::from_utf8_lossy(header);
+            let mut parts = header.trim_start_matches(':').split(' ');
+            let (Some(old_mode), Some(new_mode), Some(old_id), Some(new_id), Some(path)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                fields.next(),
+            ) else {
+                return Err(RlyError::Git {
+                    command: format!("git {}", args.join(" ")),
+                    exit_code: output.status.code(),
+                    stderr: format!("unexpected line: {header}"),
+                });
+            };
+            entries.push(ChangedEntry {
+                path: String::from_utf8_lossy(path).into_owned(),
+                old_mode: old_mode.to_string(),
+                new_mode: new_mode.to_string(),
+                old_id: old_id.to_string(),
+                new_id: new_id.to_string(),
+            });
+        }
+        Ok(entries)
+    }
+
     fn read_tree_file(&self, tree_sha: &str, file_path: &str) -> Result<Option<String>> {
         let spec = format!("{tree_sha}:{}", file_path.replace('\\', "/"));
         let output = self.run_repo_raw(&["cat-file", "blob", &spec])?;
@@ -708,9 +777,9 @@ impl GitPlumbing for GitCliPlumbing {
         let _one_at_a_time = lock.lock().unwrap_or_else(|e| e.into_inner());
 
         // A junction is left out of the snapshot: what is behind it is not the workspace's.
-        let mut left_out = self.snapshot_junctions(workspace_id, work_tree)?;
+        let junctions = self.snapshot_junctions(workspace_id, work_tree)?;
         let mut notes = Vec::new();
-        for junction in &left_out {
+        for junction in &junctions {
             let spec = format!(":(top,literal){junction}");
             let tracked =
                 self.run_worktree_checked(workspace_id, work_tree, &["ls-files", "-z", &spec])?;
@@ -722,16 +791,18 @@ impl GitPlumbing for GitCliPlumbing {
                 ));
             }
         }
-        // So is a file that is also a file outside the workspace.
-        for file in self.snapshot_outside_links(workspace_id, work_tree, &left_out)? {
+        // So is a file that is also a file outside the workspace. Where Relay had a file at
+        // that path, the recorded file stays as it was: recording it as deleted would take it
+        // off the branch with the next promote.
+        let outside = self.snapshot_outside_links(workspace_id, work_tree, &junctions)?;
+        for file in &outside {
             notes.push(format!(
                 "`{file}` is a hard link to a file outside the workspace, so it is left out \
-                 (and recorded as deleted if Relay had a file there). Copy the file instead."
+                 (if Relay had a file there, that one is kept as it was). Copy the file instead."
             ));
-            left_out.push(file);
         }
         self.note_left_out(workspace_id, notes);
-        self.stage_all_except(workspace_id, work_tree, &left_out)?;
+        self.stage_all_except(workspace_id, work_tree, &junctions, &outside)?;
         let tree_sha = self
             .run_worktree_checked(workspace_id, work_tree, &["write-tree"])?
             .trim()
@@ -1294,6 +1365,87 @@ mod tests {
         (dir, git)
     }
 
+    /// A tree made with `mktree` out of `(mode, kind, id, name)` lines.
+    fn tree_of(git: &GitCliPlumbing, lines: &[(&str, &str, &str, &str)]) -> String {
+        let text: String = lines
+            .iter()
+            .map(|(mode, kind, id, name)| format!("{mode} {kind} {id}\t{name}\n"))
+            .collect();
+        git_with_stdin(git, &["mktree"], text.as_bytes())
+    }
+
+    /// The trimmed output of a Git command in the test repository that reads `input`.
+    fn git_with_stdin(git: &GitCliPlumbing, args: &[&str], input: &[u8]) -> String {
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(git.repo_root())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn changed_entries_lists_a_change_of_mode_alone_and_both_sides_of_each_path() {
+        let (_dir, git) = init_test_repo();
+        let one = git_with_stdin(&git, &["hash-object", "-w", "--stdin"], b"one");
+        let two = git_with_stdin(&git, &["hash-object", "-w", "--stdin"], b"two");
+        let (one, two) = (one.as_str(), two.as_str());
+        let inner_old = tree_of(&git, &[("100644", "blob", one, "deep.txt")]);
+        let inner_new = tree_of(&git, &[("100644", "blob", two, "deep.txt")]);
+        let old = tree_of(
+            &git,
+            &[
+                ("100644", "blob", one, "gone.txt"),
+                ("100644", "blob", one, "relay.toml"),
+                ("100644", "blob", one, "same.txt"),
+                ("040000", "tree", &inner_old, "sub"),
+            ],
+        );
+        let new = tree_of(
+            &git,
+            &[
+                ("100644", "blob", two, "new file.txt"),
+                ("120000", "blob", one, "relay.toml"),
+                ("100644", "blob", one, "same.txt"),
+                ("040000", "tree", &inner_new, "sub"),
+            ],
+        );
+
+        let entries = git.changed_entries(&old, &new).unwrap();
+
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["gone.txt", "new file.txt", "relay.toml", "sub/deep.txt"]
+        );
+        let gone = &entries[0];
+        assert_eq!(
+            (gone.old_mode.as_str(), gone.new_mode.as_str()),
+            ("100644", "000000")
+        );
+        assert_eq!(gone.old_id, one);
+        assert!(gone.new_id.chars().all(|c| c == '0'), "{gone:?}");
+        let link = &entries[2];
+        assert!(
+            link.is_mode_change_only() && link.is_link_on_either_side(),
+            "{link:?}"
+        );
+        let deep = &entries[3];
+        assert!(
+            !deep.is_mode_change_only() && !deep.is_link_on_either_side(),
+            "{deep:?}"
+        );
+        assert_eq!((deep.old_id.as_str(), deep.new_id.as_str()), (one, two));
+
+        assert!(git.changed_entries(&old, &old).unwrap().is_empty());
+        assert!(git.changed_entries(&old, "not-a-tree").is_err());
+    }
+
     #[test]
     fn update_ref_if_swaps_only_on_expected_value() {
         let (_dir, git) = init_test_repo();
@@ -1547,6 +1699,24 @@ mod tests {
         fs::write(ws_b.join("README.md"), "conflicting B\n").unwrap();
         let tree_b_conflict = git.checkpoint_tree("ws-b", &ws_b, "SB2").unwrap();
 
+        // For a workspace: the tree with the markers in it, and the files to resolve.
+        let (with_markers, files) = git
+            .merge_trees_with_markers(&base_tree, &tree_a, &tree_b_conflict)
+            .unwrap();
+        assert_eq!(files, ["README.md"]);
+        let readme = git.read_tree_file(&with_markers, "README.md").unwrap();
+        let readme = readme.expect("README.md in the merged tree");
+        assert!(
+            readme.contains("<<<<<<<") && readme.contains("conflicting B"),
+            "{readme}"
+        );
+        assert!(readme.contains("updated by A"), "{readme}");
+        // What did not conflict is merged.
+        let lib = git.read_tree_file(&with_markers, "src/lib.rs").unwrap();
+        assert!(lib.unwrap().contains("99"));
+        let clean = git.merge_trees_with_markers(&base_tree, &tree_a, &tree_b);
+        assert_eq!(clean.unwrap(), (merged_tree.clone(), Vec::new()));
+
         let conflict = git
             .merge_trees_in_memory(&base_tree, &tree_a, &tree_b_conflict)
             .unwrap();
@@ -1657,9 +1827,22 @@ mod tests {
 
         let tree = git.checkpoint_tree("ws-links", &ws_path, "SL1").unwrap();
         let files = git.list_tracked_files(&tree).unwrap();
+        // The file Relay had at the path of a link stays as it was: recorded as deleted, a
+        // promote would take it off the branch.
         assert_eq!(
             files,
-            vec![".gitignore", "a.txt", "b.txt", "c.txt", "src/lib.rs"]
+            vec![
+                ".gitignore",
+                "README.md",
+                "a.txt",
+                "b.txt",
+                "c.txt",
+                "src/lib.rs"
+            ]
+        );
+        assert_eq!(
+            git.read_tree_file(&tree, "README.md").unwrap(),
+            git.read_tree_file(&head_tree, "README.md").unwrap()
         );
         let objects = git.run_repo_checked(&["rev-list", "--objects", &tree]);
         assert!(!objects.unwrap().contains("leak.json"));

@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rly_core::{
     daemon_lock_path, daemon_log_path, default_workspace_driver, ensure_relay_dirs,
@@ -14,15 +15,16 @@ use rly_core::{
     ApiHandoffRequest, BusMessagesQuery, BusSendRequest, CheckpointApiRequest, ComputeProfile,
     ContextPolicy, DaemonLockInfo, EffortLevel, ForkApiRequest, GateRunOutcome, GateStatus,
     GitCliPlumbing, GitPlumbing, GovernanceMode, HandoffTrigger, HookPreEditRequest,
-    HookPreEditResponse, LeaseReleaseRequest, LeaseTouchRequest, LeasesQuery, PromoteApiRequest,
-    PromoteCompiler, PromoteRequest, PromoteResult, RelayConfig, Result, RewindApiRequest,
-    RlyError, ShadowGate, SpawnAgentRequest, SqliteStateStore, StateNode, StateStore,
-    TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest, VerificationState, WorkspaceDriver,
-    WorkspaceEnv, WorkspaceRecord, WorkspaceStatus, CHANNEL_TEAM_DECISIONS, DEFAULT_DAEMON_HOST,
+    HookPreEditResponse, LeaseReleaseRequest, LeaseTouchRequest, LeasesQuery, PendingApproval,
+    PromoteApiRequest, PromoteCompiler, PromoteRequest, PromoteResult, RelayConfig,
+    ResolveApprovalRequest, Result, RewindApiRequest, RlyError, ShadowGate, SpawnAgentRequest,
+    SqliteStateStore, StateNode, StateStore, TeamAgentSpec, TeamBlueprint, TeamMeta, TeamUpRequest,
+    VerificationState, WorkspaceDriver, WorkspaceEnv, WorkspaceRecord, WorkspaceStatus,
+    WorkspaceSyncRequest, WorkspaceSyncResponse, CHANNEL_TEAM_DECISIONS, DEFAULT_DAEMON_HOST,
     ENV_AGENT_TOKEN, RELAY_CONFIG_FILE, ROUTE_UI, SHADOW_MAIN_REF,
 };
 use rly_daemon::DaemonConfig;
-use rly_gate::ShadowGateEngine;
+use rly_gate::{CheckoutRetry, ShadowGateEngine};
 use rly_mcp::{
     agy_pre_edit_output, claude_pre_edit_output, parse_hook_stdin_json, run_hook_post_edit,
     run_hook_pre_edit_request, run_mcp_stdio, safe_allow_response, workspace_from_file_path,
@@ -32,24 +34,39 @@ use rly_runtime::permission_mode_args;
 
 use crate::browser::{self, RedirectFile, REDIRECT_LIFETIME};
 use crate::cli::{
-    AlertsArgs, AttachArgs, BusCommand, BusReadArgs, BusSendArgs, CheckpointArgs, Cli, Commands,
-    ComputeArgs, DaemonCommand, ForkArgs, GateArgs, GateCommand, HandoffArgs, HookCommand,
-    HookEditArgs, HookFormat, InitArgs, LeasesArgs, LeasesCommand, LeasesFilterArgs, LogArgs,
-    McpCommand, McpServeArgs, PromoteArgs, RewindArgs, RunArgs, TeamCommand, TeamCreateArgs,
-    TeamExportArgs, TuiArgs, UiArgs, UpArgs, WsCommand, WsCreateArgs, WsEnvArgs,
+    AlertsArgs, ApprovalsArgs, ApprovalsCommand, AttachArgs, BusCommand, BusReadArgs, BusSendArgs,
+    CheckpointArgs, Cli, Commands, ComputeArgs, DaemonCommand, ForkArgs, GateArgs, GateCommand,
+    GateRunArgs, HandoffArgs, HookCommand, HookEditArgs, HookFormat, InitArgs, LeasesArgs,
+    LeasesCommand, LeasesFilterArgs, LogArgs, McpCommand, McpServeArgs, PromoteArgs, RewindArgs,
+    RunArgs, TeamCommand, TeamCreateArgs, TeamExportArgs, TuiArgs, UiArgs, UpArgs, WsCommand,
+    WsCreateArgs, WsEnvArgs,
 };
 use crate::format::{
-    explain_promote_refusal, format_agent_spawned, format_alerts, format_bus_message,
-    format_bus_messages, format_checkpoint, format_daemon_status, format_daemon_stop,
-    format_daemon_stopped, format_gate_run, format_gate_status, format_handoff_outcome,
-    format_hook_pre_edit, format_init, format_lease_release, format_lease_touch, format_leases,
-    format_log, format_promote, format_rewind, format_self_heal, format_semantic_summary,
-    format_team_created, format_team_export, format_team_list, format_team_up,
-    format_workspace_created, format_workspace_env, format_workspace_list, to_pretty_json,
-    AttachOutput, DaemonStopOutput, DaemonStoppedOutput, InitOutput, RewindOutput,
-    TeamCreateOutput, TeamExportOutput,
+    explain_promote_refusal, format_agent_spawned, format_alerts, format_approval_answer,
+    format_approvals, format_bus_message, format_bus_messages, format_checkpoint,
+    format_daemon_status, format_daemon_stop, format_daemon_stopped, format_forget_reverify,
+    format_gate_run, format_gate_status, format_handoff_outcome, format_hook_pre_edit, format_init,
+    format_lease_release, format_lease_touch, format_leases, format_log, format_promote,
+    format_rewind, format_self_heal, format_semantic_summary, format_sync, format_team_created,
+    format_team_export, format_team_list, format_team_up, format_workspace_created,
+    format_workspace_env, format_workspace_list, format_workspace_sync, to_pretty_json,
+    AttachOutput, DaemonStopOutput, DaemonStoppedOutput, ForgetReverifyOutput, InitOutput,
+    RewindOutput, SyncOutput, SyncResult, TeamCreateOutput, TeamExportOutput,
 };
 use crate::tui::{self, Theme};
+
+/// How long a request may take before the command says what it is waiting for.
+const SLOW_REQUEST: Duration = Duration::from_secs(3);
+/// How long `rly daemon stop` waits for the end: a little more than all the limits together that
+/// `rlyd` has for its own waits when it stops (60 s of them for closing the database).
+const STOP_LIMIT: Duration = Duration::from_secs(120);
+/// How long `rly up` waits for an `rlyd` that is closing already.
+const PREDECESSOR_LIMIT: Duration = Duration::from_secs(30);
+/// How long a new `rlyd` may take to serve. It waits about 20 s itself when the one before it has
+/// the database locked.
+const START_LIMIT: Duration = Duration::from_secs(30);
+/// The same once it has ended: another `rly up` may have started the one that serves.
+const START_LIMIT_ENDED: Duration = Duration::from_secs(5);
 
 pub async fn dispatch(cli: Cli) -> Result<String> {
     let json = cli.json;
@@ -91,6 +108,28 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
                         to_pretty_json(&workspaces)
                     } else {
                         Ok(format_workspace_list(&workspaces))
+                    }
+                }
+                WsCommand::Sync(args) => {
+                    let request = WorkspaceSyncRequest {
+                        workspace: args.workspace,
+                        onto: args.onto,
+                    };
+                    // A live daemon knows whose workspace it is, and keeps checkpoints out.
+                    let synced = match DaemonHttpClient::caller_connect_if_live(&repo_root).await? {
+                        Some(client) => {
+                            let what = format!("sync workspace {}", request.workspace);
+                            say_if_slow(&what, client.sync_workspace(&request)).await?
+                        }
+                        None => {
+                            let git = GitCliPlumbing::new(&repo_root)?;
+                            ws_sync_with(&request, &store, &git, &config)?
+                        }
+                    };
+                    if json {
+                        to_pretty_json(&synced)
+                    } else {
+                        Ok(format_workspace_sync(&synced))
                     }
                 }
                 WsCommand::Env(args) => {
@@ -159,10 +198,26 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
         Commands::Gate(GateArgs {
             command: GateCommand::Heal,
         }) => cmd_gate_heal(&repo_root, json).await,
+        Commands::Gate(GateArgs {
+            command:
+                GateCommand::Run(GateRunArgs {
+                    forget_reverify: true,
+                }),
+        }) => {
+            require_initialized(&repo_root)?;
+            // The requests are in the store only, so a running daemon need not be asked.
+            let store = SqliteStateStore::open(&relay_db_path(&repo_root))?;
+            let forgotten = rly_gate::forget_reverify_requests(&store)?;
+            if json {
+                to_pretty_json(&ForgetReverifyOutput { forgotten })
+            } else {
+                Ok(format_forget_reverify(forgotten))
+            }
+        }
         Commands::Gate(gate_args) => {
             require_initialized(&repo_root)?;
             // A live daemon owns `.relay/shadow`; a second engine would compete for it.
-            if matches!(gate_args.command, GateCommand::Run) {
+            if matches!(gate_args.command, GateCommand::Run(_)) {
                 let live = DaemonHttpClient::operator_connect_if_live(&repo_root).await?;
                 if let Some(client) = live {
                     return render_gate_run(&client.gate_run().await?, json);
@@ -180,7 +235,7 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
             let engine = ShadowGateEngine::new(&repo_root, store, git, config);
 
             match gate_args.command {
-                GateCommand::Run => render_gate_run(&gate_run_with(&engine)?, json),
+                GateCommand::Run(_) => render_gate_run(&gate_run_with(&engine)?, json),
                 GateCommand::Status => render_gate_status(&gate_status_with(&engine)?, json),
                 GateCommand::Heal => unreachable!("handled above"),
             }
@@ -216,6 +271,17 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
                 Ok(format_promote(&result))
             }
         }
+        Commands::Sync => {
+            require_initialized(&repo_root)?;
+            let store = SqliteStateStore::open(&relay_db_path(&repo_root))?;
+            let git = GitCliPlumbing::new(&repo_root)?;
+            let out = sync_output(rly_gate::sync_checkout_again(&store, &git)?)?;
+            if json {
+                to_pretty_json(&out)
+            } else {
+                Ok(format_sync(&out))
+            }
+        }
         Commands::Up(args) => cmd_up(&repo_root, &args, json).await,
         Commands::Daemon(daemon_args) => cmd_daemon(&repo_root, daemon_args.command, json).await,
         Commands::Team(team_args) => match team_args.command {
@@ -229,6 +295,7 @@ pub async fn dispatch(cli: Cli) -> Result<String> {
         Commands::Ui(args) => cmd_ui(&repo_root, &args, json).await,
         Commands::Handoff(args) => cmd_handoff(&repo_root, &args, json).await,
         Commands::Compute(args) => cmd_compute(&repo_root, &args, json).await,
+        Commands::Approvals(args) => cmd_approvals(&repo_root, &args, json).await,
         Commands::Bus(bus_args) => match bus_args.command {
             BusCommand::Send(args) => cmd_bus_send(&repo_root, &args, json).await,
             BusCommand::Read(args) => cmd_bus_read(&repo_root, &args, json).await,
@@ -421,6 +488,56 @@ pub fn ws_env_with(
     Ok(env)
 }
 
+/// `rly ws sync` without a daemon.
+fn ws_sync_with(
+    request: &WorkspaceSyncRequest,
+    store: &dyn StateStore,
+    git: &dyn GitPlumbing,
+    config: &RelayConfig,
+) -> Result<WorkspaceSyncResponse> {
+    let synced = rly_gate::sync_workspace(store, git, config, request)?;
+    for left_out in git.checkpoint_left_out(&synced.workspace_id) {
+        eprintln!("warning: left out of the checkpoint: {left_out}");
+    }
+    if let (Some(_), Some(ws)) = (&synced.state_id, store.get_workspace(&synced.workspace_id)?) {
+        relink_dependencies(git, &ws.path, "sync");
+    }
+    Ok(synced)
+}
+
+/// Link the dependencies of a workspace again whose files were just written (`KNOWN-LIMITS.md`
+/// 6.14 d). `what` wrote them, and is done either way.
+fn relink_dependencies(git: &dyn GitPlumbing, workspace: &Path, what: &str) {
+    let relinked = load_config(git.repo_root())
+        .and_then(|config| rly_core::relink_dependencies(git.repo_root(), workspace, &config));
+    if let Err(err) = relinked {
+        eprintln!("warning: cannot link dependencies after the {what}: {err}");
+    }
+}
+
+/// A checkout that stays behind is an error.
+fn sync_output(retry: CheckoutRetry) -> Result<SyncOutput> {
+    let (result, branch, commit) = match retry {
+        CheckoutRetry::NothingPending => (SyncResult::NothingToDo, None, None),
+        CheckoutRetry::Synced { branch, commit } => {
+            (SyncResult::Synced, Some(branch), Some(commit))
+        }
+        CheckoutRetry::MovedOn { branch } => (SyncResult::MovedOn, Some(branch), None),
+        CheckoutRetry::NotCheckedOut { branch } => {
+            return Err(RlyError::InvalidArgument(format!(
+                "the checkout that a promote left behind is that of `{branch}`, which is not \
+                 checked out now. Nothing was changed. Next: `git switch {branch}`, then `rly \
+                 sync` again"
+            )))
+        }
+    };
+    Ok(SyncOutput {
+        result,
+        branch,
+        commit,
+    })
+}
+
 fn render_gate_run(outcome: &GateRunOutcome, json: bool) -> Result<String> {
     if json {
         to_pretty_json(outcome)
@@ -479,7 +596,6 @@ pub fn checkpoint_with(
     for left_out in git.checkpoint_left_out(&ws.id) {
         eprintln!("warning: left out of the checkpoint: {left_out}");
     }
-    let parents: Vec<String> = ws.head_state_id.into_iter().collect();
     let verification = if args.ready {
         VerificationState::Queued
     } else {
@@ -489,8 +605,9 @@ pub fn checkpoint_with(
     let node = StateNode {
         id: state_id,
         git_tree_sha,
-        parents,
-        workspace_id: ws.id.clone(),
+        // The store takes the workspace's head as it is then.
+        parents: Vec::new(),
+        workspace_id: ws.id,
         agent_id: args.agent.clone().unwrap_or(ws.agent_id),
         role: ws.role,
         compute: ComputeProfile {
@@ -506,9 +623,7 @@ pub fn checkpoint_with(
         verification,
     };
 
-    store.insert_state_node(&node)?;
-    store.update_workspace_head(&ws.id, Some(&node.id))?;
-    Ok(node)
+    store.append_state_node(&node)
 }
 
 /// The workspace that `args` name and the state it goes back to.
@@ -544,12 +659,7 @@ pub fn rewind_with(
 ) -> Result<RewindOutput> {
     let (ws, node) = rewind_target(args, store)?;
     git.rewind_tree(&ws.id, &ws.path, &node.git_tree_sha)?;
-    // `KNOWN-LIMITS.md` 6.14 (d). The rewind is done either way.
-    let relinked = rly_core::load_config(git.repo_root())
-        .and_then(|config| rly_core::relink_dependencies(git.repo_root(), &ws.path, &config));
-    if let Err(err) = relinked {
-        eprintln!("warning: cannot link dependencies after the rewind: {err}");
-    }
+    relink_dependencies(git, &ws.path, "rewind");
     store.update_workspace_head(&ws.id, Some(&node.id))?;
     Ok(rewind_output(ws, node))
 }
@@ -738,6 +848,100 @@ async fn caller_client(repo_root: &Path) -> Result<DaemonHttpClient> {
         .ok_or_else(|| no_daemon(repo_root))
 }
 
+/// Wait for `request`, in which `rlyd` is to do `what`. When that takes a while, say so on stderr:
+/// such a request may take minutes, and a silent command looks like one that hangs.
+async fn say_if_slow<T>(what: &str, request: impl Future<Output = T>) -> T {
+    let notice = format!("waiting for rlyd to {what} (this can take some minutes) ...");
+    notice_if_slow(&notice, request).await
+}
+
+async fn notice_if_slow<T>(notice: &str, work: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    if let Ok(done) = tokio::time::timeout(SLOW_REQUEST, work.as_mut()).await {
+        return done;
+    }
+    eprintln!("{notice}");
+    work.await
+}
+
+/// Where an `rlyd` says what it waits for.
+const DAEMON_LOG_HINT: &str = "its log says what it waits for (.relay/rlyd.log, if `rly up` \
+                               started it)";
+
+/// Wait until the `rlyd` with process id `pid` has closed the database: then it removes
+/// `.relay/daemon.json`, or has ended, or another one has written its own. `false` when that takes
+/// longer than `limit`.
+async fn daemon_closed(repo_root: &Path, pid: u32, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        // Windows may refuse to read a file that is just being removed.
+        if let Ok(lock) = rly_daemon::read_live_daemon_lock(repo_root) {
+            if lock.is_none_or(|lock| lock.pid != pid) {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The second half of `rly daemon stop`, after `rlyd` has accepted the request.
+async fn wait_for_stop(repo_root: &Path, pid: u32, limit: Duration) -> Result<()> {
+    let notice =
+        format!("waiting for rlyd (pid {pid}) to end its work and close the database; {DAEMON_LOG_HINT} ...");
+    if notice_if_slow(&notice, daemon_closed(repo_root, pid, limit)).await {
+        return Ok(());
+    }
+    Err(RlyError::Daemon(format!(
+        "rlyd (pid {pid}) has accepted the stop, but is still closing after {} s; \
+         {DAEMON_LOG_HINT}. Until it has ended, no other rlyd can start here",
+        limit.as_secs()
+    )))
+}
+
+/// The daemon for `rly up`, or `None` when one is to be started. One that is closing is waited
+/// for: it does not listen any more, but still uses the database.
+async fn daemon_for_up(repo_root: &Path, limit: Duration) -> Result<Option<DaemonHttpClient>> {
+    let err = match DaemonHttpClient::operator_connect_if_live(repo_root).await {
+        Err(err) => err,
+        connected => return connected,
+    };
+    if !daemon_lock_path(repo_root).exists() {
+        return Ok(None);
+    }
+    let Some(pid) = closing_daemon(repo_root)? else {
+        return Err(err);
+    };
+    // At once: finding this out has taken some seconds already.
+    eprintln!(
+        "waiting for the rlyd before this one (pid {pid}) to close the database; {DAEMON_LOG_HINT} ..."
+    );
+    if daemon_closed(repo_root, pid, limit).await {
+        return DaemonHttpClient::operator_connect_if_live(repo_root).await;
+    }
+    Err(RlyError::Daemon(format!(
+        "the rlyd before this one (pid {pid}) does not listen any more, but is still there after \
+         {} s, so nothing was started; {DAEMON_LOG_HINT}. Next: try again when it has ended. If \
+         process {pid} is not rlyd, delete {}",
+        limit.as_secs(),
+        daemon_lock_path(repo_root).display()
+    )))
+}
+
+/// The process id of an `rlyd` of this repository that lives and does not listen.
+fn closing_daemon(repo_root: &Path) -> Result<Option<u32>> {
+    let Some(lock) = rly_daemon::read_live_daemon_lock(repo_root)? else {
+        return Ok(None);
+    };
+    // In a copy of a repository, `daemon.json` is of the daemon of the original.
+    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let ours = canonical(&lock.repo_root) == canonical(repo_root);
+    let listens = rly_daemon::lock::other_daemon(repo_root)?.is_some();
+    Ok((ours && !listens).then_some(lock.pid))
+}
+
 fn no_daemon(repo_root: &Path) -> RlyError {
     RlyError::Daemon(format!(
         "no rlyd is running for {}; start it with `rly daemon serve` or `rly up`",
@@ -842,7 +1046,7 @@ async fn cmd_up(repo_root: &Path, args: &UpArgs, json: bool) -> Result<String> {
         return Ok(String::new());
     }
 
-    let client = match DaemonHttpClient::operator_connect_if_live(repo_root).await? {
+    let client = match daemon_for_up(repo_root, PREDECESSOR_LIMIT).await? {
         Some(c) => c,
         None => spawn_background_daemon_and_wait(repo_root, args.port).await?,
     };
@@ -902,18 +1106,37 @@ async fn spawn_background_daemon_and_wait(repo_root: &Path, port: u16) -> Result
     // The terminal that `rly up` was typed in may close; `rlyd` stops on `SIGHUP`.
     rly_runtime::detach_from_terminal(&mut cmd);
 
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| RlyError::Daemon(format!("failed to launch background `rlyd`: {e}")))?;
 
-    let mut last_error = None;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        match DaemonHttpClient::operator_connect_if_live(repo_root).await {
-            Ok(Some(client)) => return Ok(client),
-            Ok(None) => last_error = None,
-            Err(err) => last_error = Some(err),
+    let started = async {
+        let begun = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let ended = child.try_wait().ok().flatten();
+            let last_error = match DaemonHttpClient::operator_connect_if_live(repo_root).await {
+                Ok(Some(client)) => return Ok(client),
+                Ok(None) => None,
+                Err(err) => Some(err),
+            };
+            let limit = match ended {
+                Some(_) => START_LIMIT_ENDED,
+                None => START_LIMIT,
+            };
+            if begun.elapsed() >= limit {
+                return Err((last_error, ended));
+            }
         }
-    }
+    };
+    let notice = format!(
+        "waiting for rlyd to start; its output is in {}",
+        log_path.display()
+    );
+    let (last_error, ended) = match notice_if_slow(&notice, started).await {
+        Ok(client) => return Ok(client),
+        Err(failed) => failed,
+    };
 
     // It runs, but this process cannot use it: that says more than the time that passed.
     Err(last_error.unwrap_or_else(|| {
@@ -921,9 +1144,10 @@ async fn spawn_background_daemon_and_wait(repo_root: &Path, port: u16) -> Result
             Some(_) => format!(". Its output is in {}", log_path.display()),
             None => String::new(),
         };
-        RlyError::Daemon(format!(
-            "timed out waiting for `rlyd` to become healthy on port {port}{see}"
-        ))
+        RlyError::Daemon(match ended {
+            Some(status) => format!("`rlyd` ended before it could serve ({status}){see}"),
+            None => format!("timed out waiting for `rlyd` to become healthy on port {port}{see}"),
+        })
     }))
 }
 
@@ -984,6 +1208,7 @@ async fn cmd_daemon(repo_root: &Path, command: DaemonCommand, json: bool) -> Res
             let client = operator_client(repo_root).await?;
             let lock = client.lock_info().clone();
             let _ = client.shutdown().await?;
+            wait_for_stop(repo_root, lock.pid, STOP_LIMIT).await?;
             let out = DaemonStopOutput {
                 stopped: true,
                 pid: lock.pid,
@@ -1378,19 +1603,19 @@ async fn cmd_handoff(repo_root: &Path, args: &HandoffArgs, json: bool) -> Result
     } else {
         HandoffTrigger::UserRequested
     };
-    let outcome = client
-        .handoff_agent(
-            &args.agent_id,
-            &ApiHandoffRequest {
-                pinned_objective: args.objective.clone(),
-                summary: args.summary.clone(),
-                ruled_out_paths: args.ruled_out.clone(),
-                next_actions: args.next.clone(),
-                trigger: Some(trigger),
-                force: args.force,
-            },
-        )
-        .await?;
+    let request = ApiHandoffRequest {
+        pinned_objective: args.objective.clone(),
+        summary: args.summary.clone(),
+        ruled_out_paths: args.ruled_out.clone(),
+        next_actions: args.next.clone(),
+        trigger: Some(trigger),
+        force: args.force,
+    };
+    let outcome = say_if_slow(
+        &format!("hand off {}", args.agent_id),
+        client.handoff_agent(&args.agent_id, &request),
+    )
+    .await?;
 
     if json {
         to_pretty_json(&outcome)
@@ -1404,27 +1629,112 @@ async fn cmd_compute(repo_root: &Path, args: &ComputeArgs, json: bool) -> Result
         permission_mode_args(&args.cli, mode)?;
     }
     let client = operator_client(repo_root).await?;
-    let outcome = client
-        .compute_agent(
-            &args.agent_id,
-            &ApiComputeRequest {
-                cli: args.cli.clone(),
-                model: args.model.clone(),
-                effort: args.effort,
-                summary: args.summary.clone(),
-                ruled_out_paths: Vec::new(),
-                next_actions: Vec::new(),
-                cli_binary_override: None,
-                force: args.force,
-                permission_mode: args.permission_mode.clone(),
-            },
-        )
-        .await?;
+    let request = ApiComputeRequest {
+        cli: args.cli.clone(),
+        model: args.model.clone(),
+        effort: args.effort,
+        summary: args.summary.clone(),
+        ruled_out_paths: Vec::new(),
+        next_actions: Vec::new(),
+        cli_binary_override: None,
+        force: args.force,
+        permission_mode: args.permission_mode.clone(),
+    };
+    let outcome = say_if_slow(
+        &format!("switch {} to {}/{}", args.agent_id, args.cli, args.model),
+        client.compute_agent(&args.agent_id, &request),
+    )
+    .await?;
 
     if json {
         to_pretty_json(&outcome)
     } else {
         Ok(format_handoff_outcome(&outcome))
+    }
+}
+
+/// Client for what only the operator may do and an agent may still try: with an agent's own token
+/// in the environment the request is made in that agent's name, and `rlyd` refuses it.
+async fn approvals_client(repo_root: &Path) -> Result<DaemonHttpClient> {
+    if non_empty_env(ENV_AGENT_TOKEN).is_some() {
+        caller_client(repo_root).await
+    } else {
+        operator_client(repo_root).await
+    }
+}
+
+async fn cmd_approvals(repo_root: &Path, args: &ApprovalsArgs, json: bool) -> Result<String> {
+    let client = approvals_client(repo_root).await?;
+    // The answered ones are in it too.
+    let known = client.list_approvals().await?;
+    let (given, approve) = match &args.command {
+        None => {
+            let waiting: Vec<_> = known.into_iter().filter(|a| !a.resolved).collect();
+            return if json {
+                to_pretty_json(&waiting)
+            } else {
+                Ok(format_approvals(&waiting))
+            };
+        }
+        Some(ApprovalsCommand::Approve(answer)) => (&answer.id, true),
+        Some(ApprovalsCommand::Reject(answer)) => (&answer.id, false),
+    };
+    let id = &find_waiting_approval(&known, given)?.id;
+    let what = match approve {
+        true => format!("carry out what approval {id} asks for"),
+        false => format!("reject approval {id}"),
+    };
+    let request = ResolveApprovalRequest { approve };
+    let answer = say_if_slow(&what, client.resolve_approval(id, &request)).await?;
+    if json {
+        to_pretty_json(&answer)
+    } else {
+        Ok(format_approval_answer(&answer))
+    }
+}
+
+/// The waiting approval that `given`, an id or the start of one, means.
+fn find_waiting_approval<'a>(
+    known: &'a [PendingApproval],
+    given: &str,
+) -> Result<&'a PendingApproval> {
+    let given = given.trim().to_ascii_uppercase();
+    let invalid = |why: String| Err(RlyError::InvalidArgument(why));
+    if given.is_empty() {
+        return invalid("give the id of an approval; `rly approvals` lists them".to_string());
+    }
+    let (answered, waiting): (Vec<_>, Vec<_>) = known
+        .iter()
+        .filter(|approval| approval.id.to_ascii_uppercase().starts_with(&given))
+        .partition(|approval| approval.resolved);
+    match (waiting.as_slice(), answered.as_slice()) {
+        ([one], _) => Ok(one),
+        ([], []) => invalid(format!(
+            "no approval has the id `{given}`; `rly approvals` lists what waits"
+        )),
+        ([], [one]) => invalid(format!(
+            "approval `{}` is already {}",
+            one.id,
+            if one.approved == Some(true) {
+                "approved"
+            } else {
+                "rejected"
+            }
+        )),
+        ([], _) => invalid(format!(
+            "every approval that starts with `{given}` is already answered"
+        )),
+        (several, _) => {
+            let ids: Vec<&str> = several
+                .iter()
+                .map(|approval| approval.id.as_str())
+                .collect();
+            invalid(format!(
+                "`{given}` is the start of {} waiting approvals, give more of the id: {}",
+                ids.len(),
+                ids.join(", ")
+            ))
+        }
     }
 }
 
@@ -1684,6 +1994,59 @@ mod tests {
         VerificationRunRecord, WorkspaceDriverKind,
     };
 
+    /// `daemon.json` of a daemon with process id `pid`, in a new repository folder.
+    fn with_daemon_json(pid: u32) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let path = daemon_lock_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lock = DaemonLockInfo {
+            pid,
+            host: DEFAULT_DAEMON_HOST.to_string(),
+            port: 1,
+            token: "t".to_string(),
+            repo_root: dir.path().to_path_buf(),
+            started_at_ms: 1,
+            version: "0".to_string(),
+            operator_lock: None,
+        };
+        std::fs::write(path, serde_json::to_string(&lock).unwrap()).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_does_not_end_names_the_process() {
+        let pid = std::process::id();
+        let dir = with_daemon_json(pid);
+        let limit = Duration::from_millis(200);
+        let err = wait_for_stop(dir.path(), pid, limit).await.unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains(&format!("(pid {pid})")), "{said}");
+        assert!(said.contains("still closing"), "{said}");
+
+        // Another daemon has written its own.
+        wait_for_stop(dir.path(), pid + 1, limit).await.unwrap();
+        std::fs::remove_file(daemon_lock_path(dir.path())).unwrap();
+        wait_for_stop(dir.path(), pid, limit).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rly_up_starts_nothing_beside_a_daemon_that_does_not_end() {
+        let pid = std::process::id();
+        let dir = with_daemon_json(pid);
+        let found = daemon_for_up(dir.path(), Duration::from_millis(200)).await;
+        let said = found.expect_err("refused").to_string();
+        assert!(said.contains(&format!("(pid {pid})")), "{said}");
+        assert!(said.contains("nothing was started"), "{said}");
+
+        // In a copy of a repository, it is not for us to wait for.
+        let copy = tempfile::tempdir().unwrap();
+        let path = daemon_lock_path(copy.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(daemon_lock_path(dir.path()), path).unwrap();
+        assert_eq!(closing_daemon(copy.path()).unwrap(), None);
+        assert_eq!(closing_daemon(dir.path()).unwrap(), Some(pid));
+    }
+
     #[derive(Default)]
     struct MockStore {
         workspaces: Mutex<Vec<WorkspaceRecord>>,
@@ -1916,6 +2279,8 @@ mod tests {
         refs: Mutex<BTreeMap<String, String>>,
         rewound_trees: Mutex<Vec<(String, String)>>,
         checkpoint_counter: Mutex<u32>,
+        /// Runs while the next checkpoint writes its tree.
+        during_checkpoint: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl MockGit {
@@ -1926,6 +2291,7 @@ mod tests {
                 refs: Mutex::new(BTreeMap::new()),
                 rewound_trees: Mutex::new(Vec::new()),
                 checkpoint_counter: Mutex::new(0),
+                during_checkpoint: Mutex::new(None),
             }
         }
     }
@@ -1978,6 +2344,9 @@ mod tests {
             _work_tree: &Path,
             _state_id: &str,
         ) -> Result<String> {
+            if let Some(meanwhile) = self.during_checkpoint.lock().unwrap().take() {
+                meanwhile();
+            }
             let mut c = self.checkpoint_counter.lock().unwrap();
             *c += 1;
             Ok(format!("tree{c:036}"))
@@ -2097,6 +2466,7 @@ mod tests {
                 conflict_nodes: Vec::new(),
                 run_error: None,
                 shadow_base_notes: Vec::new(),
+                reverifications: Vec::new(),
             })
         }
 
@@ -2443,6 +2813,51 @@ mod tests {
             status_out.shadow_main_tree_sha.as_deref(),
             Some("headtree0000")
         );
+    }
+
+    /// Writing the tree takes long enough for another `rly checkpoint` of the same workspace.
+    #[test]
+    fn two_checkpoints_at_the_same_time_follow_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.db");
+        let store = SqliteStateStore::open(&path).unwrap();
+        let git = MockGit::new(PathBuf::from("/repo"), "headtree");
+        let create = WsCreateArgs {
+            name: "ws-a".to_string(),
+            agent: None,
+            cli: None,
+            model: None,
+            effort: None,
+            role: None,
+        };
+        let config = RelayConfig::default();
+        let repo = Path::new("/repo");
+        ws_create_with(repo, &create, &store, &git, &MockDriver::default(), &config).unwrap();
+        let args = |message: &str| CheckpointArgs {
+            ws: "ws-a".to_string(),
+            message: message.to_string(),
+            ready: false,
+            agent: None,
+            cli: None,
+            model: None,
+            effort: None,
+        };
+
+        let other = args("the other one");
+        *git.during_checkpoint.lock().unwrap() = Some(Box::new(move || {
+            let store = SqliteStateStore::open(&path).unwrap();
+            let git = MockGit::new(PathBuf::from("/repo"), "headtree");
+            checkpoint_with(&other, &store, &git).unwrap();
+        }));
+        let node = checkpoint_with(&args("this one"), &store, &git).unwrap();
+
+        let states = store.list_state_nodes(Some("ws-a")).unwrap();
+        let other = states.iter().find(|n| n.intent == "the other one").unwrap();
+        assert!(other.parents.is_empty());
+        assert_eq!(node.parents, std::slice::from_ref(&other.id), "a fork");
+        assert_eq!(store.get_state_node(&node.id).unwrap(), Some(node.clone()));
+        let head = store.get_workspace("ws-a").unwrap().unwrap().head_state_id;
+        assert_eq!(head, Some(node.id));
     }
 
     #[test]
@@ -2825,6 +3240,46 @@ mod tests {
         };
         let ui_err = cmd_ui(dir.path(), &args, false).await.unwrap_err();
         assert_eq!(ui_err.to_string(), err);
+    }
+
+    #[test]
+    fn an_approval_is_found_by_the_start_of_its_id_if_that_is_unique_among_the_waiting() {
+        let approval = |id: &str, approved: Option<bool>| PendingApproval {
+            id: id.to_string(),
+            kind: rly_core::ApprovalKind::DecisionPin,
+            agent_id: "worker-1".to_string(),
+            reason: String::new(),
+            requested_compute: None,
+            trigger: None,
+            created_at_ms: 0,
+            resolved: approved.is_some(),
+            approved,
+        };
+        let known = [
+            approval("01JAA1", None),
+            approval("01JAA2", Some(true)),
+            approval("01JAB1", None),
+            approval("01JB", Some(false)),
+        ];
+        let found = |given: &str| {
+            find_waiting_approval(&known, given)
+                .map(|approval| approval.id.clone())
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(found("01JAA1").unwrap(), "01JAA1");
+        assert_eq!(
+            found("01jaa").unwrap(),
+            "01JAA1",
+            "an answered one is not meant"
+        );
+        let several = found("01JA").unwrap_err();
+        assert!(several.contains("01JAA1, 01JAB1"), "{several}");
+        assert!(found("01JAA2").unwrap_err().contains("already approved"));
+        assert!(found("01JB").unwrap_err().contains("already rejected"));
+        assert!(found("nope")
+            .unwrap_err()
+            .contains("no approval has the id"));
+        assert!(found(" ").is_err(), "nothing given means no approval");
     }
 
     #[test]

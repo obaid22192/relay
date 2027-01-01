@@ -17,6 +17,10 @@ use crate::text::{is_invisible, one_line};
 
 const MAX_RECENT_AST_ALERTS: usize = 20;
 
+/// How long a note that somebody posted to `#ast-alerts` is shown before every edit. After that,
+/// only before edits of a file that it names.
+const NOTE_SHOWN_MS: u64 = 30 * 60 * 1000;
+
 /// Sender of a message that names none.
 const OPERATOR: &str = "operator";
 
@@ -136,23 +140,30 @@ pub async fn pre_edit_hook(
 ) -> Result<HookPreEditResponse> {
     // An agent can be spawned into a workspace registered under another agent id; only the live
     // runtime knows that mapping.
-    let hint = state
-        .runtime
-        .get_agent(req.agent_id.trim())
-        .await
-        .map(|info| info.workspace_id);
+    let agent = state.runtime.get_agent(req.agent_id.trim()).await;
+    // `claude` reads the answer before its edit. `agy` cannot be told anything there: its hook
+    // drops this answer, and asks again after the edit.
+    let reader = agent
+        .as_ref()
+        .filter(|agent| agent.compute.cli.eq_ignore_ascii_case("claude"))
+        .and_then(|agent| agent.pid);
+    let hint = agent.map(|agent| agent.workspace_id);
     state
-        .blocking(move |state| handle_pre_edit_hook(state, &req, hint.as_deref()))
+        .blocking(move |state| handle_pre_edit_hook(state, &req, hint.as_deref(), reader))
         .await
 }
 
 /// Check the prospective edit against other agents' soft leases and render the injectable context
 /// block: `SEMANTIC ALERT` lines for its collisions, then pinned `#team-decisions` and those
 /// recent `#ast-alerts` that the collisions do not already say.
+///
+/// `reader`: the process that will read the block, if that is known. It gets each warning once,
+/// unless the edit is refused (`KNOWN-LIMITS.md` 4.4). The lists beside the block are complete.
 fn handle_pre_edit_hook(
     state: &DaemonState,
     req: &HookPreEditRequest,
     workspace_hint: Option<&str>,
+    reader: Option<u32>,
 ) -> Result<HookPreEditResponse> {
     // Leases are advisory: a failing index must never fail the agent's edit.
     let edit = leases::check_prospective_edit(state, req, workspace_hint).unwrap_or_else(|err| {
@@ -160,8 +171,23 @@ fn handle_pre_edit_hook(
         None
     });
 
+    let collides = edit.as_ref().is_some_and(|e| !e.collisions.is_empty());
+    let allow = !state.config.semantic.block_on_collision || !collides;
+    let reader = reader.filter(|_| allow);
+    let is_news = |warning: String| {
+        let tracker = &state.lease_tracker;
+        reader.is_none_or(|pid| tracker.is_news(req.agent_id.trim(), pid, warning))
+    };
+
     let team_decisions = state.store.list_pinned_decisions()?;
     let mut alerts = state.store.list_messages(Some(CHANNEL_AST_ALERTS))?;
+    let file = edit.as_ref().map(|e| e.file_path.as_str());
+    let file = file.or(req.file_path.as_deref());
+    alerts.retain(|m| {
+        m.from_agent == SOFT_LEASE_AGENT
+            || now_ms().saturating_sub(m.timestamp_ms) < NOTE_SHOWN_MS
+            || file.is_some_and(|file| names_file(&m.body, file))
+    });
     let mut context_alerts = None;
     if let Some(edit) = &edit {
         // The agent's alerts about other files would only be noise.
@@ -172,7 +198,9 @@ fn handle_pre_edit_hook(
         let mut said: HashSet<&str> = edit.collisions.iter().map(|c| c.message.as_str()).collect();
         let mut unsaid: Vec<AgentMessage> = alerts
             .iter()
-            .filter(|m| !ids.generated.contains(&m.id) || said.insert(&m.body))
+            .filter(|m| {
+                !ids.generated.contains(&m.id) || (said.insert(&m.body) && is_news(m.id.clone()))
+            })
             .cloned()
             .collect();
         keep_most_recent(&mut unsaid);
@@ -186,12 +214,16 @@ fn handle_pre_edit_hook(
         context_alerts.as_deref().unwrap_or(&alerts),
     );
     let collisions = edit.map(|e| e.collisions).unwrap_or_default();
+    let warnings: Vec<&LeaseCollision> = collisions
+        .iter()
+        .filter(|collision| is_news(leases::warning_key(collision)))
+        .collect();
 
     Ok(HookPreEditResponse {
-        allow: !state.config.semantic.block_on_collision || collisions.is_empty(),
+        allow,
         alerts,
         team_decisions,
-        injected_context: prepend_collisions(&collisions, context),
+        injected_context: prepend_collisions(&warnings, context),
         collisions,
     })
 }
@@ -201,7 +233,22 @@ fn keep_most_recent(alerts: &mut Vec<AgentMessage>) {
     alerts.drain(..excess);
 }
 
-fn prepend_collisions(collisions: &[LeaseCollision], context: String) -> String {
+/// Whether `text` names `file`: by its path, or by the end of it from a folder or file name on.
+fn names_file(text: &str, file: &str) -> bool {
+    let plain = |path: &str| path.replace('\\', "/").to_lowercase();
+    let file = plain(file.trim());
+    let file = format!("/{}", file.trim_start_matches("./").trim_start_matches('/'));
+    plain(text)
+        .split(|c: char| c.is_whitespace() || "`'\"()[]{}<>,;:|*".contains(c))
+        .map(|word| {
+            word.trim_start_matches("./")
+                .trim_end_matches(['.', '!', '?'])
+        })
+        .filter(|word| !word.is_empty())
+        .any(|word| file.ends_with(&format!("/{word}")) || word.ends_with(&file))
+}
+
+fn prepend_collisions(collisions: &[&LeaseCollision], context: String) -> String {
     let mut lines: Vec<String> = Vec::with_capacity(collisions.len());
     for collision in collisions {
         let line = one_line(&collision.message);

@@ -8,13 +8,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 use rly_core::{
-    ApprovalKind, GateRunError, GovernanceMode, PendingApproval, SelfHealPhase, StateNode,
-    VerificationState,
+    GateRunError, GovernanceMode, PendingApproval, SelfHealPhase, StateNode, VerificationState,
 };
 
 use super::graph;
 use super::model::{AgentRow, ComputeForm, Connection, Modal, Model, Panel, Selected};
-use crate::format::short_id;
+use crate::format::{approval_kind, short_id, AUTO_HANDOFF_OFF};
 
 /// Below this size there is no detail pane (Enter still opens the detail).
 const FULL_LAYOUT: (u16, u16) = (80, 24);
@@ -322,7 +321,7 @@ const AGENT_COLUMNS: [Column; 9] = {
         column("ROLE", 8, 4),
         column("CLI/MODEL [EFFORT]", 34, 6),
         column("STATUS", 11, 8),
-        column("CONTEXT", 16, 7),
+        column("CONTEXT", 24, 7),
         column("TOKENS", 7, 3),
         column("COST", 8, 2),
         column("HANDOFFS", 8, 1),
@@ -400,7 +399,13 @@ fn agent_cells(model: &Model, theme: Theme, agent: AgentRow) -> Vec<(String, Sty
     let telemetry = model.telemetry(agent.id());
     let plain = Style::new();
     let (gauge, gauge_style) = match telemetry {
-        Some(t) => gauge(model, theme, agent.id(), t.utilization),
+        Some(t) => {
+            let (mut text, style) = gauge(model, theme, agent.id(), t.utilization);
+            if t.auto_handoff_off {
+                text.push_str(" no auto");
+            }
+            (text, style)
+        }
         None => ("n/a".to_string(), theme.dim()),
     };
     let heal = match model.open_self_heal(agent.id()) {
@@ -614,6 +619,23 @@ fn gate_error_lines(
     lines
 }
 
+/// The newest failed re-verification. It is the verdict of no state, so no row shows it.
+fn reverification_line(model: &Model, theme: Theme, width: usize) -> Option<Line<'static>> {
+    let notes = model.snapshot.status.gate.reverifications.iter();
+    let failed: Vec<_> = notes.filter(|note| !note.passed).collect();
+    let newest = failed.iter().max_by_key(|note| note.finished_at_ms)?;
+    let more = match failed.len() {
+        1 => String::new(),
+        several => format!(" (+{} more)", several - 1),
+    };
+    // The verdict comes first: a narrow panel cuts the rest off.
+    let text = one_line(&format!(
+        "Re-verify FAILED: {}{more}: {}",
+        newest.target_branch, newest.summary
+    ));
+    Some(Line::styled(theme.fit(&text, width), theme.fg(Color::Red)))
+}
+
 fn draw_gate(model: &Model, theme: Theme, frame: &mut Frame, area: Rect) {
     let focused = model.focus == Panel::Gate;
     let gate = &model.snapshot.status.gate;
@@ -641,6 +663,10 @@ fn draw_gate(model: &Model, theme: Theme, frame: &mut Frame, area: Rect) {
     let mut above = vec![running];
     if let Some(failed) = &gate.run_error {
         above.extend(gate_error_lines(model, theme, failed, width));
+    }
+    // The panel keeps a row for the queue.
+    if above.len() + 1 < usize::from(content.height) {
+        above.extend(reverification_line(model, theme, width));
     }
 
     let rows = model.gate_rows();
@@ -928,6 +954,9 @@ fn agent_detail(model: &Model, theme: Theme, agent: AgentRow, width: usize) -> D
                 ),
                 style,
             );
+            if t.auto_handoff_off {
+                facts.styled("no auto", AUTO_HANDOFF_OFF, theme.fg(Color::Yellow));
+            }
             let usage = &t.usage;
             facts.add(
                 "billed",
@@ -985,15 +1014,6 @@ fn approval_detail(
         title: format!("Approval {}", approval.id),
         facts: facts.lines,
         report: Vec::new(),
-    }
-}
-
-fn approval_kind(kind: ApprovalKind) -> &'static str {
-    match kind {
-        ApprovalKind::ContextHandoff => "context handoff",
-        ApprovalKind::ComputeEscalation => "compute escalation",
-        ApprovalKind::WorkerSpawn => "worker spawn",
-        ApprovalKind::DecisionPin => "pinned decision",
     }
 }
 
@@ -1616,6 +1636,54 @@ mod tests {
         let text = render(&model, UNICODE, (120, 40));
         assert_shows(&text, &["State 01JSTATEBBB1"]);
         assert!(!text.contains("gate error: "), "{text}");
+    }
+
+    /// `KNOWN-LIMITS.md` 2.12.
+    #[test]
+    fn a_failed_reverification_is_shown_in_the_gate_panel() {
+        let mut model = busy_model();
+        model.focus = Panel::Gate;
+        let note = |target: &str, passed: bool, at: u64| rly_core::ReverificationNote {
+            target_branch: target.to_string(),
+            state_ids: vec!["01JSTATEAAA1".to_string()],
+            passed,
+            summary: format!("{target}: exit 1"),
+            finished_at_ms: at,
+        };
+        model.snapshot.status.gate.reverifications = vec![note("main", true, 9)];
+        let text = render(&model, UNICODE, (120, 40));
+        assert!(!text.contains("Re-verify"), "{text}");
+
+        let notes = &mut model.snapshot.status.gate.reverifications;
+        notes.extend([note("next", false, 5), note("release", false, 7)]);
+        for size in [(120, 40), (80, 24), (60, 16)] {
+            let text = render(&model, UNICODE, size);
+            assert_shows(&text, &["Re-verify FAILED: ", "> 1. "]);
+        }
+        let text = render(&model, UNICODE, (200, 40));
+        assert_shows(&text, &["FAILED: release (+1 more): release: exit 1"]);
+        for size in SIZES {
+            render(&model, ASCII, size);
+        }
+    }
+
+    /// `KNOWN-LIMITS.md` 5.4.
+    #[test]
+    fn an_agent_without_automatic_handoff_says_so_on_its_line() {
+        let mut model = busy_model();
+        let text = render(&model, UNICODE, (120, 40));
+        assert!(!text.contains("no auto"), "{text}");
+
+        model.snapshot.status.telemetry[1].auto_handoff_off = true;
+        model.move_selection(1);
+        for size in [(120, 40), (80, 24), (60, 16)] {
+            let text = render(&model, UNICODE, size);
+            let row = |id: &str| text.lines().find(|line| line.contains(id)).unwrap();
+            assert_shows(row("worker-b"), &["90%!! no auto"]);
+            assert!(!row("worker-a").contains("no auto"), "{text}");
+        }
+        let text = render(&model, UNICODE, (120, 40));
+        assert_shows(&text, &["no auto: automatic handoff is off"]);
     }
 
     #[test]
