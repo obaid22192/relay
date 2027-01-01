@@ -87,3 +87,13 @@ Run `agy usage` before putting anyone back on it. Never buy credits.
 - Claude Code's shells set `NoDefaultCurrentDirectoryInExePath=1`, which hides a class of Windows bugs (a program found through the current folder). A test for such a bug must unset it.
 - The Windows Clippy run cannot show dead code that only Linux and macOS have: run Clippy in WSL before calling a wave done. Use a new clone there (`~/relay-w7qa`); `~/relay` has old uncommitted changes.
 - A full `cargo test --workspace` that has to rebuild can take the machine down when other projects are open (it restarted once).
+
+## Notes from Wave 8 (2027-01-01)
+
+- The Windows CI runner marks access entries differently from this machine (`icacls` shows an inherited entry without `(I)`, and a default entry with it): a test must check who has access, never the mark.
+- `target\debug\incremental` grew to 29 GB and drive C: fell to 2.7 GB free with four workers building. Delete that folder when nobody builds; tell workers to keep no private build copies and to delete the `target` of old WSL clones.
+- In WSL a full build with `-j 3` was stopped for low memory; `-j 1` went through.
+- Idle workers can do read-only design notes while QA runs the full suites on a frozen tree (no cargo, no edits): the two Wave 9 notes in `.team/` came from that.
+- A worker that checks "seen failing without the fix" by editing the shared checkout breaks the others' builds for minutes; have it say so, or use a stash-free private copy and delete it.
+- `herdr agent prompt` from Git Bash: give the brief path with forward slashes; a `\$name` in double quotes is refused by the shell tool.
+- The user keeps a test repository of their own in `..\relay-test` with a running `rlyd`: leave it and its processes alone.

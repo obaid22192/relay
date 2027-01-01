@@ -1668,6 +1668,7 @@ mod tests {
         }
 
         /// No listing; it can still be moved (Unix: that takes the right to write in it).
+        #[cfg(any(windows, target_os = "linux"))]
         fn listing(folder: std::path::PathBuf) -> Self {
             Self::new(folder, "RD", 0o300)
         }

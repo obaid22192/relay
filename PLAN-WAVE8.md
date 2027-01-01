@@ -174,3 +174,31 @@ Open after this, all in `KNOWN-LIMITS.md`: one transaction for "read head, inser
 head" (`StateStore::append_state_node`, signature in `.team/outbox/gate-semantic.md`), the
 order of head and links in a rewind, the CLI without a daemon (7.5); the name `shadow` and Git
 work on async threads (6.25); filters, merge drivers and `include.path` (6.23).
+
+## Result of the second half (2027-01-01)
+
+Decisions of the user: Apache-2.0; the gate's sandbox stays on by default on Windows; one shadow
+base (2.4); build `rly ws sync` (2.5); `bwrap` on Linux when installed (6.1 d); agents keep
+inheriting the user's CLI settings (6.8).
+
+Done, each with a test, on `main` as `21daed6`: `rly approvals` (9.10); `rly ws sync` with the
+daemon route (2.5); `rly sync` and the retry at the next promote (2.18); re-verification
+requests per target and `rly gate run --forget-reverify` (2.11); re-verifications in the gate
+status (2.12); configuration changes by mode and behind links, trailers in the intent (2.17);
+the other refusal names the merge (2.4); one store step for a new state
+(`StateStore::append_state_node`, 7.5); 4.4 (for `claude`), 4.5, 4.6, 5.4, 6.20, 6.25, 9.5,
+9.6, 9.8, 3.2, 3.3, 3.4; quarantine of planted agent configuration at a spawn (6.4);
+`daemon.json` labelled when written and a build-script fixture (6.21); escaped processes ended
+on Linux (3.1); a tracked file that became a hard link to outside keeps its recorded content
+(6.14); the daemon closes the database before it reports "stopped" (found by QA on Linux); the
+5-minute gate retry seen in a test; symbolic-link tests on Linux; `wave6_token_scopes` explains
+its next failure.
+
+Not done: `bwrap` (not installed in WSL), 2.15, 6.11 a/b/d, 6.15 d/f/g/i, 6.18 (two daemons
+in the same instant), what needs a Mac, Tailscale or real agents in WSL. What is left of each
+row is in `KNOWN-LIMITS.md`.
+
+Checks on the final tree: Windows 3 x 813 passed, Linux 3 x 771 passed, no failure; Clippy and
+fmt clean on both; smoke 21 of 21 on both; live two-agent run 21 of 21.
+
+The next wave is not about limits: see `KNOWN-LIMITS.md` section 0 and `HANDOFF-LEAD.md`.
